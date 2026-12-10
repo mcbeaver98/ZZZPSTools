@@ -1,0 +1,33 @@
+// The version comes from build.zig.zon, through build.zig (the two ZZZPS_VERSION_* defines).
+// Plain numbers instead of winver.h names, so this needs no Windows SDK.
+
+1 ICON "ZZZPSTools.ico"
+
+1 VERSIONINFO
+FILEVERSION ZZZPS_VERSION_NUMBERS
+PRODUCTVERSION ZZZPS_VERSION_NUMBERS
+FILEFLAGSMASK 0x3F
+FILEFLAGS 0
+FILEOS 0x40004
+FILETYPE 0x1
+FILESUBTYPE 0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "ZZZPSTools"
+      VALUE "FileDescription", "ZZZPSTools"
+      VALUE "FileVersion", ZZZPS_VERSION_TEXT
+      VALUE "InternalName", "ZZZPSTools"
+      VALUE "LegalCopyright", "Copyright (C) 2026 ZZZPSTools contributors. AGPL-3.0."
+      VALUE "OriginalFilename", "ZZZPSTools.exe"
+      VALUE "ProductName", "ZZZPSTools"
+      VALUE "ProductVersion", ZZZPS_VERSION_TEXT
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

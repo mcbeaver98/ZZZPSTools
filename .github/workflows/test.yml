@@ -1,0 +1,44 @@
+# Runs the tests on Windows on every push (spec section 13).
+name: Tests
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out ZZZPSTools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ZZZPSTools
+          persist-credentials: false
+
+      - name: Read which Zift commit to build with
+        id: zift
+        shell: pwsh
+        run: |
+          $commit = (Get-Content ZZZPSTools/.github/zift-commit -Raw).Trim()
+          "commit=$commit" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      # The public Zift fork, at the commit in .github/zift-commit.
+      - name: Check out the Zift fork next to it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: mcbeaver98/Zift
+          ref: ${{ steps.zift.outputs.commit }}
+          path: Zift
+
+      - name: Install Zig
+        uses: ./ZZZPSTools/.github/actions/install-zig
+
+      - name: Run the tests
+        working-directory: ZZZPSTools
+        shell: pwsh
+        run: zig build test --summary line

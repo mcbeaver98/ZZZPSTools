@@ -1,0 +1,270 @@
+/* The look in one place: every colour, size and gap the screens share. Change a value here,
+   not in a screen. Colours are set for both themes; a test checks that light and dark set the
+   same names. Sizes, gaps and shadows are the same in both. */
+
+:root {
+  /* Fonts. No web fonts: nothing loads from the internet. */
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --mono: Consolas, "Cascadia Mono", monospace;
+
+  /* Text sizes */
+  --size-body: 13px;          /* most text */
+  --size-small: 12px;         /* buttons, the Activity strip, the menu's footer */
+  --size-name: 13px;          /* names under tiles (semi-bold) */
+  --size-under: 12.5px;       /* the line under a name, and checkboxes, choices, section titles */
+  --size-note: 11.5px;        /* grey notes under a row or a choice */
+  --size-group: 11px;         /* the menu's Change and Manage headings */
+  --size-row: 13.5px;         /* a row's text, a question, the current step */
+  --size-title: 14px;         /* a task's title, an error card */
+  --size-dialog: 15px;        /* a box's title */
+  --size-heading: 17px;       /* a screen's heading */
+  --size-hero: 24px;          /* the first launch's welcome */
+  --size-placeholder: 14px;
+  --weight-semi: 600;
+  --weight-bold: 700;
+
+  /* Widths */
+  --menu-width: 176px;
+  --panel-width: 232px;
+  --dialog-width: 430px;
+  --activity-height: 300px;   /* the full Activity list */
+  --task-lines-height: 260px; /* a task's lines scroll past this */
+  --first-width: 620px;       /* the first launch's page */
+  --hero-size: 72px;          /* the gradient square on the welcome page */
+  --step-dot: 28px;           /* a first-launch step's circle */
+  --id-field-width: 320px;    /* the box for a commit ID */
+  --nav-dot: 7px;             /* the gradient dot on Update and in the update reminder */
+
+  /* Heights */
+  --button-height: 26px;
+  --button-height-primary: 32px;
+  --field-height: 30px;
+  --check-size: 15px;
+
+  /* Corners */
+  --radius-small: 4px;        /* checkboxes, bars */
+  --radius-seg: 7px;          /* segmented choices, drop-down lists */
+  --radius: 8px;              /* buttons, fields, menu entries, choices */
+  --radius-card: 10px;        /* sections, questions, error cards */
+  --radius-panel: 12px;       /* boxes */
+  --radius-pill: 99px;
+
+  /* Gaps */
+  --gap-tight: 4px;
+  --gap-small: 7px;           /* between choices, a checkbox and its label */
+  --gap: 8px;                 /* between a row's buttons, error cards */
+  --gap-buttons: 10px;        /* between a question's buttons */
+  --gap-question: 12px;       /* inside a question or a task */
+  --gap-section: 14px;        /* between sections, and inside one */
+  --gap-row: 16px;            /* between a row's text and its controls */
+  --gap-roomy: 18px;          /* between the Update screen's rows: more room there (the owner, 2026-11-05) */
+  --indent: 12px;             /* the newest commit under its row, beside a line */
+
+  /* Padding */
+  --pad-screen: 18px 22px;
+  --pad-section: 16px 18px;
+  --pad-question: 16px 18px;
+  --pad-card: 14px 16px;
+  --pad-dialog: 16px 18px;
+  --pad-menu: 12px 8px;
+  --pad-menu-entry: 5px 10px 5px 13px;
+  --pad-strip: 6px 16px;
+  --pad-choice: 9px 12px;
+  --pad-button: 0 10px;
+  --pad-button-primary: 0 16px;
+
+  /* Shadows, and the shade behind a box */
+  --shadow-lift: 0 3px 10px rgba(0, 0, 0, .18);    /* a button or choice under the mouse */
+  --shadow-float: 0 4px 12px rgba(0, 0, 0, .28);   /* a clickable tile under the mouse */
+  --shadow-card: 0 10px 26px rgba(0, 0, 0, .28);   /* an error card */
+  --shadow-panel: 0 -10px 24px rgba(0, 0, 0, .2);  /* the full Activity list */
+  --shadow-dialog: 0 16px 40px rgba(0, 0, 0, .35);
+  --shade-blur: 6px;                               /* how much the shade blurs the window behind */
+  --qbox-width: 600px;                             /* a task's question box */
+  --qbox-lines-height: calc(8 * 1.4em);            /* the lines before a question: 8 lines, then it scrolls */
+
+  /* The battle card (Battles, and Play's latest battle) and the Battles screen */
+  --size-card-row: 15px;      /* a closed card's "Battle 3" */
+  --size-card-title: 20px;    /* an open card's "Battle 3" */
+  --size-card-number: 18px;   /* an open card's score, total damage and time */
+  --size-member: 15px;        /* an agent's name on an open card */
+  --size-tag: 10.5px;         /* Best and New, an open card's section labels, credit to kowa */
+  --size-tag-small: 9px;      /* Best in the left panel */
+  --size-bonus: 11px;         /* a disc set's bonus */
+  --card-arrow: 12px;         /* the column of a closed card's arrow */
+  --card-lead: 150px;         /* the column of a closed card's title and numbers */
+  --radius-pic: 6px;          /* pictures and letter tiles */
+  --pad-cards: 12px;          /* around the battle cards */
+  --pad-card-row: 7px 12px;
+  --pad-card-open: 12px 18px 16px;
+  --pad-panel: 12px 12px 8px; /* the left panel's top and bottom */
+  --gap-numbers: 24px;        /* between an open card's score, damage and time */
+  --pad-card-whole: 12px 18px 14px; /* Play's latest battle, the whole card */
+
+  /* The Play screen */
+  --pad-play: 12px 16px;      /* around Play's panels */
+  --gap-play: 10px;           /* between Play's panels, and between a line's parts */
+  --pad-play-panel: 12px 14px;/* the Servers card */
+  --pad-play-line: 8px 14px;  /* the Server and Game line */
+  --gap-play-line: 8px;       /* between the line's words */
+  --gap-play-game: 18px;      /* before Game on the line */
+  --state-dot: 9px;           /* the dot before Running, the ring before Stopped */
+  --state-ring: 1.5px;        /* the ring's line before Stopped */
+  --gap-state: 6px;           /* between the dot and its words */
+  --gap-steps: 5px;           /* between the starting steps */
+  --step-icon: 14px;          /* the column of a step's ✓ or • */
+  --uid-label-width: 74px;    /* Player UID */
+  --uid-field-width: 76px;    /* the UID box */
+  --button-height-small: 24px;/* Put it in now */
+  --button-height-box: 28px;  /* the main button in a small question */
+  --pad-card-ask: 10px 12px;  /* the stop question on the Servers card */
+  --banner-tint: 10%;         /* how much of the warning colour the banner's card takes */
+  --banner-edge: 40%;         /* and its line around it */
+
+  /* The Change screens (Character first): the grid on the left, the chosen one on the right */
+  --change-panel-width: 338px;    /* the right side */
+  --change-panel-narrow: 300px;   /* the right side in a narrow window */
+  --pad-change: 12px 14px;        /* around the left side */
+  --pad-change-panel: 14px;       /* inside the right side */
+  --change-acts: 50px;            /* the bar with the buttons at its bottom */
+  --change-acts-why: 93px;        /* the same with two lines of words above them */
+  --gap-change: 9px;              /* between the left side's lines */
+  --gap-change-panel: 7px;        /* between the right side's lines */
+  --gap-tools: 5px;               /* between chips */
+  --gap-tiles: 8px;               /* between tiles */
+  --tile-min: 84px;               /* a tile's narrowest */
+  --tile-pic: 64px;               /* a tile's picture */
+  --who-pic: 88px;                /* the chosen one's picture */
+  --pad-tile: 6px 4px 5px;
+  --chip-height: 25px;
+  --chip-icon: 15px;
+  --size-chip: 11.5px;
+  --search-width: 190px;          /* Search for an agent */
+  --idbox-width: 104px;           /* Character ID */
+  --field-height-small: 28px;     /* the search, the ID box and Open */
+  --change-row-height: 28px;      /* a Change row */
+  --seg-min: 27px;                /* a segment of a Change row */
+  --step-button: 22px;            /* a step's − and + */
+  --step-value: 26px;             /* a step's number */
+  --select-width: 190px;          /* Skin, and Drive disc's main stat with its two boxes */
+  --stat-height: 24px;            /* a substat's drop-down, and the Stat ID and Value boxes */
+  --size-stat: 11.5px;            /* their text */
+  --gap-stat: 6px;                /* between a stat's drop-down, its rolls and its boxes */
+  --locked-look: .35;             /* a locked character's picture, greyed */
+
+  /* The Discset screen, and the box it opens */
+  --ds-side-width: 212px;         /* the level with Create all six and Clear all */
+  --ds-create-height: 30px;       /* Create all six */
+  --gap-ds: 10px;                 /* between the page's parts */
+  --gap-ds-top: 12px;             /* between the two sets and the level */
+  --gap-ds-side: 5px;             /* between the level and its buttons */
+  --gap-rolls: 1px 9px;           /* between a card's "Crit Rate ×3"s */
+  --gap-sums: 4px 16px;           /* between the totals */
+  --pad-ds-set: 8px 12px;         /* the 4-piece and the 2-piece set */
+  --pad-ds-side: 7px 10px;
+  --pad-ds-disc: 8px 11px 9px;    /* a disc's card */
+  --pad-ds-total: 9px 12px;       /* the totals */
+  --size-ds-set: 11px;            /* the set's name on a disc's card */
+  --button-height-card: 24px;     /* Clear and Create on a disc's card */
+  --pad-button-card: 0 7px;
+  --step-button-card: 18px;       /* a step's − and + there */
+  --rolls-height: 37px;           /* a card's rolls: two lines */
+  --pick-width: 790px;            /* the box a screen opens over the window */
+  --pick-height: 646px;
+
+  /* The Shiyu Defense / Deadly Assault screen: the left panel, and a card for each rotation */
+  --pad-da-panel: 12px;           /* inside the left panel */
+  --gap-da-panel: 10px;           /* between its parts */
+  --gap-da-lab: 4px;              /* under a part's heading, and between the lines of Currently set */
+  --gap-da-id: 6px;               /* around the ID box and its Use */
+  --size-da-field: 12.5px;        /* the search and the ID box */
+  --pad-da-list: 6px 14px 14px;   /* around the cards */
+  --pad-da-head: 12px 14px 6px;   /* around the heading above them */
+  --pad-da-row: 7px 12px;         /* a closed card */
+  --gap-da-row: 9px;              /* between a row's columns, and a boss's picture and facts */
+  --da-lead: 190px;               /* the column of a row's name, ID, status and dates */
+  --da-pic: 40px;                 /* a boss in a row */
+  --da-pic-width: 66px;           /* a boss in an open card */
+  --da-pic-height: 88px;
+  --da-pic-small: 30px;           /* the other enemies of a side */
+  --da-pic-at: 50% 15%;           /* what a cut picture shows: the head */
+  --da-other-min: 112px;          /* another enemy's narrowest */
+  --da-icon: 15px;                /* an attribute's picture */
+  --size-da-title: 14px;          /* a rotation's name */
+  --size-da-when: 11px;           /* its ID, dates and entries */
+  --size-da-boss: 13.5px;         /* a boss's name in an open card */
+  --size-da-name: 12px;           /* a boss's name in a row */
+  --size-da-text: 11.5px;         /* a boss's facts, and the buffs */
+  --pad-da-pill: 1px 7px;         /* Active, Upcoming and Latest */
+  --pad-da-in: 2px 16px 14px;     /* inside an open card */
+  --gap-da-in: 10px;              /* between its parts */
+  --gap-da-grid: 14px;            /* between bosses */
+  --gap-da-enemy: 6px;            /* between a boss's parts */
+  --gap-da-others: 5px 8px;
+  --gap-da-buff: 5px;             /* between buffs */
+  --pad-da-box: 6px 8px;          /* a buff to pick */
+  --pad-da-warn: 8px;             /* the warning, after the line beside it */
+
+  /* Movement */
+  --lift: translateY(-1px);   /* buttons and choices */
+  --float: translateY(-2px);  /* clickable tiles */
+  --quick: .12s;
+  --ease: .15s;
+  --pop: .22s;
+  --enter: .25s;
+  --cycle: 1.3s;              /* one sweep of a bar that isn't real progress */
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --fill-start: #f2b632;
+  --fill-end: #e0457b;
+  --fill: linear-gradient(90deg, #f2b632, #e0457b);
+  --fill-text: linear-gradient(90deg, #a85f00, #c01a5a);
+  --on-fill: #1b1b1f;
+  --on-fill-shadow: none;
+  --window: #f6f6f8;
+  --menu: #ececf0;
+  --card: #fff;
+  --line: #e1e1e7;
+  --text: #1b1b1f;
+  --grey-text: #585864;
+  --hidden-text: #9c9ca8;      /* a left-panel battle the search or Show only hides */
+  --field: #fff;
+  --track: #e4e4ea;
+  --tile: #e8e8ee;
+  --best: color-mix(in srgb, #f2b632 12%, #fff);
+  --lit: linear-gradient(90deg, color-mix(in srgb, #f2b632 16%, transparent), color-mix(in srgb, #e0457b 16%, transparent));
+  --ok: #1a7f37;
+  --game-part: 48%;            /* how much of a game colour its text keeps; the rest is black, so it reads on white */
+  --hover: color-mix(in srgb, #1b1b1f 5%, transparent);
+  --focus: #e0457b;
+  --shade: rgba(30, 30, 40, .28);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --fill-start: #f5bd45;
+  --fill-end: #ee5d90;
+  --fill: linear-gradient(90deg, #f5bd45, #ee5d90);
+  --fill-text: linear-gradient(90deg, #f5bd45, #ee5d90);
+  --on-fill: #fff;
+  --on-fill-shadow: 0 1px 1px rgba(0, 0, 0, .25);
+  --window: #17171b;
+  --menu: #111114;
+  --card: #212127;
+  --line: #30303a;
+  --text: #ececf1;
+  --grey-text: #9a9aa6;
+  --hidden-text: #5f5f6b;      /* a left-panel battle the search or Show only hides */
+  --field: #18181d;
+  --track: #30303a;
+  --tile: #2c2c34;
+  --best: color-mix(in srgb, #f5bd45 9%, #212127);
+  --lit: linear-gradient(90deg, color-mix(in srgb, #f5bd45 16%, transparent), color-mix(in srgb, #ee5d90 16%, transparent));
+  --ok: #3fb950;
+  --game-part: 100%;           /* a game colour as it is */
+  --hover: color-mix(in srgb, #ececf1 5%, transparent);
+  --focus: #ee5d90;
+  --shade: rgba(0, 0, 0, .5);
+}

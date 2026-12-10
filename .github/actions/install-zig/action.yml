@@ -1,0 +1,23 @@
+name: Install Zig
+description: Puts Zig 0.17.0 for Windows on PATH, from ziglang.org, checked against the SHA-256 ziglang.org lists for it on every run, cached or not.
+
+runs:
+  using: composite
+  steps:
+    # The zip is cached, not the unpacked folder, so every run can check it before using it.
+    - name: Reuse the Zig zip from an earlier run
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/zig-x86_64-windows-0.17.0.zip
+        key: zig-x86_64-windows-0.17.0-zip
+
+    - name: Download Zig 0.17.0 if needed, check it, and put it on PATH
+      shell: pwsh
+      run: |
+        $index = Invoke-RestMethod https://ziglang.org/download/index.json
+        $download = $index.'0.17.0'.'x86_64-windows'
+        $zip = Join-Path $env:RUNNER_TEMP 'zig-x86_64-windows-0.17.0.zip'
+        if (-not (Test-Path $zip)) { Invoke-WebRequest $download.tarball -OutFile $zip }
+        if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $download.shasum) { throw "The Zig download doesn't match the SHA-256 ziglang.org lists for it." }
+        tar -xf $zip -C $env:RUNNER_TEMP
+        Join-Path $env:RUNNER_TEMP 'zig-x86_64-windows-0.17.0' | Out-File -Append -Encoding utf8 $env:GITHUB_PATH

@@ -1,0 +1,111 @@
+# Builds ZZZPSTools-vX.Y.Z.zip (spec section 13).
+# - A pushed vX.Y.Z tag creates a DRAFT release with the zip unless a release already
+#   exists for that tag, in which case the zip is attached to it.
+# - Running this workflow by hand (Actions > Release > Run workflow) builds the same zip
+#   and keeps it with the run for 7 days, with no release at all.
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out ZZZPSTools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ZZZPSTools
+          persist-credentials: false
+
+      - name: Read which Zift commit to build with
+        id: zift
+        shell: pwsh
+        run: |
+          $commit = (Get-Content ZZZPSTools/.github/zift-commit -Raw).Trim()
+          "commit=$commit" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      # The public Zift fork, at the commit in .github/zift-commit.
+      - name: Check out the Zift fork next to it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: mcbeaver98/Zift
+          ref: ${{ steps.zift.outputs.commit }}
+          path: Zift
+
+      - name: Install Zig
+        uses: ./ZZZPSTools/.github/actions/install-zig
+
+      - name: Check the tag matches the version in build.zig.zon
+        if: github.ref_type == 'tag'
+        working-directory: ZZZPSTools
+        shell: pwsh
+        run: |
+          $zon = [regex]::Match((Get-Content build.zig.zon -Raw), '\.version = "([^"]+)"').Groups[1].Value
+          if ("v$zon" -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME doesn't match the version in build.zig.zon ($zon)."
+          }
+
+      - name: Run the tests
+        working-directory: ZZZPSTools
+        shell: pwsh
+        run: zig build test --summary line
+
+      - name: Build ZZZPSTools.exe
+        working-directory: ZZZPSTools
+        shell: pwsh
+        run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-windows
+
+      # Tags and hand runs alike: the exe's own details must say the version build.zig.zon does.
+      - name: Check the exe says the version in build.zig.zon
+        working-directory: ZZZPSTools
+        shell: pwsh
+        run: |
+          $zon = [regex]::Match((Get-Content build.zig.zon -Raw), '\.version = "([^"]+)"').Groups[1].Value
+          $info = (Get-Item zig-out/bin/ZZZPSTools.exe).VersionInfo
+          foreach ($says in $info.ProductVersion, $info.FileVersion) {
+            if ($says -ne $zon) {
+              throw "ZZZPSTools.exe says $says, but build.zig.zon says $zon."
+            }
+          }
+
+      - name: Make the zip
+        id: zip
+        working-directory: ZZZPSTools
+        shell: pwsh
+        run: |
+          $name = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "test-$($env:GITHUB_SHA.Substring(0, 8))" }
+          $zip = "ZZZPSTools-$name.zip"
+          Compress-Archive -Path zig-out/bin/ZZZPSTools.exe, README.md, FAQ.md, LICENSE -DestinationPath $zip
+          "zip=$zip" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      - name: Keep the zip with this run
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.zip.outputs.zip }}
+          path: ZZZPSTools/${{ steps.zip.outputs.zip }}
+          retention-days: 7
+
+      # Only the public repo makes releases: a tag in the private copy builds and tests, nothing more.
+      - name: Create or update the release asset
+        if: github.ref_type == 'tag' && github.repository == 'mcbeaver98/ZZZPSTools'
+        working-directory: ZZZPSTools
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIP: ${{ steps.zip.outputs.zip }}
+          ZIFT_COMMIT: ${{ steps.zift.outputs.commit }}
+        run: |
+          $notes = "ZZZPSTools $env:GITHUB_REF_NAME for Windows (x86_64). Unzip it into a short folder you own, such as C:\ZZZPSTools, then see README.md, and FAQ.md if something goes wrong.`n`nBuilt from ZZZPSTools commit $env:GITHUB_SHA and Zift commit $env:ZIFT_COMMIT."
+          gh release create $env:GITHUB_REF_NAME $env:ZIP --draft --title "ZZZPSTools $env:GITHUB_REF_NAME" --notes $notes
+          if ($LASTEXITCODE -ne 0) {
+            gh release upload $env:GITHUB_REF_NAME $env:ZIP --clobber
+          }

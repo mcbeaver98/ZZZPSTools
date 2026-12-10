@@ -1,0 +1,19 @@
+.{
+    .name = .zzzpstools,
+    .version = "0.2.0",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0x17fa3f1ae6077f50,
+    .dependencies = .{
+        // The Zift fork, checked out next to this repo.
+        .zift = .{ .path = "../Zift" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "data",
+        "res",
+        "src",
+        "LICENSE",
+        "README.md",
+    },
+}
