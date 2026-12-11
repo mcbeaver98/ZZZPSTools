@@ -656,7 +656,7 @@ test "an older commit becomes a version entry with the patch for its game versio
     const world = try World.create(allocator);
     defer world.tmp.cleanup();
     const ctx = world.context();
-    const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} })).listing;
+    const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} }, &hosts.sources)).listing;
 
     const entry = (try entryFor(ctx, listing, .battlestats, "0.1.x", testing.history.v333)).?;
     try std.testing.expectEqual(catalog.Source.battlestats, entry.source);
@@ -698,7 +698,7 @@ test "commits that can't be installed are explained" {
     const world = try World.create(allocator);
     defer world.tmp.cleanup();
     const ctx = world.context();
-    const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} })).listing;
+    const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} }, &hosts.sources)).listing;
 
     try std.testing.expect(try entryFor(ctx, listing, .battlestats, "0.1.x", testing.history.v332) == null);
     try std.testing.expect(world.recorder.saw("failure: No patch was made for CNBetaWin3.3.2, so commit a33200000000 can't be installed.\n"));
@@ -721,7 +721,7 @@ test "Ctrl+C stops the patch search" {
     const allocator = arena.allocator();
     const world = try World.create(allocator);
     defer world.tmp.cleanup();
-    const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} })).listing;
+    const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} }, &hosts.sources)).listing;
 
     // A fresh cache: the search would read every patch commit's README.
     zift.requestStop();
@@ -738,7 +738,7 @@ test "what a commit's files say is remembered in commits.zon" {
     const io = std.testing.io;
     const world = try World.create(allocator);
     defer world.tmp.cleanup();
-    const listing = (try hosts.fetchCatalog(allocator, io, world.fake.net(), .{ .entries = &.{} })).listing;
+    const listing = (try hosts.fetchCatalog(allocator, io, world.fake.net(), .{ .entries = &.{} }, &hosts.sources)).listing;
 
     _ = (try entryFor(world.context(), listing, .battlestats, "0.1.x", testing.history.v333)).?;
     _ = try world.tmp.dir.statFile(io, cache_file, .{});
@@ -770,7 +770,7 @@ test "blank answers are never saved, and blanks an older ZZZPSTools saved are re
     const io = std.testing.io;
     const world = try World.create(allocator);
     defer world.tmp.cleanup();
-    const listing = (try hosts.fetchCatalog(allocator, io, world.fake.net(), .{ .entries = &.{} })).listing;
+    const listing = (try hosts.fetchCatalog(allocator, io, world.fake.net(), .{ .entries = &.{} }, &hosts.sources)).listing;
     const h = testing.history;
 
     // What an older ZZZPSTools saved after a bad moment at the sites (the test install had 18 such patch commits).
@@ -822,7 +822,7 @@ test "picking the commit again after 'Try again later' reads the blank notes aga
     const allocator = arena.allocator();
     const world = try World.create(allocator);
     defer world.tmp.cleanup();
-    const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} })).listing;
+    const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} }, &hosts.sources)).listing;
     const h = testing.history;
     const readme_url = try hosts.fileUrl(allocator, hosts.analytics_patch, h.patch333, "README.md");
     const readme = world.fake.pages.fetchRemove(readme_url).?.value;
@@ -848,7 +848,7 @@ test "a patch search that met blank notes says so instead of 'No patch was made'
     }) |case| {
         const world = try World.create(allocator);
         defer world.tmp.cleanup();
-        const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} })).listing;
+        const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} }, &hosts.sources)).listing;
         try world.fake.put(try hosts.branchesUrl(allocator, hosts.analytics_patch),
             \\[{"name":"master","commit":{"id":"4444444444444444444444444444444444444444","timestamp":"2026-09-28T22:15:17+03:00"}},
             \\ {"name":"bricked","commit":{"id":"b333000000000000000000000000000000000000","timestamp":"2026-09-22T12:00:00+02:00"}},

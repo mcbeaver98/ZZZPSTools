@@ -51,7 +51,7 @@
       '<div class="row"><div class="row-text">' + parts.esc(i.title) +
         '<div class="note">' + parts.esc(i.commits) + "</div>" +
         '<div class="note">Game folder: ' + parts.esc(i.folder) + "</div></div></div>" +
-      parts.row("Switch the server or version, or pick another game folder.", null, task("Change setup", "setup")));
+      parts.row(facts.server_choice ? "Switch the server or version, or pick another game folder." : "Switch the version, or pick another game folder.", null, task("Change setup", "setup")));
   }
 
   function gameFiles() {

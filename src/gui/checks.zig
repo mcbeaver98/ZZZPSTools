@@ -369,6 +369,7 @@ const Run = struct {
             .program = self.base.program,
             .now = self.started,
             .free_space = self.base.free_space,
+            .offered = self.base.offered,
         };
         const kept: ?*Kept = if (checks.run(ctx, self.base.version, self.gate)) |found|
             Kept.create(checks.gpa, found, self.started) catch null

@@ -4,6 +4,7 @@ const std = @import("std");
 const zift = @import("zift");
 const build_options = @import("build_options");
 const builder = @import("builder.zig");
+const catalog = @import("catalog.zig");
 const Console = @import("console.zig").Console;
 const gamefiles = @import("gamefiles.zig");
 const gui = @import("gui.zig");
@@ -37,12 +38,20 @@ fn panicked(msg: []const u8, first_trace_addr: ?usize) noreturn {
 
 pub const version = build_options.version;
 
+/// `setup`'s help line: it names a source switch only while Setup offers more than one server.
+const setup_help = if (catalog.offered.len > 1)
+    "  setup    Install the server and patch, or switch source or version"
+else
+    "  setup    Install the server and patch, or switch version";
+
 const usage =
     \\ZZZPSTools {s}: installs and runs a Zenless Zone Zero private server.
     \\
     \\Usage: ZZZPSTools <command>
     \\
-    \\  setup    Install the server and patch, or switch source or version
+    \\
+++ setup_help ++
+    \\
     \\  run      Start the servers and the game; they stop safely when the game closes
     \\  ctl      Change characters, W-Engines, discs and Shiyu Defense / Deadly Assault
     \\           while the servers run
@@ -322,6 +331,12 @@ pub fn main(init: std.process.Init) !u8 {
     };
     ending = try endLine(arena, command, null);
     return 0;
+}
+
+test "setup's help offers switching source only while Setup offers more than one server" {
+    const both = std.mem.indexOf(u8, usage, "  setup    Install the server and patch, or switch source or version\n") != null;
+    const one = std.mem.indexOf(u8, usage, "  setup    Install the server and patch, or switch version\n") != null;
+    try std.testing.expect(if (catalog.offered.len > 1) both and !one else one and !both);
 }
 
 test "help lists update-tool" {

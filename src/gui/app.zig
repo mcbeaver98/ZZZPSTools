@@ -1161,6 +1161,7 @@ pub const Fixture = struct {
             .windows = "10.0.26200",
             .now = fixedNow,
             .free_space = world.free_space,
+            .offered = world.offered,
             .shrink = keptAsTheyCame,
         };
     }

@@ -43,7 +43,7 @@ Your internet usually works fine when you see this. More often, something on you
 
 ZZZPSTools downloads from these sites:
 - **gitea.com:** the Battle-stats server and its patch;
-- **git.xeondev.com:** the upstream Remielle server and its Thaumiel patch;
+- **git.xeondev.com:** the upstream Remielle server and its Thaumiel patch (unavailable for now; only an install already on Upstream uses it);
 - **ziglang.org:** Zig, which builds the server and the patch on your PC;
 - **raw.githubusercontent.com and api.github.com:** the item names, and the check for a newer ZZZPSTools;
 - **zzz.nanoka.cc and zzz.gachabase.net:** names, rotations and pictures for the window. If they can't be reached, the window does without them; nothing else stops.
@@ -106,7 +106,7 @@ Malwarebytes Web Protection blocks git.xeondev.com. To allow it:
    .\ZZZPSTools setup
    ```
 
-Allow the site rather than turning Web Protection off, because `update` needs git.xeondev.com too.
+Allow the site rather than turning Web Protection off, because `update` needs the site too.
 
 ### The site works in PowerShell now, but not in my browser
 

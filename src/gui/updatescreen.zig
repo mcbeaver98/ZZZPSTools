@@ -74,6 +74,8 @@ pub const Inputs = struct {
     unfinished: ?zift.UnfinishedKind = null,
     back: rollback.Verdict,
     now: i64,
+    /// The servers Setup offers: only these are named under Other servers.
+    offered: []const catalog.Source = &catalog.offered,
 };
 
 /// The screen's JSON; `others` apart, since they show only with that setting on.
@@ -227,7 +229,7 @@ pub fn word(allocator: std.mem.Allocator, inputs: Inputs) !Worded {
         if (rows.items.len == 0) try rows.append(allocator, .{ .kind = "none", .title = "You're up to date" });
     }
 
-    const others = try otherServers(allocator, install);
+    const others = try otherServers(allocator, install, inputs.offered);
     const screen: Screen = .{
         .installed = .{
             .title = try setupscreen.installedTitle(allocator, build.selection),
@@ -323,9 +325,9 @@ fn backOf(allocator: std.mem.Allocator, verdict: rollback.Verdict) !Back {
     }
 }
 
-/// The newest entry of each other server whose client is the same kind and newer than both the
-/// build's version and the newest one the installed server lists.
-fn otherServers(allocator: std.mem.Allocator, install: status.Install) ![]const OtherServer {
+/// The newest entry of each other server Setup offers whose client is the same kind and newer than
+/// both the build's version and the newest one the installed server lists.
+fn otherServers(allocator: std.mem.Allocator, install: status.Install, offered: []const catalog.Source) ![]const OtherServer {
     const mine = install.build.selection;
     var baseline = mine.client_version;
     for (install.listing.entries) |entry| {
@@ -333,7 +335,7 @@ fn otherServers(allocator: std.mem.Allocator, install: status.Install) ![]const 
         if (catalog.compareVersions(entry.client_version, baseline) == .gt) baseline = entry.client_version;
     }
     var out: std.ArrayList(OtherServer) = .empty;
-    for ([_]catalog.Source{ .battlestats, .remielle }) |source| {
+    for (offered) |source| {
         if (source == mine.source) continue;
         var newest: ?[]const u8 = null;
         for (install.listing.entries) |entry| {
@@ -456,6 +458,7 @@ fn checkOnce(ctx: setup.Context, version: []const u8, gate: ?status.Gate, build:
         .now = ctx.now,
         .version = version,
         .gate = gate,
+        .offered = ctx.offered,
     });
 
     var newest_commit: ?commits.Commit = null;
@@ -487,7 +490,7 @@ fn checkOnce(ctx: setup.Context, version: []const u8, gate: ?status.Gate, build:
     const back = try rollback.look(quiet_ctx, current);
 
     return .{
-        .worded = try word(ctx.allocator, .{ .facts = facts, .newest_commit = newest_commit, .unfinished = unfinished, .back = back, .now = ctx.now }),
+        .worded = try word(ctx.allocator, .{ .facts = facts, .newest_commit = newest_commit, .unfinished = unfinished, .back = back, .now = ctx.now, .offered = ctx.offered }),
         .build = build.*,
         .checked_at = if (facts.install) |install| install.catalog_time else 0,
         .problem = if (facts.install) |install| install.catalog_problem != null else false,
@@ -880,7 +883,7 @@ test "Other servers names a server with a newer game version than yours offers" 
     const a = arena.allocator();
     const mine = entryOf(.battlestats, "CNBetaWin3.3.4", old_server, patch_one);
     const entries = [_]catalog.Entry{ mine, entryOf(.remielle, "CNBetaWin3.3.5", new_server, patch_one) };
-    const worded = try word(a, .{ .facts = factsOf(.{ .folder = "b", .selection = mine }, &entries), .back = .no_previous, .now = 0 });
+    const worded = try word(a, .{ .facts = factsOf(.{ .folder = "b", .selection = mine }, &entries), .back = .no_previous, .now = 0, .offered = &hosts.sources });
     const others = (try parsed(a, worded.others)).array.items;
     try testing.expectEqual(@as(usize, 1), others.len);
     try testing.expectEqualStrings("Upstream remielle has an update", try string(others[0], "title"));
@@ -893,13 +896,34 @@ test "Other servers names a server with a newer game version than yours offers" 
 
     // Not when the installed server lists that version too, or the other's is another client.
     const both = [_]catalog.Entry{ mine, entryOf(.battlestats, "CNBetaWin3.3.5", new_server, patch_one), entries[1] };
-    const same = try word(a, .{ .facts = factsOf(.{ .folder = "b", .selection = mine }, &both), .back = .no_previous, .now = 0 });
+    const same = try word(a, .{ .facts = factsOf(.{ .folder = "b", .selection = mine }, &both), .back = .no_previous, .now = 0, .offered = &hosts.sources });
     try testing.expectEqualStrings("[]", same.others);
     try testing.expect(same.news.other == null);
     const global = [_]catalog.Entry{ mine, entryOf(.remielle, "OSPRODWin3.3.9", new_server, patch_one) };
-    const away = try word(a, .{ .facts = factsOf(.{ .folder = "b", .selection = mine }, &global), .back = .no_previous, .now = 0 });
+    const away = try word(a, .{ .facts = factsOf(.{ .folder = "b", .selection = mine }, &global), .back = .no_previous, .now = 0, .offered = &hosts.sources });
     try testing.expectEqualStrings("[]", away.others);
     try testing.expect(away.news.other == null);
+}
+
+test "Other servers never names a server Setup doesn't offer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Upstream remielle isn't offered (until the zinni branch), so Battle-stats hears nothing of it.
+    const mine = entryOf(.battlestats, "CNBetaWin3.3.4", old_server, patch_one);
+    const entries = [_]catalog.Entry{ mine, entryOf(.remielle, "CNBetaWin3.3.5", new_server, patch_one) };
+    const worded = try word(a, .{ .facts = factsOf(.{ .folder = "b", .selection = mine }, &entries), .back = .no_previous, .now = 0 });
+    try testing.expectEqualStrings("[]", worded.others);
+    try testing.expect(worded.news.other == null);
+
+    // An install on Upstream still hears of Battle-stats.
+    const up = entryOf(.remielle, "CNBetaWin3.3.4", old_server, patch_one);
+    const newer = [_]catalog.Entry{ up, entryOf(.battlestats, "CNBetaWin3.3.5", new_server, patch_one) };
+    const upstream = try word(a, .{ .facts = factsOf(.{ .folder = "b", .selection = up }, &newer), .back = .no_previous, .now = 0 });
+    const others = (try parsed(a, upstream.others)).array.items;
+    try testing.expectEqual(@as(usize, 1), others.len);
+    try testing.expectEqualStrings("Battle-stats has an update", try string(others[0], "title"));
+    try testing.expectEqualStrings("Battle-stats", upstream.news.other.?);
 }
 
 test "the Update screen offers Update ZZZPSTools when a newer release can be installed" {

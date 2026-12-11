@@ -13,7 +13,23 @@ pub const Source = enum {
             .remielle => "Upstream remielle",
         };
     }
+
+    /// The server's short name, as the window and Setup's lines say it.
+    pub fn name(self: Source) []const u8 {
+        return switch (self) {
+            .battlestats => "Battle-stats",
+            .remielle => "Upstream remielle",
+        };
+    }
 };
+
+/// The servers Setup offers, in the order it asks. Upstream remielle is off for now, until its
+/// new zinni branch is supported (the owner, 2026-12-11): adding `.remielle` here turns it back on.
+/// The window's preview keeps its own copy, `offeredServers` in src/gui/page/preview.js, which a
+/// test in gui/commands.zig holds to this list.
+/// An install already on Upstream keeps working; only Setup leaves it out, and the version check
+/// reads a server only when it's offered or installed (`hosts.toRead`).
+pub const offered = [_]Source{.battlestats};
 
 pub const Part = struct {
     branch: []const u8,
@@ -313,6 +329,12 @@ test "the patch's version and game program come from its README and launcher" {
     try std.testing.expectEqualStrings("ZenlessZoneZero.exe", exeName("const exe_name = \"ZenlessZoneZero.exe\";").?);
     try std.testing.expect(exeName("const exe_name = \"..\\\\evil.exe\";") == null);
     try std.testing.expect(exeName("const exe_name = \"notes.txt\";") == null);
+}
+
+test "Setup offers only Battle-stats until the zinni branch is supported" {
+    try std.testing.expectEqualSlices(Source, &.{.battlestats}, &offered);
+    try std.testing.expectEqualStrings("Battle-stats", Source.battlestats.name());
+    try std.testing.expectEqualStrings("Upstream remielle", Source.remielle.name());
 }
 
 test "only 0.1.x, 0.1.x-* and prod server branches are used" {

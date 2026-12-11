@@ -6,6 +6,7 @@
 const std = @import("std");
 const zift = @import("zift");
 const builder = @import("../builder.zig");
+const catalog = @import("../catalog.zig");
 const console = @import("../console.zig");
 const events_mod = @import("../events.zig");
 const gameinfo = @import("../gameinfo.zig");
@@ -293,6 +294,8 @@ pub const Base = struct {
     /// Unix seconds now, for `setup.Context.now`.
     now: *const fn (std.Io) i64,
     free_space: *const fn (std.Io, []const u8) anyerror!?u64 = zift.freeSpace,
+    /// The servers Setup offers, for every task's and check's `setup.Context`.
+    offered: []const catalog.Source = &catalog.offered,
     /// Milliseconds on a clock that only moves forward, for speeds and "so far". Tests move their own.
     ms: *const fn (std.Io) i64 = awakeMs,
     /// How each picture the window gets is shrunk. Tests keep them as they came.
@@ -1168,6 +1171,7 @@ const Run = struct {
             .program = base.program,
             .now = base.now(io),
             .free_space = base.free_space,
+            .offered = base.offered,
         };
         // Zift's progress numbers on the task's writer come to the task while it runs. The
         // writer stays put (the Run is on the heap) until it's no longer watched.

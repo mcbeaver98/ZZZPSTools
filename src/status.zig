@@ -42,6 +42,8 @@ pub const Context = struct {
     version: []const u8,
     /// Set by the window while its tasks may run; the command line has none.
     gate: ?Gate = null,
+    /// The servers Setup offers: with the installed one, the servers whose list is read.
+    offered: []const catalog.Source = &catalog.offered,
 };
 
 /// Everything `status` tells, as plain data, for the CLI's lines and the window's screens.
@@ -168,7 +170,7 @@ fn gatherInstall(ctx: Context, root: std.Io.Dir, current: *state_mod.State, buil
 const Refreshed = struct { listing: catalog.Listing, fresh: bool, catalog_time: i64, problem: ?Problem = null };
 
 fn refreshCatalog(ctx: Context, root: std.Io.Dir, current: *state_mod.State, installed: catalog.Source) !Refreshed {
-    const fetched = try hosts.fetchCatalog(ctx.allocator, ctx.io, ctx.net, .{ .entries = current.catalog, .heads = current.heads });
+    const fetched = try hosts.fetchCatalog(ctx.allocator, ctx.io, ctx.net, .{ .entries = current.catalog, .heads = current.heads }, try hosts.toRead(ctx.allocator, ctx.offered, installed));
     // Another server's site that can't be read doesn't matter here: only the log says so.
     for (fetched.missed) |missed| if (missed.source != installed)
         ctx.events.note("The list of versions for {s} couldn't be downloaded ({s}), so its saved part is kept.", .{ missed.source.title(), @errorName(missed.err) });
@@ -812,7 +814,7 @@ test "status keeps what another window saved while it checked for updates" {
     var fake: net_mod.Fake = .{ .allocator = allocator };
     try testing.addRemote(allocator, &fake);
     var recorder: Recorder = .init(allocator, &.{});
-    const refreshed = try refreshCatalog(.{ .allocator = allocator, .io = io, .layout = .{ .root = root }, .net = fake.net(), .system = no_windows.system(), .events = recorder.events(), .now = 1790622917, .version = "0.1.0" }, tmp.dir, &current, .battlestats);
+    const refreshed = try refreshCatalog(.{ .allocator = allocator, .io = io, .layout = .{ .root = root }, .net = fake.net(), .system = no_windows.system(), .events = recorder.events(), .now = 1790622917, .version = "0.1.0", .offered = &hosts.sources }, tmp.dir, &current, .battlestats);
     try std.testing.expect(refreshed.fresh);
     const saved = try state_mod.load(allocator, io, tmp.dir);
     try std.testing.expectEqualStrings("c", saved.active.?.folder);
@@ -985,13 +987,15 @@ test "a Battle-stats install checks for updates without Upstream's site" {
     const install = facts.install.?;
     try std.testing.expect(install.catalog_problem == null);
     try std.testing.expectEqual(@as(i64, 1790622917), install.catalog_time);
-    // Battle-stats' part is fresh; Upstream's is the saved one.
+    // Battle-stats' part is fresh. Upstream isn't offered (until the zinni branch), so its site
+    // is never asked and its saved part is dropped.
     try std.testing.expect(hasVersion(install.listing.entries, .battlestats, "CNBetaWin3.3.6"));
-    try std.testing.expect(hasVersion(install.listing.entries, .remielle, "CNBetaWin3.3.5"));
+    try std.testing.expect(!hasVersion(install.listing.entries, .remielle, "CNBetaWin3.3.5"));
+    try std.testing.expectEqual(@as(usize, 100), world.fake.scripted.items[0].times);
     const kept = try state_mod.load(a, io, world.tmp.dir);
     try std.testing.expectEqual(@as(i64, 1790622917), kept.catalog_time);
     try std.testing.expect(hasVersion(kept.catalog, .battlestats, "CNBetaWin3.3.6"));
-    try std.testing.expect(hasVersion(kept.catalog, .remielle, "CNBetaWin3.3.5"));
+    try std.testing.expect(!hasVersion(kept.catalog, .remielle, "CNBetaWin3.3.5"));
 
     try print(a, recorder.events(), facts);
     try std.testing.expect(!recorder.saw("Can't check for updates"));
@@ -1626,7 +1630,10 @@ test "a failed check is a fact, said in its place" {
     const world = try savedListWorld(a);
     defer world.tmp.cleanup();
     var recorder: Recorder = .init(a, &.{});
-    const facts = try gather(world.context(a, &recorder));
+    var ctx = world.context(a, &recorder);
+    // Both servers read: one site fails, the other answers.
+    ctx.offered = &hosts.sources;
+    const facts = try gather(ctx);
     try std.testing.expectEqual(@as(usize, 0), recorder.log.written().len);
     const problem = facts.install.?.catalog_problem.?;
     try std.testing.expectEqual(@as(u16, 403), problem.failure.?.status);

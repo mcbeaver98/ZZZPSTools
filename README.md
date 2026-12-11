@@ -2,7 +2,7 @@
 
 Installs, updates and runs a private server for Zenless Zone Zero on Windows. It brings together:
 
-- **Remielle**, the server (upstream remielle, or the Battle-stats fork `analytics.moe/analytics-server` on gitea.com);
+- **Remielle**, the server: the Battle-stats fork `analytics.moe/analytics-server` on gitea.com, or upstream remielle (unavailable for now, so setup installs Battle-stats);
 - **Thaumiel**, the client patch (Battle-stats uses its own copy, `analytics.moe/analytics-patch`);
 - **Zift**, which updates the game client with `.ziff` files or hdiff update packages;
 - **ctl** menus that change characters, W-Engines, drive discs and Shiyu Defense / Deadly Assault while the server runs.
@@ -34,7 +34,7 @@ ZZZPSTools and the programs it builds aren't signed, so Windows asks before it r
 
 In PowerShell, type them as `.\ZZZPSTools <command>` in the ZZZPSTools folder.
 
-- `ZZZPSTools setup`: install the server and patch, or switch source or version. The Version list ends with "An older commit...", which installs an older commit of the server instead of the newest of a version (see "Older commits" below). If the game is newer than the version or commit you picked, it asks what now instead of asking for an update file. If a save is missing characters the new build has, it asks whether to add them; the save is backed up first.
+- `ZZZPSTools setup`: install the server and patch, or switch version. Upstream remielle is unavailable for now, so it installs Battle-stats without asking which server. The Version list ends with "An older commit...", which installs an older commit of the server instead of the newest of a version (see "Older commits" below). If the game is newer than the version or commit you picked, it asks what now instead of asking for an update file. If a save is missing characters the new build has, it asks whether to add them; the save is backed up first.
 - `ZZZPSTools run`: start the servers and the game. When the game closes, changes are saved and the servers stop. If the game is a different version from the one the installed server is for, it says the game most likely won't connect and asks "Start anyway?" (no is preselected); a game whose version can't be read is still refused.
 - `ZZZPSTools ctl`: the ctl menus, from a second window while `run` is active.
 - `ZZZPSTools update`: get newer server and patch versions. It asks "Install which?", with these entries when they apply:

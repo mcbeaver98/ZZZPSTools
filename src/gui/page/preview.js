@@ -66,13 +66,19 @@
   // The update reminder was closed: hidden until the next launch.
   let reminderClosed = false;
 
+  // catalog.offered: the servers Setup offers. Upstream remielle is off until its zinni branch is
+  // supported; adding "upstream" turns it back on, here as in the engine.
+  const offeredServers = ["battlestats"];
+  // Whether the server that isn't installed is offered: only then is it named under Other servers.
+  function otherOffered() { return offeredServers.indexOf(world.installed === "upstream" ? "battlestats" : "upstream") >= 0; }
+
   // What the last check found, as updatescreen.News: "partway", "available", "tool", "other" or null.
   function newsOf() {
     if (world.installed === "none") return world.newer ? "tool" : null;
     if (world.avail === "partway" || world.avail === "stepped") return "partway";
     if (world.avail === "game" || world.avail === "build" || world.avail === "both") return "available";
     if (world.newer) return "tool";
-    return world.other ? "other" : null;
+    return world.other && otherOffered() ? "other" : null;
   }
 
   // The reminder and the dot, as the engine's checks.notice words them.
@@ -195,6 +201,7 @@
       },
       busy: busyReason(),
       servers: world.servers,
+      server_choice: offeredServers.length > 1,
     };
   }
 
@@ -364,7 +371,7 @@
         installed: null, failed: "ZZZPSTools isn't set up yet. Set it up first, in Setup.", problem: null, available: [],
         older: { off: null }, back: { can: false, reason: backReason() }, tool: toolSection(),
       },
-      others: setUp && world.other ? [{
+      others: setUp && world.other && otherOffered() ? [{
         title: otherName() + " has an update",
         note: otherName() + " has " + otherNewest + ", which " + sourceName() + " doesn't have yet. You can switch servers in Setup.", button: "Go to Setup",
       }] : [],
@@ -1026,11 +1033,14 @@
     await api.sleep(800);
 
     api.step("server");
-    const source = await api.ask({
-      kind: "choose", label: "Server", choices: ["Battle-stats", "Upstream remielle"], default: world.installed === "upstream" ? 1 : 0,
-      note: serverNotes.question, choice_notes: serverNotes.choices,
-    });
-    const battlestats = source === 0;
+    let battlestats = true;
+    if (offeredServers.length > 1) {
+      const source = await api.ask({
+        kind: "choose", label: "Server", choices: ["Battle-stats", "Upstream remielle"], default: world.installed === "upstream" ? 1 : 0,
+        note: serverNotes.question, choice_notes: serverNotes.choices,
+      });
+      battlestats = source === 0;
+    } else api.say("info", "Upstream remielle is unavailable for now, so Battle-stats is used.");
 
     api.step("version");
     const versions = [named + " - CN Beta"];

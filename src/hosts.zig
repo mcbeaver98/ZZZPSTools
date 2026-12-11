@@ -132,6 +132,17 @@ fn patchBranches(allocator: std.mem.Allocator, io: std.Io, net: Net, repo: Repo)
 /// The server sources, in the order the list is read and shown.
 pub const sources = [_]catalog.Source{ .battlestats, .remielle };
 
+/// The sources whose part of the list is read: those Setup offers, and the installed one (an
+/// install on a server no longer offered still checks its own updates), in `sources`' order.
+pub fn toRead(allocator: std.mem.Allocator, offered: []const catalog.Source, installed: ?catalog.Source) ![]const catalog.Source {
+    var out: std.ArrayList(catalog.Source) = .empty;
+    for (sources) |source| {
+        const wanted = installed == source or std.mem.indexOfScalar(catalog.Source, offered, source) != null;
+        if (wanted) try out.append(allocator, source);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 /// A server whose part of the list couldn't be read: why, with the network's last failure
 /// copied then (the next request replaces it).
 pub const Missed = struct { source: catalog.Source, err: anyerror, failure: ?net_mod.Failure };
@@ -141,16 +152,18 @@ pub const Fetched = struct {
     listing: catalog.Listing,
     /// In `sources`' order; empty when every part is fresh.
     missed: []const Missed,
+    /// The sources that were to be read (`toRead`); the others have no part in `listing`.
+    read: []const catalog.Source,
 
-    /// Why `source`'s part is the saved one, or null when it's fresh.
+    /// Why `source`'s part is the saved one, or null when it's fresh (or wasn't read).
     pub fn missedFor(self: Fetched, source: catalog.Source) ?Missed {
         for (self.missed) |missed| if (missed.source == source) return missed;
         return null;
     }
 
-    /// Whether nothing could be read: the list is the saved one.
+    /// Whether nothing that was to be read could be: the list is the saved one.
     pub fn none(self: Fetched) bool {
-        return self.missed.len == sources.len;
+        return self.missed.len == self.read.len;
     }
 };
 
@@ -160,11 +173,13 @@ pub const Fetched = struct {
 /// so a blocked site never holds back the other (seen 2026-12-10: a router blocking
 /// git.xeondev.com stopped a Battle-stats install's update checks). Only error.OutOfMemory and
 /// error.Canceled are returned. Use an arena: everything is allocated with `allocator`.
-pub fn fetchCatalog(allocator: std.mem.Allocator, io: std.Io, net: Net, saved: catalog.Listing) !Fetched {
+/// Only the sources in `read` are fetched (see `toRead`); another's saved part is dropped.
+pub fn fetchCatalog(allocator: std.mem.Allocator, io: std.Io, net: Net, saved: catalog.Listing, read: []const catalog.Source) !Fetched {
     var entries: std.ArrayList(catalog.Entry) = .empty;
     var heads: std.ArrayList(catalog.Head) = .empty;
     var missed: std.ArrayList(Missed) = .empty;
     for (sources) |source| {
+        if (std.mem.indexOfScalar(catalog.Source, read, source) == null) continue;
         const part = readSource(allocator, io, net, source) catch |err| {
             if (err == error.OutOfMemory or err == error.Canceled) return err;
             try missed.append(allocator, .{ .source = source, .err = err, .failure = if (net.lastFailure()) |failure| failure.* else null });
@@ -178,6 +193,7 @@ pub fn fetchCatalog(allocator: std.mem.Allocator, io: std.Io, net: Net, saved: c
     return .{
         .listing = .{ .entries = try entries.toOwnedSlice(allocator), .heads = try heads.toOwnedSlice(allocator) },
         .missed = try missed.toOwnedSlice(allocator),
+        .read = read,
     };
 }
 
@@ -244,7 +260,7 @@ test "the catalog is read from every branch's files" {
     const allocator = arena.allocator();
     var fake: @import("net.zig").Fake = .{ .allocator = allocator };
     try @import("testing.zig").addRemote(allocator, &fake);
-    const listing = (try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} })).listing;
+    const listing = (try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} }, &sources)).listing;
     const entries = listing.entries;
     try std.testing.expectEqual(@as(usize, 3), listing.heads.len);
     try std.testing.expectEqual(catalog.Source.battlestats, listing.heads[0].source);
@@ -262,6 +278,49 @@ test "the catalog is read from every branch's files" {
     try std.testing.expectEqualStrings("prod", entries[2].patch.branch);
 }
 
+test "only the offered servers and the installed one are read" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualSlices(catalog.Source, &.{.battlestats}, try toRead(a, &.{.battlestats}, null));
+    try std.testing.expectEqualSlices(catalog.Source, &.{.battlestats}, try toRead(a, &.{.battlestats}, .battlestats));
+    try std.testing.expectEqualSlices(catalog.Source, &.{ .battlestats, .remielle }, try toRead(a, &.{.battlestats}, .remielle));
+    // Always in `sources`' order.
+    try std.testing.expectEqualSlices(catalog.Source, &.{ .battlestats, .remielle }, try toRead(a, &.{ .remielle, .battlestats }, null));
+}
+
+test "a server that isn't read is neither fetched nor kept" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const fixtures = @import("testing.zig");
+    var fake: @import("net.zig").Fake = .{ .allocator = allocator };
+    try fixtures.addRemote(allocator, &fake);
+    try fake.failWith("https://git.xeondev.com/", .{ .status = 403 }, 1000);
+    var kept = state_sample;
+    kept.source = .remielle;
+    kept.client_version = "CNBetaWin3.3.5";
+    const saved_head: catalog.Head = .{ .source = .remielle, .branch = "0.1.x", .commit = "cccccccccccccccccccccccccccccccccccccccc", .zig = "0.16.0", .versions = &.{"CNBetaWin3.3.5"} };
+    const saved: catalog.Listing = .{ .entries = &.{kept}, .heads = &.{saved_head} };
+
+    const fetched = try fetchCatalog(allocator, std.testing.io, fake.net(), saved, &.{.battlestats});
+    try std.testing.expectEqual(@as(usize, 0), fetched.missed.len);
+    try std.testing.expect(!fetched.none());
+    try std.testing.expect(fetched.listing.entries.len > 0);
+    for (fetched.listing.entries) |entry| try std.testing.expectEqual(catalog.Source.battlestats, entry.source);
+    for (fetched.listing.heads) |head| try std.testing.expectEqual(catalog.Source.battlestats, head.source);
+    // git.xeondev.com was never asked.
+    try std.testing.expectEqual(@as(usize, 1000), fake.scripted.items[0].times);
+
+    // Battle-stats' site blocked too: nothing that was read could be read.
+    try fake.failWith("https://gitea.com/", .{ .status = 403 }, 1000);
+    const blocked = try fetchCatalog(allocator, std.testing.io, fake.net(), saved, &.{.battlestats});
+    try std.testing.expect(blocked.none());
+    try std.testing.expectEqual(@as(usize, 1), blocked.missed.len);
+    try std.testing.expectEqual(catalog.Source.battlestats, blocked.missed[0].source);
+    try std.testing.expectEqual(@as(usize, 1000), fake.scripted.items[0].times);
+}
+
 test "a server whose site can't be read keeps its saved part, and the other is read fresh" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -274,7 +333,7 @@ test "a server whose site can't be read keeps its saved part, and the other is r
     kept.source = .remielle;
     kept.client_version = "CNBetaWin3.3.5";
     const saved_head: catalog.Head = .{ .source = .remielle, .branch = "0.1.x", .commit = "cccccccccccccccccccccccccccccccccccccccc", .zig = "0.16.0", .versions = &.{"CNBetaWin3.3.5"} };
-    const fetched = try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{ state_sample, kept }, .heads = &.{saved_head} });
+    const fetched = try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{ state_sample, kept }, .heads = &.{saved_head} }, &sources);
 
     try std.testing.expectEqual(@as(usize, 1), fetched.missed.len);
     const missed = fetched.missedFor(.remielle).?;
@@ -293,7 +352,7 @@ test "a server whose site can't be read keeps its saved part, and the other is r
 
     // Neither site: the saved list, both named.
     try fake.failWith(try branchesUrl(allocator, battlestats), .{ .status = 403 }, 100);
-    const offline = try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{ state_sample, kept }, .heads = &.{saved_head} });
+    const offline = try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{ state_sample, kept }, .heads = &.{saved_head} }, &sources);
     try std.testing.expect(offline.none());
     try std.testing.expectEqual(@as(usize, 2), offline.listing.entries.len);
     try std.testing.expectEqualStrings(state_sample.server.commit, offline.listing.entries[0].server.commit);
@@ -341,7 +400,7 @@ test "each source pairs with its own patch" {
         try fake.put(try fileUrl(allocator, patch[0], patch[1], "build.zig.zon"), fixtures.build_zon);
     }
 
-    const listing = (try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} })).listing;
+    const listing = (try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} }, &sources)).listing;
     try std.testing.expectEqual(@as(usize, 2), listing.entries.len);
     try std.testing.expectEqual(catalog.Source.battlestats, listing.entries[0].source);
     try std.testing.expectEqualStrings("CNBetaWin3.5.1", listing.entries[0].client_version);
@@ -364,7 +423,7 @@ test "a branch whose newest commit has no patch keeps its head" {
     try fake.put(try fileUrl(allocator, battlestats, newest, "dpsv/config.zon"), ".{ .listen_address = \"127.0.0.1:12401\", .versions = .{ .@\"CNBetaWin3.3.5\" = .{ .servers = .{\"remielle\"} } } }");
     try fake.put(try fileUrl(allocator, battlestats, newest, "build.zig.zon"), fixtures.build_zon);
 
-    const listing = (try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} })).listing;
+    const listing = (try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} }, &sources)).listing;
     for (listing.entries) |entry| try std.testing.expect(entry.source != .battlestats);
     const head = catalog.headOf(listing.heads, .battlestats, "0.1.x").?;
     try std.testing.expectEqualStrings(newest, head.commit);

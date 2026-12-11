@@ -4,6 +4,7 @@
 //! time (`task`). Adding a command is a function, a row and a test.
 
 const std = @import("std");
+const catalog = @import("../catalog.zig");
 const log_mod = @import("../log.zig");
 const logs = @import("../logs.zig");
 const older = @import("../older.zig");
@@ -664,6 +665,24 @@ test "every command and every screen has an answer in the preview" {
             std.debug.print("the preview has no screen {s}\n", .{quoted});
             return error.NotInThePreview;
         }
+    }
+}
+
+test "the preview offers the same servers as Setup" {
+    // Turning Upstream back on in `catalog.offered` must turn it on in the preview too.
+    const preview = @embedFile("page/preview.js");
+    comptime var expected: []const u8 = "const offeredServers = [";
+    inline for (catalog.offered, 0..) |source, i| {
+        const name = switch (source) {
+            .battlestats => "battlestats",
+            .remielle => "upstream",
+        };
+        expected = expected ++ (if (i > 0) ", " else "") ++ "\"" ++ name ++ "\"";
+    }
+    expected = expected ++ "];";
+    if (std.mem.indexOf(u8, preview, expected) == null) {
+        std.debug.print("the preview has no line {s}\n", .{expected});
+        return error.NotInThePreview;
     }
 }
 

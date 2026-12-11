@@ -45,6 +45,9 @@ pub const Context = struct {
     /// Unix seconds, for backup names and the saved version list.
     now: i64,
     free_space: *const fn (std.Io, []const u8) anyerror!?u64 = zift.freeSpace,
+    /// The servers Setup offers (`catalog.offered`). The test world offers both, as Setup will
+    /// again once Upstream's zinni branch is supported, so its tests keep both forms covered.
+    offered: []const catalog.Source = &catalog.offered,
 };
 
 pub fn run(ctx: Context) !void {
@@ -283,9 +286,10 @@ pub fn refuseRoot(ctx: Context, problem: layout_mod.RootProblem) error{Reported}
 pub fn refreshCatalog(ctx: Context, root: std.Io.Dir, current: *state_mod.State, installed: ?catalog.Source) !catalog.Listing {
     ctx.events.say(.info, "Checking which versions are available...", .{});
     const saved: catalog.Listing = .{ .entries = current.catalog, .heads = current.heads };
-    const fetched = try hosts.fetchCatalog(ctx.allocator, ctx.io, ctx.net, saved);
+    const active_source: ?catalog.Source = if (current.active) |active| active.selection.source else null;
+    const fetched = try hosts.fetchCatalog(ctx.allocator, ctx.io, ctx.net, saved, try hosts.toRead(ctx.allocator, ctx.offered, active_source));
     if (fetched.none()) {
-        const missed = fetched.missedFor(installed orelse hosts.sources[0]).?;
+        const missed = if (installed) |source| fetched.missedFor(source).? else fetched.missed[0];
         if (current.catalog.len == 0 and current.heads.len == 0) {
             ctx.events.say(.failure, "Can't download the list of versions, and there's no saved copy yet.", .{});
             words.explain(ctx.events, missed.err, if (missed.failure) |*failure| failure else null);
@@ -324,15 +328,14 @@ fn hasPart(listing: catalog.Listing, source: catalog.Source) bool {
 }
 
 /// What a window shows under the "Server" question: what both servers do, then one note for each
-/// choice (Battle-stats, then Upstream), whose last sentence is worked out from `listing`.
-pub fn serverNotes(allocator: std.mem.Allocator, listing: catalog.Listing) !events_mod.Notes {
-    const bases = [_][]const u8{
-        "Remielle with battle stats added. After every battle it saves the battle's report and each agent's gear, shows a summary of damage, daze and anomaly, and fills the Battles screen. Works with a combat logger and ZZZ Combat Analytics.",
-        "The original Remielle server, by xeondev. It usually gets updates the soonest, but has the most limited feature set: no battle reports, summaries or Battles screen.",
-    };
-    const sources = [_]catalog.Source{ .battlestats, .remielle };
-    const choices = try allocator.alloc(?[]const u8, sources.len);
-    for (sources, bases, choices) |source, base, *choice| {
+/// choice (each server in `offered`, in its order), whose last sentence is worked out from `listing`.
+pub fn serverNotes(allocator: std.mem.Allocator, listing: catalog.Listing, offered: []const catalog.Source) !events_mod.Notes {
+    const choices = try allocator.alloc(?[]const u8, offered.len);
+    for (offered, choices) |source, *choice| {
+        const base = switch (source) {
+            .battlestats => "Remielle with battle stats added. After every battle it saves the battle's report and each agent's gear, shows a summary of damage, daze and anomaly, and fills the Battles screen. Works with a combat logger and ZZZ Combat Analytics.",
+            .remielle => "The original Remielle server, by xeondev. It usually gets updates the soonest, but has the most limited feature set: no battle reports, summaries or Battles screen.",
+        };
         choice.* = try std.fmt.allocPrint(allocator, "{s} {s}", .{ base, try versionsSentence(allocator, listing, source) });
     }
     return .{
@@ -361,13 +364,27 @@ fn versionsSentence(allocator: std.mem.Allocator, listing: catalog.Listing, sour
     return std.fmt.allocPrint(allocator, "One version: {s}.", .{entry.client_version});
 }
 
+/// "Server", asked only while Setup offers more than one (`ctx.offered`). With one, it's used, and
+/// one line says which server isn't offered and which is used instead.
 fn pickSource(ctx: Context, current: state_mod.State, listing: catalog.Listing) !catalog.Source {
-    const sources = [_]catalog.Source{ .battlestats, .remielle };
-    var default_source: usize = 0;
-    if (current.active) |active| default_source = if (active.selection.source == .remielle) 1 else 0;
     ctx.events.hint(.{ .step = .server });
-    ctx.events.hint(.{ .notes = try serverNotes(ctx.allocator, listing) });
-    return sources[try ctx.events.prompter.choose("Server", &.{ catalog.Source.battlestats.title(), catalog.Source.remielle.title() }, default_source)];
+    if (ctx.offered.len == 1) {
+        const used = ctx.offered[0];
+        for (std.enums.values(catalog.Source)) |source| {
+            if (source == used) continue;
+            ctx.events.say(.info, "{s} is unavailable for now, so {s} is used.", .{ source.name(), used.name() });
+            break;
+        }
+        return used;
+    }
+    var default_source: usize = 0;
+    if (current.active) |active| {
+        if (std.mem.indexOfScalar(catalog.Source, ctx.offered, active.selection.source)) |index| default_source = index;
+    }
+    const titles = try ctx.allocator.alloc([]const u8, ctx.offered.len);
+    for (ctx.offered, titles) |source, *title| title.* = source.title();
+    ctx.events.hint(.{ .notes = try serverNotes(ctx.allocator, listing, ctx.offered) });
+    return ctx.offered[try ctx.events.prompter.choose("Server", titles, default_source)];
 }
 
 /// What was picked when the game turned out newer (spec 3.5).
@@ -1681,6 +1698,8 @@ pub const World = struct {
     system: testing.FakeSystem = .{},
     free_space: *const fn (std.Io, []const u8) anyerror!?u64 = plentyOfSpace,
     now: i64 = 1790622917,
+    /// Both servers, as Setup offers them once Upstream is back; `&catalog.offered` for what ships.
+    offered: []const catalog.Source = &hosts.sources,
 
     /// A ZZZPSTools folder with nothing installed, the pretend source repos and downloads,
     /// and room for game folders next to it. Also used by `update`'s and the other commands' tests.
@@ -1718,6 +1737,7 @@ pub const World = struct {
             .program = .{ .pid = 100, .path = "C:\\ZZZPSTools\\ZZZPSTools.exe" },
             .now = self.now,
             .free_space = self.free_space,
+            .offered = self.offered,
         };
     }
 
@@ -2345,6 +2365,58 @@ fn testEntry(source: catalog.Source, version: []const u8, branch: []const u8) ca
 const battlestats_base = "Remielle with battle stats added. After every battle it saves the battle's report and each agent's gear, shows a summary of damage, daze and anomaly, and fills the Battles screen. Works with a combat logger and ZZZ Combat Analytics.";
 const upstream_base = "The original Remielle server, by xeondev. It usually gets updates the soonest, but has the most limited feature set: no battle reports, summaries or Battles screen.";
 
+test "with only Battle-stats offered, setup doesn't ask Server and says why" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.init(allocator);
+    defer world.deinit();
+    world.offered = &catalog.offered;
+    try world.fake.failWith("https://git.xeondev.com/", .{ .status = 403 }, 1000);
+    const game_path = try world.at("game");
+    try testing.writeGame(allocator, std.testing.io, game_path, "CNBetaWin3.3.4");
+
+    var recorder: Recorder = .init(allocator, &.{
+        .{ .choose = 0 }, // Version: CNBetaWin3.3.4
+        .{ .choose = 0 }, // Game: a folder I already have
+        .{ .text = game_path },
+        .{ .yes_no = false }, // No live audio
+        .{ .yes_no = false }, // No combat logger
+    });
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(!recorder.asked("Server ["));
+    try std.testing.expect(recorder.saw("info: Upstream remielle is unavailable for now, so Battle-stats is used."));
+    const saved = try world.state();
+    try std.testing.expectEqual(catalog.Source.battlestats, saved.active.?.selection.source);
+    for (saved.catalog) |entry| try std.testing.expectEqual(catalog.Source.battlestats, entry.source);
+    // git.xeondev.com was never asked.
+    try std.testing.expectEqual(@as(usize, 1000), world.fake.scripted.items[0].times);
+}
+
+test "an install on Upstream that sets up again moves to Battle-stats without being asked" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.init(allocator);
+    defer world.deinit();
+    const game_path = try world.at("game");
+    try testing.writeGame(allocator, std.testing.io, game_path, "CNBetaWin3.3.4");
+    // Installed while both were offered: Upstream, CNBetaWin3.3.4, a folder I already have, no live audio.
+    var upstream: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .text = game_path }, .{ .yes_no = false } });
+    try world.setup(&upstream);
+    try std.testing.expectEqual(catalog.Source.remielle, (try world.state()).active.?.selection.source);
+
+    world.offered = &catalog.offered;
+    // Version, keep the current game folder, no live audio, no combat logger.
+    var again: Recorder = .init(allocator, &.{ .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = false }, .{ .yes_no = false } });
+    try world.setup(&again);
+    try std.testing.expect(again.finished());
+    try std.testing.expect(!again.asked("Server ["));
+    try std.testing.expect(again.saw("info: Upstream remielle is unavailable for now, so Battle-stats is used."));
+    try std.testing.expectEqual(catalog.Source.battlestats, (try world.state()).active.?.selection.source);
+}
+
 test "the server notes follow the versions the list really has" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2355,13 +2427,13 @@ test "the server notes follow the versions the list really has" {
         testEntry(.remielle, "CNBetaWin3.4.2", "0.1.x"),
         testEntry(.remielle, "OSWin3.4.0", "0.1.x-3.4.0"),
         testEntry(.remielle, "CNWin3.4.0", "prod"),
-    } });
+    } }, &hosts.sources);
     try std.testing.expectEqualStrings("Both run the game, and both let you change characters, gear and Shiyu Defense / Deadly Assault while you play. You can switch later in Setup.", mixed.question.?);
     try std.testing.expectEqual(@as(usize, 2), mixed.choices.len);
     try std.testing.expectEqualStrings(battlestats_base ++ " One version: the newest CN Beta.", mixed.choices[0].?);
     try std.testing.expectEqualStrings(upstream_base ++ " More versions to choose from, including Live (prod), which emulates the currently available live version of ZZZ.", mixed.choices[1].?);
 
-    const upstream_only = try serverNotes(allocator, .{ .entries = &.{testEntry(.remielle, "CNBetaWin3.4.2", "0.1.x")} });
+    const upstream_only = try serverNotes(allocator, .{ .entries = &.{testEntry(.remielle, "CNBetaWin3.4.2", "0.1.x")} }, &hosts.sources);
     try std.testing.expectEqualStrings(battlestats_base ++ " No version has a matching patch right now.", upstream_only.choices[0].?);
     try std.testing.expectEqualStrings(upstream_base ++ " One version: the newest CN Beta.", upstream_only.choices[1].?);
 
@@ -2369,11 +2441,11 @@ test "the server notes follow the versions the list really has" {
         testEntry(.battlestats, "CNWin3.4.0", "prod"),
         testEntry(.remielle, "OSWin3.4.0", "0.1.x"),
         testEntry(.remielle, "OSWin3.3.0", "0.1.x-3.3.0"),
-    } });
+    } }, &hosts.sources);
     try std.testing.expectEqualStrings(battlestats_base ++ " One version: Live (prod), which emulates the currently available live version of ZZZ.", others.choices[0].?);
     try std.testing.expectEqualStrings(upstream_base ++ " More versions to choose from.", others.choices[1].?);
 
-    const odd = try serverNotes(allocator, .{ .entries = &.{testEntry(.battlestats, "OSWin3.4.0", "0.1.x")} });
+    const odd = try serverNotes(allocator, .{ .entries = &.{testEntry(.battlestats, "OSWin3.4.0", "0.1.x")} }, &hosts.sources);
     try std.testing.expectEqualStrings(battlestats_base ++ " One version: OSWin3.4.0.", odd.choices[0].?);
 }
 

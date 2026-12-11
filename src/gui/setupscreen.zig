@@ -38,6 +38,8 @@ pub fn facts(look: worker.Look, _: std.json.Value) ![]const u8 {
         .installed = try installedPart(a, current),
         .busy = try menu.busyReason(a, look.servers, look.task_label),
         .servers = @tagName(look.servers),
+        // Whether Change setup can switch the server: more than one offered (`catalog.offered`).
+        .server_choice = catalog.offered.len > 1,
     }, .{});
 }
 
@@ -54,10 +56,7 @@ fn installedPart(allocator: std.mem.Allocator, current: state_mod.State) !?Insta
 
 /// The server's name as the window says it (no "(adds combat logs)").
 pub fn sourceName(source: catalog.Source) []const u8 {
-    return switch (source) {
-        .battlestats => "Battle-stats",
-        .remielle => "Upstream remielle",
-    };
+    return source.name();
 }
 
 /// "<Battle-stats or Upstream remielle> for <client version>".
@@ -121,7 +120,9 @@ test "Setup shows what's installed, and why its buttons are off" {
     const world = try World.init(a);
     defer world.deinit();
 
-    try std.testing.expectEqualStrings("{\"installed\":null,\"busy\":null,\"servers\":\"stopped\"}", try facts(lookAt(world, .stopped, null), .null));
+    // `server_choice`: whether Change setup can switch the server (more than one offered).
+    const choice = if (catalog.offered.len > 1) "true" else "false";
+    try std.testing.expectEqualStrings("{\"installed\":null,\"busy\":null,\"servers\":\"stopped\",\"server_choice\":" ++ choice ++ "}", try facts(lookAt(world, .stopped, null), .null));
 
     // A damaged state.zon reads as not set up.
     try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ZZZPSTools/state.zon", .data = "this is not a state file" });
@@ -134,14 +135,14 @@ test "Setup shows what's installed, and why its buttons are off" {
     const want = try std.fmt.allocPrint(a, "\"installed\":{{\"title\":\"Battle-stats for CNBetaWin3.3.4\",\"commits\":\"Server {s}, patch {s}\",\"folder\":", .{ entry.server.commit[0..12], entry.patch.commit[0..12] });
     const got = try facts(lookAt(world, .stopped, null), .null);
     try expectContains(got, want);
-    try expectContains(got, "\"busy\":null,\"servers\":\"stopped\"}");
+    try expectContains(got, "\"busy\":null,\"servers\":\"stopped\",\"server_choice\":" ++ choice ++ "}");
     const folder = try std.json.Stringify.valueAlloc(a, current.game.?.folder, .{});
     try expectContains(got, folder);
 
     const here = try facts(lookAt(world, .here, null), .null);
-    try expectContains(here, "\"busy\":\"The servers are running. Stop them on Play first.\",\"servers\":\"here\"}");
+    try expectContains(here, "\"busy\":\"The servers are running. Stop them on Play first.\",\"servers\":\"here\",\"server_choice\":" ++ choice ++ "}");
     const terminal = try facts(lookAt(world, .terminal, null), .null);
-    try expectContains(terminal, "\"servers\":\"terminal\"}");
+    try expectContains(terminal, "\"servers\":\"terminal\",\"server_choice\":" ++ choice ++ "}");
     try expectContains(try facts(lookAt(world, .stopped, "Setup"), .null), "\"busy\":\"Setup is running. Wait for it to finish first.\"");
 }
 
