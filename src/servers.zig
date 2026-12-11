@@ -297,6 +297,16 @@ pub fn runningFromLock(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Di
     return null;
 }
 
+/// Whether a `run` (the window's Play, or the command) holds `run.lock` and is still open.
+/// Unlike `runningFromLock`, servers left by a `run` that has ended don't count. Takes no lock.
+pub fn runOpen(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, system: system_mod.System) !bool {
+    const held = lock.read(allocator, io, root) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    return held.command == .run and win.isRunning(try system.processes(allocator), held.pid, held.program);
+}
+
 const testing = @import("testing.zig");
 const Recorder = @import("events.zig").Recorder;
 

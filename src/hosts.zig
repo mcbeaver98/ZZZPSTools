@@ -2,7 +2,8 @@
 
 const std = @import("std");
 const catalog = @import("catalog.zig");
-const Net = @import("net.zig").Net;
+const net_mod = @import("net.zig");
+const Net = net_mod.Net;
 
 /// `forgejo` is any Forgejo or Gitea site: git.xeondev.com and gitea.com answer alike.
 pub const Host = enum { github, forgejo };
@@ -128,31 +129,77 @@ fn patchBranches(allocator: std.mem.Allocator, io: std.Io, net: Net, repo: Repo)
     return patches.items;
 }
 
+/// The server sources, in the order the list is read and shown.
+pub const sources = [_]catalog.Source{ .battlestats, .remielle };
+
+/// A server whose part of the list couldn't be read: why, with the network's last failure
+/// copied then (the next request replaces it).
+pub const Missed = struct { source: catalog.Source, err: anyerror, failure: ?net_mod.Failure };
+
+/// `fetchCatalog`'s answer: the list, and the servers whose part of it is the saved one.
+pub const Fetched = struct {
+    listing: catalog.Listing,
+    /// In `sources`' order; empty when every part is fresh.
+    missed: []const Missed,
+
+    /// Why `source`'s part is the saved one, or null when it's fresh.
+    pub fn missedFor(self: Fetched, source: catalog.Source) ?Missed {
+        for (self.missed) |missed| if (missed.source == source) return missed;
+        return null;
+    }
+
+    /// Whether nothing could be read: the list is the saved one.
+    pub fn none(self: Fetched) bool {
+        return self.missed.len == sources.len;
+    }
+};
+
 /// Reads every branch of both server sources and of each one's patch, and pairs them into
-/// the list of installable versions, along with each server branch's head. Use an arena:
-/// everything is allocated with `allocator`.
-pub fn fetchCatalog(allocator: std.mem.Allocator, io: std.Io, net: Net) !catalog.Listing {
+/// the list of installable versions, along with each server branch's head. Each server is read
+/// on its own: one whose site can't be read keeps its part of `saved` and is named in `missed`,
+/// so a blocked site never holds back the other (seen 2026-12-10: a router blocking
+/// git.xeondev.com stopped a Battle-stats install's update checks). Only error.OutOfMemory and
+/// error.Canceled are returned. Use an arena: everything is allocated with `allocator`.
+pub fn fetchCatalog(allocator: std.mem.Allocator, io: std.Io, net: Net, saved: catalog.Listing) !Fetched {
     var entries: std.ArrayList(catalog.Entry) = .empty;
     var heads: std.ArrayList(catalog.Head) = .empty;
-    for ([_]catalog.Source{ .battlestats, .remielle }) |source| {
-        const repo = serverRepo(source);
-        var servers: std.ArrayList(catalog.ServerBranch) = .empty;
-        for (try listBranches(allocator, io, net, repo)) |branch| {
-            if (!catalog.serverBranchUsed(branch.name)) continue;
-            const config = try fetchFile(allocator, io, net, repo, branch.commit, "dpsv/config.zon") orelse continue;
-            const build_zon = try fetchFile(allocator, io, net, repo, branch.commit, "build.zig.zon") orelse continue;
-            const server: catalog.ServerBranch = .{
-                .name = branch.name,
-                .commit = branch.commit,
-                .zig = catalog.minimumZig(allocator, build_zon) catch continue,
-                .versions = catalog.configVersions(allocator, config) catch continue,
-            };
-            try servers.append(allocator, server);
-            try heads.append(allocator, .{ .source = source, .branch = server.name, .commit = server.commit, .zig = server.zig, .versions = server.versions });
-        }
-        try entries.appendSlice(allocator, try catalog.pair(allocator, source, servers.items, try patchBranches(allocator, io, net, patchRepo(source))));
+    var missed: std.ArrayList(Missed) = .empty;
+    for (sources) |source| {
+        const part = readSource(allocator, io, net, source) catch |err| {
+            if (err == error.OutOfMemory or err == error.Canceled) return err;
+            try missed.append(allocator, .{ .source = source, .err = err, .failure = if (net.lastFailure()) |failure| failure.* else null });
+            for (saved.entries) |entry| if (entry.source == source) try entries.append(allocator, entry);
+            for (saved.heads) |head| if (head.source == source) try heads.append(allocator, head);
+            continue;
+        };
+        try entries.appendSlice(allocator, part.entries);
+        try heads.appendSlice(allocator, part.heads);
     }
-    return .{ .entries = try entries.toOwnedSlice(allocator), .heads = try heads.toOwnedSlice(allocator) };
+    return .{
+        .listing = .{ .entries = try entries.toOwnedSlice(allocator), .heads = try heads.toOwnedSlice(allocator) },
+        .missed = try missed.toOwnedSlice(allocator),
+    };
+}
+
+/// `source`'s part of the list: its versions, and the heads of its used server branches.
+fn readSource(allocator: std.mem.Allocator, io: std.Io, net: Net, source: catalog.Source) !catalog.Listing {
+    const repo = serverRepo(source);
+    var servers: std.ArrayList(catalog.ServerBranch) = .empty;
+    var heads: std.ArrayList(catalog.Head) = .empty;
+    for (try listBranches(allocator, io, net, repo)) |branch| {
+        if (!catalog.serverBranchUsed(branch.name)) continue;
+        const config = try fetchFile(allocator, io, net, repo, branch.commit, "dpsv/config.zon") orelse continue;
+        const build_zon = try fetchFile(allocator, io, net, repo, branch.commit, "build.zig.zon") orelse continue;
+        const server: catalog.ServerBranch = .{
+            .name = branch.name,
+            .commit = branch.commit,
+            .zig = catalog.minimumZig(allocator, build_zon) catch continue,
+            .versions = catalog.configVersions(allocator, config) catch continue,
+        };
+        try servers.append(allocator, server);
+        try heads.append(allocator, .{ .source = source, .branch = server.name, .commit = server.commit, .zig = server.zig, .versions = server.versions });
+    }
+    return .{ .entries = try catalog.pair(allocator, source, servers.items, try patchBranches(allocator, io, net, patchRepo(source))), .heads = heads.items };
 }
 
 test "branch lists from GitHub and git.xeondev.com both parse" {
@@ -197,7 +244,7 @@ test "the catalog is read from every branch's files" {
     const allocator = arena.allocator();
     var fake: @import("net.zig").Fake = .{ .allocator = allocator };
     try @import("testing.zig").addRemote(allocator, &fake);
-    const listing = try fetchCatalog(allocator, std.testing.io, fake.net());
+    const listing = (try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} })).listing;
     const entries = listing.entries;
     try std.testing.expectEqual(@as(usize, 3), listing.heads.len);
     try std.testing.expectEqual(catalog.Source.battlestats, listing.heads[0].source);
@@ -214,6 +261,46 @@ test "the catalog is read from every branch's files" {
     try std.testing.expectEqualStrings("OSPRODWin3.2.0", entries[2].client_version);
     try std.testing.expectEqualStrings("prod", entries[2].patch.branch);
 }
+
+test "a server whose site can't be read keeps its saved part, and the other is read fresh" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const fixtures = @import("testing.zig");
+    var fake: @import("net.zig").Fake = .{ .allocator = allocator };
+    try fixtures.addRemote(allocator, &fake);
+    try fake.failWith(try branchesUrl(allocator, thaumiel), .{ .status = 403 }, 100);
+    var kept = state_sample;
+    kept.source = .remielle;
+    kept.client_version = "CNBetaWin3.3.5";
+    const saved_head: catalog.Head = .{ .source = .remielle, .branch = "0.1.x", .commit = "cccccccccccccccccccccccccccccccccccccccc", .zig = "0.16.0", .versions = &.{"CNBetaWin3.3.5"} };
+    const fetched = try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{ state_sample, kept }, .heads = &.{saved_head} });
+
+    try std.testing.expectEqual(@as(usize, 1), fetched.missed.len);
+    const missed = fetched.missedFor(.remielle).?;
+    try std.testing.expectEqual(@as(u16, 403), missed.failure.?.status);
+    try std.testing.expect(fetched.missedFor(.battlestats) == null);
+    try std.testing.expect(!fetched.none());
+    // Battle-stats' fresh part (not the saved entry), then Upstream's saved part and head.
+    const entries = fetched.listing.entries;
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqualStrings(fixtures.battlestats_commit, entries[0].server.commit);
+    try std.testing.expectEqualStrings("CNBetaWin3.3.5", entries[1].client_version);
+    const heads = fetched.listing.heads;
+    try std.testing.expectEqual(@as(usize, 2), heads.len);
+    try std.testing.expectEqual(catalog.Source.battlestats, heads[0].source);
+    try std.testing.expectEqualStrings("cccccccccccccccccccccccccccccccccccccccc", heads[1].commit);
+
+    // Neither site: the saved list, both named.
+    try fake.failWith(try branchesUrl(allocator, battlestats), .{ .status = 403 }, 100);
+    const offline = try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{ state_sample, kept }, .heads = &.{saved_head} });
+    try std.testing.expect(offline.none());
+    try std.testing.expectEqual(@as(usize, 2), offline.listing.entries.len);
+    try std.testing.expectEqualStrings(state_sample.server.commit, offline.listing.entries[0].server.commit);
+}
+
+/// A saved Battle-stats entry, as state.zon has one.
+const state_sample = @import("state.zig").sample_entry;
 
 test "each source pairs with its own patch" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -254,7 +341,7 @@ test "each source pairs with its own patch" {
         try fake.put(try fileUrl(allocator, patch[0], patch[1], "build.zig.zon"), fixtures.build_zon);
     }
 
-    const listing = try fetchCatalog(allocator, std.testing.io, fake.net());
+    const listing = (try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} })).listing;
     try std.testing.expectEqual(@as(usize, 2), listing.entries.len);
     try std.testing.expectEqual(catalog.Source.battlestats, listing.entries[0].source);
     try std.testing.expectEqualStrings("CNBetaWin3.5.1", listing.entries[0].client_version);
@@ -277,7 +364,7 @@ test "a branch whose newest commit has no patch keeps its head" {
     try fake.put(try fileUrl(allocator, battlestats, newest, "dpsv/config.zon"), ".{ .listen_address = \"127.0.0.1:12401\", .versions = .{ .@\"CNBetaWin3.3.5\" = .{ .servers = .{\"remielle\"} } } }");
     try fake.put(try fileUrl(allocator, battlestats, newest, "build.zig.zon"), fixtures.build_zon);
 
-    const listing = try fetchCatalog(allocator, std.testing.io, fake.net());
+    const listing = (try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} })).listing;
     for (listing.entries) |entry| try std.testing.expect(entry.source != .battlestats);
     const head = catalog.headOf(listing.heads, .battlestats, "0.1.x").?;
     try std.testing.expectEqualStrings(newest, head.commit);

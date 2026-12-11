@@ -951,6 +951,27 @@ test "a check finds the newest server and patch with its newest commit's message
     try testing.expectEqualStrings(want, found.build);
 }
 
+test "a check on Battle-stats doesn't need Upstream's site" {
+    // Seen on 10 Dec: a router blocking git.xeondev.com made every check on Battle-stats fail.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const world = try World.init(a);
+    defer world.deinit();
+    _ = try world.installed();
+    try fixtures.addNewerBattlestats(a, &world.fake, task_server, task_patch, "CNBetaWin3.3.4");
+    try world.fake.failWith("https://git.xeondev.com/", .{ .status = 403 }, 1000);
+
+    var recorder: Recorder = .init(a, &.{});
+    const found = try check(world.context(&recorder), "0.1.0", null);
+    try testing.expect(!found.problem);
+    try testing.expectEqual(world.now, found.checked_at);
+    const screen = try parsed(a, found.worded.screen);
+    try testing.expect((try field(screen, "problem")) == .null);
+    const rows = (try field(screen, "available")).array.items;
+    try testing.expectEqualStrings("The newest server and patch for CNBetaWin3.3.4", try string(rows[0], "title"));
+}
+
 test "a check that can't reach the sites uses the saved list and says why" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

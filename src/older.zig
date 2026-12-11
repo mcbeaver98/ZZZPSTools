@@ -265,7 +265,7 @@ test "the commit list shows 20 at a time, and older ones on request" {
     const allocator = arena.allocator();
     const world = try World.create(allocator);
     defer world.tmp.cleanup();
-    const listing = try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net());
+    const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} })).listing;
     // A game version that can't be downloaded right now shows as "?".
     const filler_5 = try std.fmt.allocPrint(allocator, "f{d:0>39}", .{5});
     try world.fake.failWith(try hosts.fileUrl(allocator, hosts.battlestats, filler_5, "dpsv/config.zon"), .{ .status = 503 }, std.math.maxInt(usize));
@@ -290,7 +290,7 @@ test "blanks met while the commit list is shown aren't written to commits.zon" {
     const allocator = arena.allocator();
     const world = try World.create(allocator);
     defer world.tmp.cleanup();
-    const listing = try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net());
+    const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} })).listing;
     // The first page holds a commit with no dpsv/config.zon; the newest is picked.
     answers(world, &.{.{ .choose = 0 }});
     _ = try pick(world.context(), listing, .battlestats, null);
@@ -305,7 +305,7 @@ test "a commit that can't be installed is explained and the list asked again" {
     const allocator = arena.allocator();
     const world = try World.create(allocator);
     defer world.tmp.cleanup();
-    const listing = try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net());
+    const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} })).listing;
 
     answers(world, &.{ .{ .choose = 3 }, .{ .choose = 2 } });
     const entry = try pick(world.context(), listing, .battlestats, null);
@@ -323,7 +323,7 @@ test "a typed commit id is looked up, and a bad one asked again" {
     const allocator = arena.allocator();
     const world = try World.create(allocator);
     defer world.tmp.cleanup();
-    const listing = try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net());
+    const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} })).listing;
     try world.fake.failWith(try commits.lookupUrl(allocator, hosts.battlestats, "0000000"), .{ .status = 404 }, 1);
 
     answers(world, &.{
@@ -351,7 +351,7 @@ test "Upstream asks which branch first" {
     const allocator = arena.allocator();
     const world = try World.create(allocator);
     defer world.tmp.cleanup();
-    const listing = try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net());
+    const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} })).listing;
 
     answers(world, &.{ .{ .choose = 0 }, .{ .choose = 1 } });
     const entry = try pick(world.context(), listing, .remielle, null);
@@ -380,7 +380,7 @@ test "a commit list that can't be downloaded is explained, with nothing changed"
     const allocator = arena.allocator();
     const world = try World.create(allocator);
     defer world.tmp.cleanup();
-    const listing = try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net());
+    const listing = (try hosts.fetchCatalog(allocator, std.testing.io, world.fake.net(), .{ .entries = &.{} })).listing;
     try world.fake.failWith("https://gitea.com/api/v1/repos/analytics.moe/analytics-server/commits", .{ .status = 403 }, 1);
 
     try std.testing.expectError(error.Reported, pick(world.context(), listing, .battlestats, null));

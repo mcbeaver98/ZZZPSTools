@@ -62,7 +62,7 @@ pub fn run(ctx: Context) !void {
     var cache = try commits.Cache.load(ctx.allocator, io, root);
     const commit_ctx = commitContext(ctx, root, &cache);
 
-    const listing = try refreshCatalog(ctx, root, &current);
+    const listing = try refreshCatalog(ctx, root, &current, null);
     try checkStop();
     var pick = try pickVersion(ctx, commit_ctx, listing, try pickSource(ctx, current, listing));
     var folder = try pickGame(ctx, current, pick.entry);
@@ -276,27 +276,51 @@ pub fn refuseRoot(ctx: Context, problem: layout_mod.RootProblem) error{Reported}
     return error.Reported;
 }
 
-/// The version list from the source repos, saved for next time. When they can't be
-/// reached, the saved list is used with a warning.
-pub fn refreshCatalog(ctx: Context, root: std.Io.Dir, current: *state_mod.State) !catalog.Listing {
+/// The version list from the source repos, saved for next time. A server whose list can't be
+/// downloaded keeps its saved part, with a warning where it matters: for `installed` (update),
+/// or for every server when it's null (setup, where one is chosen); otherwise only the log says
+/// so. With nothing downloaded and nothing saved, `error.Reported`.
+pub fn refreshCatalog(ctx: Context, root: std.Io.Dir, current: *state_mod.State, installed: ?catalog.Source) !catalog.Listing {
     ctx.events.say(.info, "Checking which versions are available...", .{});
-    if (hosts.fetchCatalog(ctx.allocator, ctx.io, ctx.net)) |listing| {
-        current.catalog = listing.entries;
-        current.heads = listing.heads;
-        current.catalog_time = ctx.now;
-        try state_mod.save(ctx.io, root, current.*);
-        return listing;
-    } else |err| {
-        if (err == error.OutOfMemory or err == error.Canceled) return err;
+    const saved: catalog.Listing = .{ .entries = current.catalog, .heads = current.heads };
+    const fetched = try hosts.fetchCatalog(ctx.allocator, ctx.io, ctx.net, saved);
+    if (fetched.none()) {
+        const missed = fetched.missedFor(installed orelse hosts.sources[0]).?;
         if (current.catalog.len == 0 and current.heads.len == 0) {
             ctx.events.say(.failure, "Can't download the list of versions, and there's no saved copy yet.", .{});
-            words.explain(ctx.events, err, ctx.net.lastFailure());
+            words.explain(ctx.events, missed.err, if (missed.failure) |*failure| failure else null);
             return error.Reported;
         }
         ctx.events.say(.warning, "Can't download the list of versions, so the saved list is used. It may be out of date.", .{});
-        words.reason(ctx.events, err, ctx.net.lastFailure());
-        return .{ .entries = current.catalog, .heads = current.heads };
+        words.reason(ctx.events, missed.err, if (missed.failure) |*failure| failure else null);
+        return saved;
     }
+    for (fetched.missed) |missed| {
+        if (installed) |source| {
+            if (missed.source != source) {
+                ctx.events.note("The list of versions for {s} couldn't be downloaded ({s}), so its saved part is kept.", .{ missed.source.title(), @errorName(missed.err) });
+                continue;
+            }
+            ctx.events.say(.warning, "Can't download the list of versions, so the saved list is used. It may be out of date.", .{});
+        } else if (hasPart(saved, missed.source)) {
+            ctx.events.say(.warning, "Can't download the list of versions for {s}, so its saved list is used. It may be out of date.", .{missed.source.title()});
+        } else ctx.events.say(.warning, "Can't download the list of versions for {s}, and there's no saved copy yet, so it has no versions to offer right now.", .{missed.source.title()});
+        words.reason(ctx.events, missed.err, if (missed.failure) |*failure| failure else null);
+    }
+    current.catalog = fetched.listing.entries;
+    current.heads = fetched.listing.heads;
+    // The list's time is when the installed server's part was fetched (any part, before setup).
+    const own = if (current.active) |active| fetched.missedFor(active.selection.source) else null;
+    if (own == null) current.catalog_time = ctx.now;
+    try state_mod.save(ctx.io, root, current.*);
+    return fetched.listing;
+}
+
+/// Whether `listing` has anything from `source`.
+fn hasPart(listing: catalog.Listing, source: catalog.Source) bool {
+    for (listing.entries) |entry| if (entry.source == source) return true;
+    for (listing.heads) |head| if (head.source == source) return true;
+    return false;
 }
 
 /// What a window shows under the "Server" question: what both servers do, then one note for each
@@ -2808,14 +2832,67 @@ test "a version list that comes as a web page falls back to the saved copy, sayi
     const world = try World.init(allocator);
     defer world.deinit();
     _ = try world.installed();
-    try world.fake.put(try hosts.branchesUrl(allocator, hosts.thaumiel), sign_in_page);
+    // Battle-stats' own patch site, for a Battle-stats install's update.
+    try world.fake.put(try hosts.branchesUrl(allocator, hosts.analytics_patch), sign_in_page);
     var current = try world.state();
     var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
     defer root.close(io);
     var recorder: Recorder = .init(allocator, &.{});
-    _ = try refreshCatalog(world.context(&recorder), root, &current);
+    _ = try refreshCatalog(world.context(&recorder), root, &current, .battlestats);
     try std.testing.expect(recorder.saw("warning: Can't download the list of versions, so the saved list is used."));
-    try std.testing.expect(recorder.saw("warning: git.xeondev.com sent a web page instead of the file."));
+    try std.testing.expect(recorder.saw("warning: gitea.com sent a web page instead of the file."));
+}
+
+test "setup says which server's list couldn't be downloaded, and reads the other fresh" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    _ = try world.installed();
+    // Battle-stats moves on to 3.3.6 after the list was saved; git.xeondev.com is blocked.
+    try testing.addNewerBattlestats(allocator, &world.fake, "8888888888888888888888888888888888888888", "9999999999999999999999999999999999999999", "CNBetaWin3.3.6");
+    try world.fake.failWith(try hosts.branchesUrl(allocator, hosts.remielle), .{ .status = 403 }, 100);
+    var current = try world.state();
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    var recorder: Recorder = .init(allocator, &.{});
+    const listing = try refreshCatalog(world.context(&recorder), root, &current, null);
+    try std.testing.expect(hasVersion(listing.entries, .battlestats, "CNBetaWin3.3.6"));
+    try std.testing.expect(hasVersion(listing.entries, .remielle, "OSPRODWin3.2.0"));
+    try std.testing.expect(recorder.saw("warning: Can't download the list of versions for Upstream remielle, so its saved list is used. It may be out of date."));
+    try std.testing.expect(recorder.saw("warning: git.xeondev.com refused the download."));
+    try std.testing.expect(!recorder.saw("Can't download the list of versions, so"));
+}
+
+test "update warns only when the installed server's list can't be downloaded" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    _ = try world.installed();
+    try testing.addNewerBattlestats(allocator, &world.fake, "8888888888888888888888888888888888888888", "9999999999999999999999999999999999999999", "CNBetaWin3.3.6");
+    try world.fake.failWith(try hosts.branchesUrl(allocator, hosts.remielle), .{ .status = 403 }, 100);
+    var current = try world.state();
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    var recorder: Recorder = .init(allocator, &.{});
+    var ctx = world.context(&recorder);
+    ctx.now = 1790622917;
+    const listing = try refreshCatalog(ctx, root, &current, .battlestats);
+    try std.testing.expect(hasVersion(listing.entries, .battlestats, "CNBetaWin3.3.6"));
+    try std.testing.expect(hasVersion(listing.entries, .remielle, "OSPRODWin3.2.0"));
+    try std.testing.expect(!recorder.saw("Can't download"));
+    try std.testing.expect(recorder.noted("The list of versions for Upstream remielle couldn't be downloaded (DownloadRefused), so its saved part is kept."));
+    try std.testing.expectEqual(@as(i64, 1790622917), (try world.state()).catalog_time);
+}
+
+fn hasVersion(entries: []const catalog.Entry, source: catalog.Source, client_version: []const u8) bool {
+    for (entries) |entry| if (entry.source == source and std.mem.eql(u8, entry.client_version, client_version)) return true;
+    return false;
 }
 
 const sound_dir = "ZenlessZoneZeroBeta_Data/StreamingAssets/Audio/Windows/Full";
@@ -2975,19 +3052,39 @@ test "setup names a blocked site and says what to do" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const world = try World.init(allocator);
-    defer world.deinit();
-    try world.fake.failWith("https://git.xeondev.com/", .{ .err = error.ConnectionRefused }, std.math.maxInt(usize));
+    const io = std.testing.io;
     const fake_addresses = [_]std.Io.net.IpAddress{
         .{ .ip4 = .{ .bytes = .{ 127, 111, 0, 1 }, .port = 443 } },
         .{ .ip6 = .{ .bytes = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, .port = 443 } },
     };
+
+    // Only Upstream's site is blocked, on a first setup: Battle-stats' list still comes.
+    const world = try World.init(allocator);
+    defer world.deinit();
+    try world.fake.failWith("https://git.xeondev.com/", .{ .err = error.ConnectionRefused }, std.math.maxInt(usize));
     try world.fake.answer("git.xeondev.com", &fake_addresses);
+    var current = try world.state();
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
     var recorder: Recorder = .init(allocator, &.{});
-    try std.testing.expectError(error.Reported, world.setup(&recorder));
-    try std.testing.expect(recorder.saw("failure: Can't download the list of versions, and there's no saved copy yet."));
-    try std.testing.expect(recorder.saw("failure: Can't reach git.xeondev.com: something on this PC or network blocks it (it sends the site to 127.111.0.1)."));
+    const listing = try refreshCatalog(world.context(&recorder), root, &current, null);
+    try std.testing.expect(hasVersion(listing.entries, .battlestats, "CNBetaWin3.3.4"));
+    try std.testing.expect(!hasVersion(listing.entries, .remielle, "CNBetaWin3.3.4"));
+    try std.testing.expect(recorder.saw("warning: Can't download the list of versions for Upstream remielle, and there's no saved copy yet, so it has no versions to offer right now."));
+    try std.testing.expect(recorder.saw("warning: Can't reach git.xeondev.com: something on this PC or network blocks it (it sends the site to 127.111.0.1)."));
     try std.testing.expect(!recorder.saw("Check your internet connection"));
+
+    // Both sites are blocked, and nothing is saved: setup stops, naming Battle-stats' site.
+    const blocked = try World.init(allocator);
+    defer blocked.deinit();
+    for ([_][]const u8{ "git.xeondev.com", "gitea.com" }) |site| {
+        try blocked.fake.failWith(try std.fmt.allocPrint(allocator, "https://{s}/", .{site}), .{ .err = error.ConnectionRefused }, std.math.maxInt(usize));
+        try blocked.fake.answer(site, &fake_addresses);
+    }
+    var stopped: Recorder = .init(allocator, &.{});
+    try std.testing.expectError(error.Reported, blocked.setup(&stopped));
+    try std.testing.expect(stopped.saw("failure: Can't download the list of versions, and there's no saved copy yet."));
+    try std.testing.expect(stopped.saw("failure: Can't reach gitea.com: something on this PC or network blocks it (it sends the site to 127.111.0.1)."));
 }
 
 test "setup installs an older commit picked from the list" {

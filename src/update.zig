@@ -135,7 +135,7 @@ pub fn runWith(ctx: Context, options: Options) !void {
     }
     const window_pick: ?Pick = if (finish_picked) null else options.pick;
 
-    const listing = try setup.refreshCatalog(ctx, root, &current);
+    const listing = try setup.refreshCatalog(ctx, root, &current, active.selection.source);
     try setup.checkStop();
     // A stopped update is finished first: no commit goes in beside a half-updated game.
     if ((options.commit != null or window_pick != null) and (unfinished != null or carrying != null)) {

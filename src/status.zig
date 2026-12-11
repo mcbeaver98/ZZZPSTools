@@ -11,6 +11,7 @@ const logger_mod = @import("logger.zig");
 const liveaudio = @import("liveaudio.zig");
 const net_mod = @import("net.zig");
 const players = @import("players.zig");
+const servers = @import("servers.zig");
 const state_mod = @import("state.zig");
 const words = @import("words.zig");
 const Events = @import("events.zig").Events;
@@ -126,7 +127,7 @@ pub fn gather(ctx: Context) !Facts {
 
 fn gatherInstall(ctx: Context, root: std.Io.Dir, current: *state_mod.State, build: state_mod.Build) !Install {
     const active = build.selection;
-    const refreshed = try refreshCatalog(ctx, root, current);
+    const refreshed = try refreshCatalog(ctx, root, current, active.source);
     const listing = refreshed.listing;
     const found: ?Found = if (current.game) |known| try readGame(ctx, known.folder) else null;
     const newest: ?Newest = if (!build.picked) null else if (catalog.headOf(listing.heads, active.source, active.server.branch)) |head|
@@ -150,20 +151,27 @@ fn gatherInstall(ctx: Context, root: std.Io.Dir, current: *state_mod.State, buil
         .newer_commits = newer_commits,
         .newer_client = newer_client,
         .game = game_facts,
-        .live_audio = try gatherLiveAudio(ctx, current.*),
+        .live_audio = try gatherLiveAudio(ctx, root, current.*),
         .players = try gatherPlayers(ctx, active),
     };
 }
 
-/// The version list, whether it's the one just fetched rather than the saved copy, and why it
-/// isn't when it isn't.
+/// The version list; whether the installed server's part of it is the one just fetched rather
+/// than the saved copy, and why it isn't when it isn't.
 const Refreshed = struct { listing: catalog.Listing, fresh: bool, catalog_time: i64, problem: ?Problem = null };
 
-fn refreshCatalog(ctx: Context, root: std.Io.Dir, current: *state_mod.State) !Refreshed {
-    if (hosts.fetchCatalog(ctx.allocator, ctx.io, ctx.net)) |listing| {
-        current.catalog = listing.entries;
-        current.heads = listing.heads;
-        current.catalog_time = ctx.now;
+fn refreshCatalog(ctx: Context, root: std.Io.Dir, current: *state_mod.State, installed: catalog.Source) !Refreshed {
+    const fetched = try hosts.fetchCatalog(ctx.allocator, ctx.io, ctx.net, .{ .entries = current.catalog, .heads = current.heads });
+    // Another server's site that can't be read doesn't matter here: only the log says so.
+    for (fetched.missed) |missed| if (missed.source != installed)
+        ctx.events.note("The list of versions for {s} couldn't be downloaded ({s}), so its saved part is kept.", .{ missed.source.title(), @errorName(missed.err) });
+    const own = fetched.missedFor(installed);
+    // The list's time is when the installed server's part was fetched.
+    const catalog_time = if (own == null) ctx.now else current.catalog_time;
+    if (!fetched.none()) {
+        current.catalog = fetched.listing.entries;
+        current.heads = fetched.listing.heads;
+        current.catalog_time = catalog_time;
         // status takes no lock, and fetching takes seconds: keep anything another window
         // (an update, a rollback) saved meanwhile, and change only the list.
         // The window's tasks write state.zon under run.lock, which status doesn't take: its gate
@@ -172,21 +180,18 @@ fn refreshCatalog(ctx: Context, root: std.Io.Dir, current: *state_mod.State) !Re
         if (open) {
             defer if (ctx.gate) |gate| gate.leave(gate.context);
             var latest = try state_mod.load(ctx.allocator, ctx.io, root);
-            latest.catalog = listing.entries;
-            latest.heads = listing.heads;
-            latest.catalog_time = ctx.now;
+            latest.catalog = fetched.listing.entries;
+            latest.heads = fetched.listing.heads;
+            if (own == null) latest.catalog_time = ctx.now;
             try state_mod.save(ctx.io, root, latest);
         }
-        return .{ .listing = listing, .fresh = true, .catalog_time = ctx.now };
-    } else |err| {
-        if (err == error.OutOfMemory or err == error.Canceled) return err;
-        return .{
-            .listing = .{ .entries = current.catalog, .heads = current.heads },
-            .fresh = false,
-            .catalog_time = current.catalog_time,
-            .problem = problemOf(ctx, err),
-        };
     }
+    return .{
+        .listing = fetched.listing,
+        .fresh = own == null,
+        .catalog_time = catalog_time,
+        .problem = if (own) |missed| .{ .err = missed.err, .failure = missed.failure } else null,
+    };
 }
 
 /// `err`, with the network's last failure copied now, before another request replaces it.
@@ -340,14 +345,16 @@ fn printLogger(events: Events, combat_logger: logger_mod.Report, game_version: [
 
 /// Whether live audio is on, and whether it was left in the game (live-audio spec 3.7).
 /// Null when it isn't set up, or there's no game folder.
-fn gatherLiveAudio(ctx: Context, current: state_mod.State) !?LiveAudio {
+fn gatherLiveAudio(ctx: Context, root: std.Io.Dir, current: state_mod.State) !?LiveAudio {
     const live = current.live_audio orelse return null;
     const known = current.game orelse return null;
     const p = try liveaudio.paths(ctx.allocator, known.folder, known.exe_name);
+    const in_game = liveaudio.sessionOpen(ctx.allocator, ctx.io, p) catch false;
     return .{
         .on = live.on,
         .live_folder = live.live_folder,
-        .left_in_game = liveaudio.sessionOpen(ctx.allocator, ctx.io, p) catch false,
+        // Not left while the Play or `run` that put it in is open: that puts the beta's back.
+        .left_in_game = in_game and !try servers.runOpen(ctx.allocator, ctx.io, root, ctx.system),
     };
 }
 
@@ -598,6 +605,46 @@ test "status says whether live audio is on, and when it was left in the game fol
     try std.testing.expect(!never.saw("Live audio"));
 }
 
+test "status doesn't call live audio left while Play or `run` that put it in is open" {
+    // Seen on the test install 2026-12-10: Play held run.lock with live audio in on purpose,
+    // and status said it was left in the game folder.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const game_path = try std.fs.path.join(allocator, &.{ root, "game" });
+    try testing.writeGame(allocator, io, game_path, "CNBetaWin3.3.4");
+    try state_mod.save(io, tmp.dir, .{
+        .game = .{ .folder = game_path, .exe_name = "ZenlessZoneZeroBeta.exe" },
+        .active = .{ .folder = "b", .selection = state_mod.sample_entry },
+        .live_audio = .{ .on = true, .live_folder = "D:\\Live\\ZenlessZoneZero Game", .game_folder = game_path },
+    });
+    // Live audio is in the game (a session file), and a `run` holds run.lock.
+    try tmp.dir.createDirPath(io, "game/live-audio");
+    try tmp.dir.writeFile(io, .{ .sub_path = "game/live-audio/session-persistent.txt", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "run.lock", .data = ".{ .command = .run, .pid = 900, .program = \"ZZZPSTools.exe\", .helper = 901 }" });
+    var fake: net_mod.Fake = .{ .allocator = allocator };
+    try testing.addRemote(allocator, &fake);
+    var system: testing.FakeSystem = .{ .others = &.{ .{ .pid = 900, .name = "ZZZPSTools.exe" }, .{ .pid = 901, .name = "ZZZPSTools.exe" } } };
+
+    // The run is open: neither the window's facts nor the command line call it left.
+    var open: Recorder = .init(allocator, &.{});
+    const ctx: Context = .{ .allocator = allocator, .io = io, .layout = .{ .root = root }, .net = fake.net(), .system = system.system(), .events = open.events(), .now = 0, .version = "0.1.0" };
+    try std.testing.expect(!(try gather(ctx)).install.?.live_audio.?.left_in_game);
+    try run(ctx);
+    try std.testing.expect(open.saw("info: Live audio: on (live game D:\\Live\\ZenlessZoneZero Game)"));
+    try std.testing.expect(!open.saw("left in the game folder"));
+
+    // The run's window has ended, though its servers still run: nothing will put the beta's audio back.
+    system.others = &.{.{ .pid = 901, .name = "ZZZPSTools.exe" }};
+    var ended: Recorder = .init(allocator, &.{});
+    try run(.{ .allocator = allocator, .io = io, .layout = .{ .root = root }, .net = fake.net(), .system = system.system(), .events = ended.events(), .now = 0, .version = "0.1.0" });
+    try std.testing.expect(ended.saw("warning: Live audio was left in the game folder; the next command puts the beta's audio back."));
+}
+
 test "status keeps what another window saved while it checked for updates" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -615,7 +662,7 @@ test "status keeps what another window saved while it checked for updates" {
     var fake: net_mod.Fake = .{ .allocator = allocator };
     try testing.addRemote(allocator, &fake);
     var recorder: Recorder = .init(allocator, &.{});
-    const refreshed = try refreshCatalog(.{ .allocator = allocator, .io = io, .layout = .{ .root = root }, .net = fake.net(), .system = no_windows.system(), .events = recorder.events(), .now = 1790622917, .version = "0.1.0" }, tmp.dir, &current);
+    const refreshed = try refreshCatalog(.{ .allocator = allocator, .io = io, .layout = .{ .root = root }, .net = fake.net(), .system = no_windows.system(), .events = recorder.events(), .now = 1790622917, .version = "0.1.0" }, tmp.dir, &current, .battlestats);
     try std.testing.expect(refreshed.fresh);
     const saved = try state_mod.load(allocator, io, tmp.dir);
     try std.testing.expectEqualStrings("c", saved.active.?.folder);
@@ -753,13 +800,94 @@ test "the saved list means no look at the history" {
     saved.catalog = &.{newer};
     saved.catalog_time = 1790000000;
     try state_mod.save(io, world.tmp.dir, saved);
-    try world.fake.failWith(try hosts.branchesUrl(allocator, hosts.thaumiel), .{ .status = 403 }, 100);
+    try world.fake.failWith(try hosts.branchesUrl(allocator, hosts.analytics_patch), .{ .status = 403 }, 100);
     var recorder: Recorder = .init(allocator, &.{});
     try run(world.context(allocator, &recorder));
     try std.testing.expect(recorder.saw("saved list of versions is used"));
     try std.testing.expect(recorder.saw("Updating needs .ziff files from CNBetaWin3.3.4, one step at a time; `ZZZPSTools update` names them."));
     try std.testing.expect(!recorder.noted("no likely steps"));
     try std.testing.expect(!recorder.saw("Likely steps"));
+}
+
+test "a Battle-stats install checks for updates without Upstream's site" {
+    // Seen on 10 Dec: a player whose router blocks git.xeondev.com, on Battle-stats (its server
+    // and patch are on gitea.com), was told updates couldn't be checked, and never saw new ones.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const world = try StepsWorld.init(a, "CNBetaWin3.3.4", "CNBetaWin3.3.6", &history_to_336, null);
+    defer world.tmp.cleanup();
+    var saved = try state_mod.load(a, io, world.tmp.dir);
+    var upstream = state_mod.sample_entry;
+    upstream.source = .remielle;
+    upstream.client_version = "CNBetaWin3.3.5";
+    saved.catalog = &.{upstream};
+    saved.catalog_time = 1790000000;
+    try state_mod.save(io, world.tmp.dir, saved);
+    try world.fake.failWith(try hosts.branchesUrl(a, hosts.remielle), .{ .status = 403 }, 100);
+    try world.fake.failWith(try hosts.branchesUrl(a, hosts.thaumiel), .{ .status = 403 }, 100);
+
+    var recorder: Recorder = .init(a, &.{});
+    var ctx = world.context(a, &recorder);
+    ctx.now = 1790622917;
+    const facts = try gather(ctx);
+    const install = facts.install.?;
+    try std.testing.expect(install.catalog_problem == null);
+    try std.testing.expectEqual(@as(i64, 1790622917), install.catalog_time);
+    // Battle-stats' part is fresh; Upstream's is the saved one.
+    try std.testing.expect(hasVersion(install.listing.entries, .battlestats, "CNBetaWin3.3.6"));
+    try std.testing.expect(hasVersion(install.listing.entries, .remielle, "CNBetaWin3.3.5"));
+    const kept = try state_mod.load(a, io, world.tmp.dir);
+    try std.testing.expectEqual(@as(i64, 1790622917), kept.catalog_time);
+    try std.testing.expect(hasVersion(kept.catalog, .battlestats, "CNBetaWin3.3.6"));
+    try std.testing.expect(hasVersion(kept.catalog, .remielle, "CNBetaWin3.3.5"));
+
+    try print(a, recorder.events(), facts);
+    try std.testing.expect(!recorder.saw("Can't check for updates"));
+    try std.testing.expect(recorder.saw("success: A newer client version is available: CNBetaWin3.3.6."));
+}
+
+test "an Upstream install still says its own site can't be reached, and keeps Battle-stats' fresh part" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const scene = try Scene.open(a);
+    defer scene.tmp.cleanup();
+    const game_path = try std.fs.path.join(a, &.{ scene.root, "game" });
+    try testing.writeGame(a, io, game_path, "CNBetaWin3.3.4");
+    var upstream = state_mod.sample_entry;
+    upstream.source = .remielle;
+    try state_mod.save(io, scene.tmp.dir, .{
+        .game = .{ .folder = game_path, .exe_name = "ZenlessZoneZeroBeta.exe" },
+        .active = .{ .folder = "b", .selection = upstream },
+        .catalog = &.{upstream},
+        .catalog_time = 1790000000,
+    });
+    try testing.addRemote(a, &scene.fake);
+    try scene.fake.failWith(try hosts.branchesUrl(a, hosts.remielle), .{ .status = 403 }, 100);
+
+    var ctx = scene.context(a);
+    ctx.now = 1790622917;
+    const facts = try gather(ctx);
+    const install = facts.install.?;
+    try std.testing.expectEqual(@as(u16, 403), install.catalog_problem.?.failure.?.status);
+    // Upstream's part, the one that matters here, is from the saved list, and so is the time.
+    try std.testing.expectEqual(@as(i64, 1790000000), install.catalog_time);
+    const kept = try state_mod.load(a, io, scene.tmp.dir);
+    try std.testing.expectEqual(@as(i64, 1790000000), kept.catalog_time);
+    try std.testing.expect(hasVersion(kept.catalog, .battlestats, "CNBetaWin3.3.4"));
+    try std.testing.expect(hasVersion(kept.catalog, .remielle, "CNBetaWin3.3.4"));
+
+    try print(a, scene.recorder.events(), facts);
+    try std.testing.expect(scene.recorder.saw("warning: Can't check for updates right now, so the saved list of versions is used."));
+    try std.testing.expect(scene.recorder.saw("warning: git.xeondev.com refused the download."));
+}
+
+fn hasVersion(entries: []const catalog.Entry, source: catalog.Source, client_version: []const u8) bool {
+    for (entries) |entry| if (entry.source == source and std.mem.eql(u8, entry.client_version, client_version)) return true;
+    return false;
 }
 
 test "an up-to-date game reads no history" {
@@ -1072,7 +1200,7 @@ fn savedListWorld(allocator: std.mem.Allocator) !*StepsWorld {
     saved.catalog = &.{newer};
     saved.catalog_time = 1790000000;
     try state_mod.save(io, world.tmp.dir, saved);
-    try world.fake.failWith(try hosts.branchesUrl(allocator, hosts.thaumiel), .{ .status = 403 }, 100);
+    try world.fake.failWith(try hosts.branchesUrl(allocator, hosts.analytics_patch), .{ .status = 403 }, 100);
     return world;
 }
 
@@ -1185,7 +1313,7 @@ test "status says it's checking, then exactly what it said before gathering and 
         try run(world.context(a, &recorder));
         try expectRunLog(a, &recorder,
             \\warning: Can't check for updates right now, so the saved list of versions is used. It may be out of date.
-            \\warning: git.xeondev.com refused the download. Try again later. If it keeps happening, the site may be blocking downloads.
+            \\warning: gitea.com refused the download. Try again later. If it keeps happening, the site may be blocking downloads.
             \\info: Server: Battle-stats (adds combat logs), branch 0.1.x, commit 99b9293b9595
             \\info: Patch: analytics-patch, branch master, commit 5834079284e0
             \\info: Client version: CNBetaWin3.3.4 - CN Beta
@@ -1352,12 +1480,15 @@ test "a failed check is a fact, said in its place" {
     try std.testing.expectEqual(@as(usize, 0), recorder.log.written().len);
     const problem = facts.install.?.catalog_problem.?;
     try std.testing.expectEqual(@as(u16, 403), problem.failure.?.status);
-    try std.testing.expectEqual(@as(usize, 1), facts.install.?.listing.entries.len);
+    // Battle-stats' part is the saved one; Upstream's, whose site answered, is fresh.
+    try std.testing.expect(hasVersion(facts.install.?.listing.entries, .battlestats, "CNBetaWin3.3.6"));
+    try std.testing.expect(!hasVersion(facts.install.?.listing.entries, .battlestats, "CNBetaWin3.3.4"));
+    try std.testing.expect(hasVersion(facts.install.?.listing.entries, .remielle, "OSPRODWin3.2.0"));
     // The saved list brings the time it was fetched, not now.
     try std.testing.expectEqual(@as(i64, 1790000000), facts.install.?.catalog_time);
     try print(a, recorder.events(), facts);
     try std.testing.expect(recorder.saw("warning: Can't check for updates right now, so the saved list of versions is used."));
-    try std.testing.expect(recorder.saw("warning: git.xeondev.com refused the download."));
+    try std.testing.expect(recorder.saw("warning: gitea.com refused the download."));
 
     const scene = try releaseFailsScene(a);
     defer scene.tmp.cleanup();
