@@ -451,6 +451,8 @@ pub const FakeSystem = struct {
     /// Set to pretend Node.js isn't on PATH. Anything else is found.
     no_node: bool = false,
     smart_app_control: win.SmartAppControl = .off,
+    /// What `fileVersion` says of any file; null: it has none (`error.NoVersion`).
+    file_version: ?[]const u8 = null,
     /// The wall clock when `clock` is 0: 2026-10-22 18:45:10 UTC.
     unix_now: i64 = 1_792_694_710,
     /// Local time is UTC plus this, so the fake's local start time is 2026-10-22 14:45:10.
@@ -535,6 +537,7 @@ pub const FakeSystem = struct {
         .onPath = onPath,
         .smartAppControl = smartAppControl,
         .fileUsers = fileUsers,
+        .fileVersion = fileVersion,
         .repeat = repeat,
         .stopRepeat = stopRepeat,
     };
@@ -730,6 +733,10 @@ pub const FakeSystem = struct {
 
     fn smartAppControl(context: ?*anyopaque) win.SmartAppControl {
         return from(context).smart_app_control;
+    }
+
+    fn fileVersion(context: ?*anyopaque, allocator: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
+        return allocator.dupe(u8, from(context).file_version orelse return error.NoVersion);
     }
 
     fn fileUsers(context: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u32 {
@@ -969,6 +976,8 @@ pub fn voicePackageSpec(allocator: std.mem.Allocator, path: []const u8, version:
 
 extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: u32, share: u32, security: ?*anyopaque, disposition: u32, flags: u32, template: ?*anyopaque) callconv(.winapi) std.os.windows.HANDLE;
 extern "kernel32" fn CloseHandle(handle: std.os.windows.HANDLE) callconv(.winapi) i32;
+extern "kernel32" fn LoadLibraryExW(name: [*:0]const u16, file: ?std.os.windows.HANDLE, flags: u32) callconv(.winapi) ?std.os.windows.HMODULE;
+extern "kernel32" fn FreeLibrary(module: std.os.windows.HMODULE) callconv(.winapi) i32;
 
 /// Opens the file at `path` the way a program that shares it with no one does, so Windows
 /// refuses to delete it (or its folder) until `release`.
@@ -1000,6 +1009,18 @@ fn hold(allocator: std.mem.Allocator, path: []const u8, share: u32) !std.os.wind
 
 pub fn release(handle: std.os.windows.HANDLE) void {
     _ = CloseHandle(handle);
+}
+
+/// Maps the program file at `path` the way Windows maps a running program's file: it can be
+/// read and renamed, but Windows refuses to open it for writing or delete it until
+/// `releaseProgram`.
+pub fn holdLikeRunningProgram(allocator: std.mem.Allocator, path: []const u8) !std.os.windows.HMODULE {
+    const load_library_as_image_resource = 0x20;
+    return LoadLibraryExW(try std.unicode.utf8ToUtf16LeAllocZ(allocator, path), null, load_library_as_image_resource) orelse error.CantHoldOpen;
+}
+
+pub fn releaseProgram(module: std.os.windows.HMODULE) void {
+    _ = FreeLibrary(module);
 }
 
 /// Puts `nanoka`'s manifest and seven lists at their addresses, the details of the sample server's two

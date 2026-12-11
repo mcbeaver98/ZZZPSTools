@@ -66,11 +66,12 @@
   // The update reminder was closed: hidden until the next launch.
   let reminderClosed = false;
 
-  // What the last check found, as updatescreen.News: "partway", "available", "other" or null.
+  // What the last check found, as updatescreen.News: "partway", "available", "tool", "other" or null.
   function newsOf() {
-    if (world.installed === "none") return null;
+    if (world.installed === "none") return world.newer ? "tool" : null;
     if (world.avail === "partway" || world.avail === "stepped") return "partway";
     if (world.avail === "game" || world.avail === "build" || world.avail === "both") return "available";
+    if (world.newer) return "tool";
     return world.other ? "other" : null;
   }
 
@@ -81,6 +82,7 @@
     let text;
     if (news === "partway") text = "An update stopped part-way.";
     else if (news === "available") text = "An update is available.";
+    else if (news === "tool") text = "A new version of ZZZPSTools is available.";
     else if (!cfg.other_updates) return { reminder: null, dot: false };
     else text = otherName() + " has an update available.";
     return { reminder: reminderClosed ? null : text, dot: true };
@@ -200,7 +202,7 @@
     return {
       theme: cfg.theme, show_updates: cfg.show_updates, other_updates: cfg.other_updates,
       others_usable: cfg.show_updates, version: version,
-      newer: world.newer ? { text: "ZZZPSTools " + world.newer + " is available.", button: "Open the download page" } : null,
+      newer: world.newer ? { text: "ZZZPSTools " + world.newer + " is available.", button: "Update ZZZPSTools", call: "update.tool" } : null,
       busy: busyReason(), logger: loggerPart(), live_audio: livePart(),
     };
   }
@@ -332,8 +334,14 @@
       },
       failed: null,
       problem: trouble ? { text: "Can't check for updates right now, so the saved list of versions is used. It may be out of date.", reason: trouble.words } : null,
-      available: rows, older: { off: olderOff }, back: back,
+      available: rows, older: { off: olderOff }, back: back, tool: toolSection(),
     };
+  }
+
+  // The ZZZPSTools section (updatescreen.zig's toolNews): the preview's newer release can be installed.
+  function toolSection() {
+    if (!world.newer) return null;
+    return { title: "ZZZPSTools " + world.newer + " is available (this is " + version + ").", button: "Update ZZZPSTools", call: "update.tool" };
   }
 
   // Why Go back can't (rollback.reasonText, in the window's words).
@@ -354,7 +362,7 @@
       busy: busyReason(), servers: world.servers, set_up: setUp,
       screen: first ? null : setUp ? updateScreen() : {
         installed: null, failed: "ZZZPSTools isn't set up yet. Set it up first, in Setup.", problem: null, available: [],
-        older: { off: null }, back: { can: false, reason: backReason() },
+        older: { off: null }, back: { can: false, reason: backReason() }, tool: toolSection(),
       },
       others: setUp && world.other ? [{
         title: otherName() + " has an update",
@@ -1129,6 +1137,12 @@
     unchanged: "The build that was active is still active.",
     back: "Done", stopQuestion: "Stop rolling back?", stopNote: "Nothing else is changed.",
   };
+  // Update ZZZPSTools's words (src/gui/commands.zig).
+  const toolEnds = {
+    headings: { done: "ZZZPSTools updated", failed: "ZZZPSTools wasn't updated", stopped: "Update stopped", cancelled: "Nothing was changed" },
+    unchanged: "The version you have was kept.",
+    back: "Done", stopQuestion: "Stop updating ZZZPSTools?",
+  };
 
   // Import a save's words (src/gui/commands.zig).
   const importEnds = {
@@ -1677,6 +1691,22 @@
       api.say("success", "Switched back to the previous build: " + (world.installed === "upstream" ? "Upstream remielle" : "Battle-stats (adds combat logs)") +
         " for " + named + " (server commit " + builtNow.server + ", patch commit " + builtNow.patch + ").");
       api.say("info", "Roll back again to switch to the other build.");
+    },
+  };
+
+  // Update ZZZPSTools (src/selfupdate.zig), made up: the preview's page isn't reopened.
+  tasks["update.tool"] = {
+    name: "update.tool", label: "Update ZZZPSTools", title: "Updating ZZZPSTools", screen: "update", ends: toolEnds,
+    run: async function (api) {
+      needStopped(api);
+      const next = world.newer;
+      if (!next) {
+        api.say("info", "ZZZPSTools " + version + " is the newest release.");
+        return;
+      }
+      await api.work("ZZZPSTools " + next, 2956761, "bytes", 2000, { speed: true });
+      api.say("success", "ZZZPSTools was updated to " + next + ".");
+      api.say("info", "The window is reopening on the new version.");
     },
   };
 
@@ -3529,6 +3559,7 @@
       return startUpdate(args);
     },
     "rollback": function () { return startTaskNamed("rollback"); },
+    "update.tool": function () { return startTaskNamed("update.tool"); },
     "saves.facts": function () { return savesFacts(); },
     "import-save": function () { return startTaskNamed("import-save"); },
     "backups.open": function () {

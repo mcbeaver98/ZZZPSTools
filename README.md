@@ -19,6 +19,8 @@ You supply the game files yourself.
 
 Every command below also works in a terminal.
 
+**Updating ZZZPSTools itself.** When a newer release is out, the Update screen shows it with an **Update ZZZPSTools** button (About, in Settings, has one too). One click downloads it, checks it against the file listed on the release page, puts it in place and reopens the window on the new version. Your saves, settings and installed builds stay as they are, and the previous `ZZZPSTools.exe` is deleted the next time ZZZPSTools starts. It can't run while Play or another task is running. `ZZZPSTools update-tool` does the same in a terminal. A copy without that button is updated by downloading the new zip and unzipping it over the old folder.
+
 ## Windows' warnings
 
 ZZZPSTools and the programs it builds aren't signed, so Windows asks before it runs them. On a fresh Windows 11 PC with Microsoft Defender on and Smart App Control in its usual evaluation mode, these were the only boxes, and Defender found nothing in ZZZPSTools' files or in what it builds and puts in the game folder:
@@ -53,8 +55,9 @@ In PowerShell, type them as `.\ZZZPSTools <command>` in the ZZZPSTools folder.
 - `ZZZPSTools verify`: check that every game file is there and undamaged. It reads the whole game, so it takes a while, and changes nothing.
 - `ZZZPSTools status`: show what's installed, available updates, the game and its players. A commit picked on purpose is marked "picked on purpose" with the newest commit named, and in place of the lines about available updates it says `ZZZPSTools update` offers the newest when you want it.
 - `ZZZPSTools live-audio [on|off]`: play the beta with the live game's voices and sounds, or stop (see "Live audio" below). With nothing after it, it says whether live audio is on and asks.
+- `ZZZPSTools update-tool`: update ZZZPSTools itself to the newest release (see "Updating ZZZPSTools itself" above). The new version is used from the next command. `status` names it when a newer release is out.
 
-`update`, `rollback`, `import-save`, `clean`, `verify` and `live-audio` refuse while the servers are running (stop them with **q** first), and only one of them runs at a time.
+`update`, `rollback`, `import-save`, `clean`, `verify`, `live-audio` and `update-tool` refuse while the servers are running (stop them with **q** first), and only one of them runs at a time.
 
 ### The window
 

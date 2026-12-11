@@ -15,6 +15,8 @@ const setup = @import("../setup.zig");
 const state_mod = @import("../state.zig");
 const status = @import("../status.zig");
 const update = @import("../update.zig");
+const selfupdate = @import("../selfupdate.zig");
+const build_options = @import("build_options");
 const words = @import("../words.zig");
 const setupscreen = @import("setupscreen.zig");
 const wording = @import("wording.zig");
@@ -78,7 +80,8 @@ pub const Inputs = struct {
 pub const Worded = struct { screen: []const u8, others: []const u8, news: News };
 
 /// What the reminders and badges need.
-pub const News = struct { available: bool = false, partway: bool = false, other: ?[]const u8 = null, newer_release: ?[]const u8 = null };
+/// `installable`: ZZZPSTools can install `newer_release` itself (Update ZZZPSTools).
+pub const News = struct { available: bool = false, partway: bool = false, other: ?[]const u8 = null, newer_release: ?[]const u8 = null, installable: bool = false };
 
 const Installed = struct { title: []const u8, commits: []const u8, note: ?[]const u8 };
 const Problem = struct { text: []const u8, reason: ?[]const u8 };
@@ -127,20 +130,45 @@ const Screen = struct {
     available: []const Row,
     older: Older,
     back: Back,
+    tool: ?Tool,
 };
+
+/// The ZZZPSTools section: a newer release and its button, which runs `call` (`update.tool`, or
+/// `release.open` when ZZZPSTools can't install that release itself).
+const Tool = struct { title: []const u8, button: []const u8, call: []const u8 };
+
+/// A newer ZZZPSTools, for the screen's section and the news.
+const ToolNews = struct { tool: ?Tool = null, version: ?[]const u8 = null, installable: bool = false };
+
+fn toolNews(allocator: std.mem.Allocator, current: []const u8, release: status.Release) !ToolNews {
+    const newer = switch (release) {
+        .newer => |found| found,
+        else => return .{},
+    };
+    const installable = newer.installable != null;
+    return .{
+        .tool = .{
+            .title = try std.fmt.allocPrint(allocator, "ZZZPSTools {s} is available (this is {s}).", .{ newer.version, current }),
+            .button = if (installable) tool_button else "Open the download page",
+            .call = if (installable) "update.tool" else "release.open",
+        },
+        .version = newer.version,
+        .installable = installable,
+    };
+}
+
+/// The button, and the task's label, that update ZZZPSTools itself.
+pub const tool_button = "Update ZZZPSTools";
 
 const finish_first = "Finish the update that stopped first.";
 
 /// The screen's JSON, the other servers' JSON and the news, from what one check found.
 pub fn word(allocator: std.mem.Allocator, inputs: Inputs) !Worded {
-    const release_news: ?[]const u8 = switch (inputs.facts.release) {
-        .newer => |version| version,
-        else => null,
-    };
+    const tool = try toolNews(allocator, inputs.facts.version, inputs.facts.release);
     const install = inputs.facts.install orelse {
         const not_set_up = "ZZZPSTools isn't set up yet. Run `ZZZPSTools setup` first.";
         const found = try wording.forWindow(allocator, wording.rows, not_set_up);
-        return failedWorded(allocator, if (found) |f| f.text else not_set_up, release_news);
+        return failedWorded(allocator, if (found) |f| f.text else not_set_up, tool);
     };
 
     const this_year = yearOf(inputs.now);
@@ -214,6 +242,7 @@ pub fn word(allocator: std.mem.Allocator, inputs: Inputs) !Worded {
         .available = rows.items,
         .older = .{ .off = older_off },
         .back = try backOf(allocator, inputs.back),
+        .tool = tool.tool,
     };
     return .{
         .screen = try std.json.Stringify.valueAlloc(allocator, screen, .{}),
@@ -222,13 +251,14 @@ pub fn word(allocator: std.mem.Allocator, inputs: Inputs) !Worded {
             .available = install.newer_client != null or install.newer_commits != null,
             .partway = partway,
             .other = if (others.len > 0) others[0].name else null,
-            .newer_release = release_news,
+            .newer_release = tool.version,
+            .installable = tool.installable,
         },
     };
 }
 
 /// A screen with nothing to show but `failed`.
-fn failedWorded(allocator: std.mem.Allocator, failed: []const u8, release_news: ?[]const u8) !Worded {
+fn failedWorded(allocator: std.mem.Allocator, failed: []const u8, tool: ToolNews) !Worded {
     const screen: Screen = .{
         .installed = null,
         .failed = failed,
@@ -236,11 +266,12 @@ fn failedWorded(allocator: std.mem.Allocator, failed: []const u8, release_news: 
         .available = &.{},
         .older = .{ .off = null },
         .back = .{ .can = false },
+        .tool = tool.tool,
     };
     return .{
         .screen = try std.json.Stringify.valueAlloc(allocator, screen, .{}),
         .others = "[]",
-        .news = .{ .newer_release = release_news },
+        .news = .{ .newer_release = tool.version, .installable = tool.installable },
     };
 }
 
@@ -402,7 +433,7 @@ fn failedFound(allocator: std.mem.Allocator, err: anyerror, build: []const u8) !
     const own = if (words.text(err)) |text| try wording.forWindow(allocator, wording.rows, text) else null;
     const text = if (own) |found| found.text else words.text(err) orelse
         try std.fmt.allocPrint(allocator, "Something unexpected went wrong. If it keeps happening, report it with this code: {s}", .{@errorName(err)});
-    return .{ .worded = try failedWorded(allocator, text, null), .build = build, .checked_at = 0, .problem = false };
+    return .{ .worded = try failedWorded(allocator, text, .{}), .build = build, .checked_at = 0, .problem = false };
 }
 
 /// `build` is set to the installed build's key as soon as state.zon is read.
@@ -550,6 +581,11 @@ pub const rollback_title = "Rolling back";
 
 /// {"pick":"newest_game"|"newest_build"|"finish"}, {"commit":"<id>"}, or nothing (as `update` on the
 /// command line) -> `update.runWith`. Anything else: error.NotUnderstood.
+/// Update ZZZPSTools: the window reopens on the new version once the task has ended.
+pub fn toolTask(ctx: setup.Context, _: std.json.Value) !void {
+    if (try selfupdate.run(ctx, build_options.version) != null) ctx.events.say(.info, "The window is reopening on the new version.", .{});
+}
+
 pub fn updateTask(ctx: setup.Context, args: std.json.Value) !void {
     return update.runWith(ctx, .{ .pick = try pickOf(ctx.allocator, args) });
 }
@@ -866,6 +902,44 @@ test "Other servers names a server with a newer game version than yours offers" 
     try testing.expect(away.news.other == null);
 }
 
+test "the Update screen offers Update ZZZPSTools when a newer release can be installed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mine = entryOf(.battlestats, "CNBetaWin3.3.4", old_server, patch_one);
+    const entries = [_]catalog.Entry{mine};
+    var facts = factsOf(.{ .folder = "b", .selection = mine }, &entries);
+    facts.version = "0.2.0";
+    const installable: status.Release = .{ .newer = .{ .version = "0.2.1", .installable = .{ .url = "https://example.invalid/z.zip", .size = 1, .sha256 = @splat('0') } } };
+    facts.release = installable;
+    const worded = try word(a, .{ .facts = facts, .back = .no_previous, .now = 0 });
+    const tool = try field(try parsed(a, worded.screen), "tool");
+    try testing.expectEqualStrings("ZZZPSTools 0.2.1 is available (this is 0.2.0).", try string(tool, "title"));
+    try testing.expectEqualStrings("Update ZZZPSTools", try string(tool, "button"));
+    try testing.expectEqualStrings("update.tool", try string(tool, "call"));
+    try testing.expect(worded.news.installable);
+
+    facts.release = .{ .newer = .{ .version = "0.2.1", .installable = null } };
+    const plain = try word(a, .{ .facts = facts, .back = .no_previous, .now = 0 });
+    const page = try field(try parsed(a, plain.screen), "tool");
+    try testing.expectEqualStrings("Open the download page", try string(page, "button"));
+    try testing.expectEqualStrings("release.open", try string(page, "call"));
+    try testing.expect(!plain.news.installable);
+
+    facts.release = .newest;
+    const newest = try word(a, .{ .facts = facts, .back = .no_previous, .now = 0 });
+    try testing.expect(try field(try parsed(a, newest.screen), "tool") == .null);
+
+    // Before setup, the same section.
+    var empty = facts;
+    empty.install = null;
+    empty.release = installable;
+    const bare = try word(a, .{ .facts = empty, .back = .no_previous, .now = 0 });
+    const early = try field(try parsed(a, bare.screen), "tool");
+    try testing.expectEqualStrings("ZZZPSTools 0.2.1 is available (this is 0.2.0).", try string(early, "title"));
+    try testing.expectEqualStrings("update.tool", try string(early, "call"));
+}
+
 test "the screen says why a saved list is used, and when ZZZPSTools has a newer release" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -874,7 +948,7 @@ test "the screen says why a saved list is used, and when ZZZPSTools has a newer 
     const entries = [_]catalog.Entry{mine};
     var facts = factsOf(.{ .folder = "b", .selection = mine }, &entries);
     facts.install.?.catalog_problem = .{ .err = error.ConnectionRefused, .failure = null };
-    facts.release = .{ .newer = "0.2.0" };
+    facts.release = .{ .newer = .{ .version = "0.2.0", .installable = null } };
     const worded = try word(a, .{ .facts = facts, .back = .no_previous, .now = 0 });
     const problem = try field(try parsed(a, worded.screen), "problem");
     try testing.expectEqualStrings("Can't check for updates right now, so the saved list of versions is used. It may be out of date.", try string(problem, "text"));

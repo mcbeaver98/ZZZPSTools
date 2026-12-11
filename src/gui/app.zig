@@ -16,8 +16,10 @@ const menu = @import("menu.zig");
 const net_mod = @import("../net.zig");
 const playscreen = @import("playscreen.zig");
 const settingsfile = @import("settingsfile.zig");
+const selfupdate = @import("../selfupdate.zig");
 const startcheck = @import("startcheck.zig");
 const state_mod = @import("../state.zig");
+const taskstate = @import("taskstate.zig");
 const updatescreen = @import("updatescreen.zig");
 const worker = @import("worker.zig");
 const Activity = activity_mod.Activity;
@@ -251,6 +253,12 @@ fn freeJob(gpa: std.mem.Allocator, job: Job) void {
 
 /// The `settings.zon` warning, said once when the window opens.
 const settings_damaged = "settings.zon couldn't be read, so Settings are back to their defaults.";
+
+/// Whether the window closes and reopens on the new version once this task has ended: only after
+/// Update ZZZPSTools has updated it.
+fn reopensAfter(task_name: []const u8, outcome: taskstate.Outcome) bool {
+    return outcome == .done and std.mem.eql(u8, task_name, "update.tool");
+}
 /// The `state.zon` warning, said the first time the facts find it damaged.
 const state_damaged = "state.zon is damaged, so the window can't tell what's installed. Rename it, then set up again.";
 
@@ -284,6 +292,12 @@ pub const App = struct {
     ticks: u32 = 0,
     /// The latest ended task `tick` has seen (`Worker.lastEnded`'s id).
     ended_seen: u32 = 0,
+    /// Update ZZZPSTools has ended done: the tick at which the window closes, so its ending shows
+    /// for a moment first.
+    reopen_at: ?u32 = null,
+    /// The window is closing to reopen on the new version: `gui.zig` starts it once the window
+    /// has gone.
+    reopen: bool = false,
     /// Looks on threads of their own, until they're joined.
     running: std.ArrayList(*LookRun) = .empty,
     /// The files and folders dropped with the message being handled: the window's memory, valid
@@ -315,6 +329,12 @@ pub const App = struct {
         const loaded = loadSettings(arena.allocator(), base);
         // The page asks for the newest line in `hello`.
         if (loaded.damaged) shared.activity.add(base.clock.now().local, .warning, settings_damaged);
+        // An update of ZZZPSTools that reopened the window: said once.
+        if (selfupdate.takeDone(arena.allocator(), base.io, base.layout.root)) |done| {
+            if (std.fmt.allocPrint(arena.allocator(), "ZZZPSTools was updated from {s} to {s}.", .{ done.from, done.to })) |text|
+                shared.activity.add(base.clock.now().local, .success, text)
+            else |_| {}
+        }
         return .{
             .gpa = gpa,
             .base = base,
@@ -376,6 +396,13 @@ pub const App = struct {
         const reads_facts = self.ticks % 2 == 0;
         self.ticks +%= 1;
         self.noteEndedTask();
+        if (self.reopen_at) |at| if (self.ticks == at) {
+            self.reopen_at = null;
+            self.reopen = true;
+            self.closeNow() catch {
+                self.reopen = false;
+            };
+        };
         if (reads_facts) self.noteInstall(scratch);
         // A check that can't start now is tried again later (`Checks.abandon`).
         if (self.checkDue()) _ = self.startCheck() catch false;
@@ -744,6 +771,7 @@ pub const App = struct {
         self.ended_seen = ended.id;
         if (checks_mod.changesInstall(ended.name)) self.shared.checks.markStale();
         if (startcheck.looksAgainAfter(ended.name)) self.shared.start_check.lookAgain();
+        if (reopensAfter(ended.name, ended.outcome)) self.reopen_at = self.ticks +% 2;
     }
 
     /// A build in state.zon other than the kept update check's makes it stale.
@@ -845,6 +873,7 @@ pub const App = struct {
             .net = look_net,
             .now = self.base.now(self.base.io),
             .newer_release = self.shared.checks.newerRelease(allocator),
+            .newer_installable = self.shared.checks.newerInstallable(),
             .changes = &self.shared.changes,
         };
     }
@@ -1799,6 +1828,26 @@ test "every tick refreshes a quiet task's time, and the facts are read every oth
     f.app.shared.worker.join();
 }
 
+test "only a finished Update ZZZPSTools reopens the window" {
+    try std.testing.expect(reopensAfter("update.tool", .done));
+    try std.testing.expect(!reopensAfter("update.tool", .failed));
+    try std.testing.expect(!reopensAfter("update.tool", .cancelled));
+    try std.testing.expect(!reopensAfter("update.tool", .stopped));
+    try std.testing.expect(!reopensAfter("update", .done));
+}
+
+test "the window says once which version it was updated from" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.writeRoot("update-done.txt", "0.2.0\n0.2.1\n");
+    try f.reopen(false);
+    try std.testing.expectEqualStrings("14:02:11 ZZZPSTools was updated from 0.2.0 to 0.2.1.\n", try f.activityText());
+    try std.testing.expect(!f.world.exists("ZZZPSTools/update-done.txt"));
+    try f.reopen(false);
+    try std.testing.expectEqualStrings("", try f.activityText());
+}
+
 test "a damaged settings.zon is said at start, and Settings are back to their defaults" {
     var f: Fixture = undefined;
     try f.init();
@@ -2402,12 +2451,17 @@ test "About names a newer ZZZPSTools, with the download page" {
 
     try f.world.fake.put(status.releases_url, "{\"tag_name\":\"v0.2.0\"}");
     try std.testing.expectEqualStrings("null", try f.ok("update.check", null));
-    try expectContains(try f.ok("settings", null), "\"version\":\"0.1.0\",\"newer\":{\"text\":\"ZZZPSTools 0.2.0 is available.\",\"button\":\"Open the download page\"},");
+    try expectContains(try f.ok("settings", null), "\"version\":\"0.1.0\",\"newer\":{\"text\":\"ZZZPSTools 0.2.0 is available.\",\"button\":\"Open the download page\",\"call\":\"release.open\"},");
 
     try std.testing.expectEqualStrings("null", try f.ok("release.open", null));
     const jobs = try f.jobs();
     try std.testing.expectEqual(@as(usize, 1), jobs.len);
     try std.testing.expectEqualStrings(status.releases_page, jobs[0].open_url);
+
+    // A release with its zip: About's button updates ZZZPSTools.
+    try f.world.fake.put(status.releases_url, "{\"tag_name\":\"v0.2.0\",\"assets\":[{\"name\":\"ZZZPSTools-v0.2.0.zip\",\"size\":5,\"digest\":\"sha256:88868806027a99e7e84155b4b68fe69eb81ad85e69fbfa4a70d0cfa123164d1d\",\"browser_download_url\":\"https://github.com/mcbeaver98/ZZZPSTools/releases/download/v0.2.0/ZZZPSTools-v0.2.0.zip\"}]}");
+    try std.testing.expectEqualStrings("null", try f.ok("update.check", null));
+    try expectContains(try f.ok("settings", null), "\"newer\":{\"text\":\"ZZZPSTools 0.2.0 is available.\",\"button\":\"Update ZZZPSTools\",\"call\":\"update.tool\"},");
 }
 
 test "Updates for other servers adds another server's news only while it's on" {

@@ -12,6 +12,17 @@ Windows then asks each time the game starts whether `remielle.exe`, "an app from
 
 These two boxes are all a fresh Windows 11 PC showed in a test (Microsoft Defender on, Smart App Control in its usual evaluation mode), and Defender found nothing.
 
+## Update ZZZPSTools didn't work
+
+The version you have keeps working whatever the message says, and nothing else in the folder was changed.
+
+- **"ZZZPSTools couldn't replace itself, so the version you have was kept":** antivirus software often stops a program that has just been downloaded, or moves it to quarantine. Look in Windows Security > Virus & threat protection > Protection history (or your antivirus's quarantine) for `ZZZPSTools.exe`, then try again. If it keeps happening, download the zip from the release page and unzip it over your ZZZPSTools folder instead.
+- **"ZZZPSTools couldn't finish replacing itself":** the message names a file such as `ZZZPSTools.exe.old`. In your ZZZPSTools folder, delete `ZZZPSTools.exe` if it's there, rename that file back to `ZZZPSTools.exe`, then try again.
+- **"The download didn't match the release GitHub lists":** the download was damaged on the way. Try again later. If it keeps happening, download the zip from the release page instead.
+- **"can't be installed from inside ZZZPSTools":** that release has no zip ZZZPSTools can check. Download it from the release page instead.
+- **"ZZZPSTools.exe couldn't be unpacked from the download":** the download was fine, but antivirus software most likely stopped the new `ZZZPSTools.exe` as it was unpacked. Check the quarantine or protection history as above, then try again.
+- **The window didn't come back after updating, or `ZZZPSTools.exe` is gone:** antivirus software may have stopped the new program the first time it started. The window puts the version you had back by itself when it can, and says so. Otherwise, check the quarantine or protection history as above. Your previous version is still in the folder as `ZZZPSTools.exe.old` until ZZZPSTools next starts: rename it back to `ZZZPSTools.exe` to keep using it.
+
 ## Setup, Update or Play says "Smart App Control is on"
 
 Smart App Control (Windows Security > App & browser control > Smart App Control settings) blocks every program that isn't signed or known to Microsoft, and ZZZPSTools builds the server and the patch on your PC, so nobody else has ever run them. With it on, Windows says "Part of this app has been blocked", and ZZZPSTools can't work. A fresh PC starts with it in evaluation, which blocks nothing, but Windows can switch it on by itself later, and then Play stops working.

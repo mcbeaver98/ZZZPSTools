@@ -15,11 +15,13 @@ pub const Command = enum {
     import_save,
     clean,
     verify,
+    update_tool,
 
     /// The command as it's typed, e.g. `import-save`.
     pub fn typed(self: Command) []const u8 {
         return switch (self) {
             .import_save => "import-save",
+            .update_tool => "update-tool",
             else => @tagName(self),
         };
     }

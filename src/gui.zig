@@ -18,6 +18,7 @@ const crash = @import("gui/crash.zig");
 const files = @import("gui/files.zig");
 const settingsfile = @import("gui/settingsfile.zig");
 const worker = @import("gui/worker.zig");
+const selfupdate = @import("selfupdate.zig");
 const App = app_mod.App;
 
 // ---- The boxes' wording ----
@@ -485,11 +486,27 @@ fn show(ctx: Context, instance: *Instance) Ending {
     // A change still being sent gets a minute: its first command can build rmctl, up to 12 go one by
     // one, and a kick waits for the save. No longer, since rmctl could hang.
     _ = shown.app.finishChange(60_000);
+    // Update ZZZPSTools closed the window: the new program opens it, as a double-click does. This
+    // folder's name was let go above, so the new window can take it.
+    if (shown.app.reopen) reopen(ctx);
     // An update check still waiting on a slow site gets 10 seconds, then the program ends anyway,
     // after the ending's box: only reads or an atomic save are left, or a change that ran out of
     // time, which edits a save only by swapping in a whole one after a backup.
     if (!shown.app.idle(10_000)) std.process.exit(ending.box(ctx.allocator));
     return ending;
+}
+
+/// Starts the program file this window was opened from, which now holds the new version, with
+/// no console and no arguments, as a double-click's fresh copy starts. When it can't start,
+/// antivirus software has likely blocked or taken it: a program that's gone is replaced by the
+/// one the update kept, and a box says what happened, naming the program as it's called.
+fn reopen(ctx: Context) void {
+    win.startWithoutConsole(ctx.allocator, ctx.program.path, relaunched_variable, relaunchValue(.double_click)) catch {
+        const found = selfupdate.afterFailedStart(ctx.allocator, ctx.io, ctx.program.path);
+        const text = selfupdate.failedStartText(ctx.allocator, ctx.program.path, found) catch
+            "ZZZPSTools was updated, but couldn't reopen. Open it again from its folder.";
+        window.failed(text);
+    };
 }
 
 /// What every task's context is made from.

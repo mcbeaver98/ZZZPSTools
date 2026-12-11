@@ -103,7 +103,14 @@ pub const LiveAudio = struct { on: bool, live_folder: []const u8, left_in_game: 
 
 pub const Players = union(enum) { nobody_yet, unreadable: anyerror, list: []const players.Player };
 
-pub const Release = union(enum) { none_published, unreachable_now: Problem, unreadable, newer: []const u8, newest };
+pub const Release = union(enum) { none_published, unreachable_now: Problem, unreadable, newer: Newer, newest };
+
+/// A newer release, and its zip when ZZZPSTools can install it itself.
+pub const Newer = struct { version: []const u8, installable: ?Installable };
+
+/// The release's `ZZZPSTools-v<version>.zip`: where to download it, its size, and the SHA-256
+/// GitHub lists for it (lower-case hex).
+pub const Installable = struct { url: []const u8, size: u64, sha256: [64]u8 };
 
 /// A failed request: its error and the network's last failure, copied when it happened.
 pub const Problem = struct { err: anyerror, failure: ?net_mod.Failure };
@@ -192,11 +199,6 @@ fn refreshCatalog(ctx: Context, root: std.Io.Dir, current: *state_mod.State, ins
         .catalog_time = catalog_time,
         .problem = if (own) |missed| .{ .err = missed.err, .failure = missed.failure } else null,
     };
-}
-
-/// `err`, with the network's last failure copied now, before another request replaces it.
-fn problemOf(ctx: Context, err: anyerror) Problem {
-    return .{ .err = err, .failure = if (ctx.net.lastFailure()) |failure| failure.* else null };
 }
 
 fn short(commit: []const u8) []const u8 {
@@ -403,13 +405,50 @@ pub fn releaseVersion(allocator: std.mem.Allocator, reply: []const u8) ?[]const 
     return std.mem.trimStart(u8, tag.string, "vV");
 }
 
-fn gatherRelease(ctx: Context) Release {
-    const reply = ctx.net.text(ctx.allocator, ctx.io, releases_url) catch |err| {
+/// The release's own zip, `ZZZPSTools-v<version>.zip`, with a SHA-256 GitHub lists for it; null
+/// when the reply has none, so ZZZPSTools can't install that release itself.
+pub fn releaseInstallable(allocator: std.mem.Allocator, reply: []const u8, version: []const u8) ?Installable {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, allocator, reply, .{}) catch return null;
+    if (parsed != .object) return null;
+    const assets = parsed.object.get("assets") orelse return null;
+    if (assets != .array) return null;
+    const name = std.fmt.allocPrint(allocator, "ZZZPSTools-v{s}.zip", .{version}) catch return null;
+    for (assets.array.items) |asset| {
+        if (asset != .object) continue;
+        const asset_name = asset.object.get("name") orelse continue;
+        if (asset_name != .string or !std.mem.eql(u8, asset_name.string, name)) continue;
+        const url = asset.object.get("browser_download_url") orelse return null;
+        const size = asset.object.get("size") orelse return null;
+        const digest = asset.object.get("digest") orelse return null;
+        if (url != .string or size != .integer or size.integer < 0 or digest != .string) return null;
+        const prefix = "sha256:";
+        if (!std.mem.startsWith(u8, digest.string, prefix)) return null;
+        const hex = digest.string[prefix.len..];
+        if (hex.len != 64) return null;
+        var sha256: [64]u8 = undefined;
+        for (hex, 0..) |char, i| {
+            if (!std.ascii.isHex(char)) return null;
+            sha256[i] = std.ascii.toLower(char);
+        }
+        return .{ .url = url.string, .size = @intCast(size.integer), .sha256 = sha256 };
+    }
+    return null;
+}
+
+/// Reads GitHub's newest published release and compares it with `current_version`.
+pub fn readRelease(allocator: std.mem.Allocator, io: std.Io, net: net_mod.Net, current_version: []const u8) Release {
+    const reply = net.text(allocator, io, releases_url) catch |err| {
         if (err == error.NotFound) return .none_published;
-        return .{ .unreachable_now = problemOf(ctx, err) };
+        // The network's last failure, copied now, before another request replaces it.
+        return .{ .unreachable_now = .{ .err = err, .failure = if (net.lastFailure()) |failure| failure.* else null } };
     };
-    const latest = releaseVersion(ctx.allocator, reply) orelse return .unreadable;
-    return if (catalog.compareVersions(latest, ctx.version) == .gt) .{ .newer = latest } else .newest;
+    const latest = releaseVersion(allocator, reply) orelse return .unreadable;
+    if (catalog.compareVersions(latest, current_version) != .gt) return .newest;
+    return .{ .newer = .{ .version = latest, .installable = releaseInstallable(allocator, reply, latest) } };
+}
+
+fn gatherRelease(ctx: Context) Release {
+    return readRelease(ctx.allocator, ctx.io, ctx.net, ctx.version);
 }
 
 fn printRelease(events: Events, version: []const u8, release: Release) void {
@@ -420,7 +459,10 @@ fn printRelease(events: Events, version: []const u8, release: Release) void {
             words.reason(events, problem.err, if (problem.failure) |*failure| failure else null);
         },
         .unreadable => events.say(.warning, "ZZZPSTools {s}. Can't check for a newer release right now.", .{version}),
-        .newer => |latest| events.say(.success, "ZZZPSTools {s} is available (this is {s}): {s}", .{ latest, version, releases_page }),
+        .newer => |latest| {
+            events.say(.success, "ZZZPSTools {s} is available (this is {s}): {s}", .{ latest.version, version, releases_page });
+            if (latest.installable != null) events.say(.info, "Run `ZZZPSTools update-tool` to update it.", .{});
+        },
         .newest => events.say(.info, "ZZZPSTools {s} is the newest release.", .{version}),
     }
 }
@@ -465,6 +507,114 @@ test "status before setup says so and still checks for a release" {
     });
     try std.testing.expect(recorder.saw("ZZZPSTools isn't set up yet."));
     try std.testing.expect(recorder.saw("No releases have been published yet."));
+}
+
+const release_reply =
+    \\{"tag_name":"v0.2.1","assets":[
+    \\{"name":"notes.txt","size":3,"digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","browser_download_url":"https://example.invalid/notes.txt"},
+    \\{"name":"ZZZPSTools-v0.2.1.zip","size":2956761,
+    \\"digest":"sha256:88868806027A99E7E84155B4B68FE69EB81AD85E69FBFA4A70D0CFA123164D1D",
+    \\"browser_download_url":"https://github.com/mcbeaver98/ZZZPSTools/releases/download/v0.2.1/ZZZPSTools-v0.2.1.zip"}]}
+;
+
+test "a newer release names its zip, its size and its SHA-256" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const found = releaseInstallable(a, release_reply, "0.2.1") orelse return error.TestExpectedInstallable;
+    try std.testing.expectEqualStrings("https://github.com/mcbeaver98/ZZZPSTools/releases/download/v0.2.1/ZZZPSTools-v0.2.1.zip", found.url);
+    try std.testing.expectEqual(@as(u64, 2956761), found.size);
+    try std.testing.expectEqualStrings("88868806027a99e7e84155b4b68fe69eb81ad85e69fbfa4a70d0cfa123164d1d", &found.sha256);
+}
+
+test "a release without its own zip or a SHA-256 can't be installed from inside" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const url = "\"browser_download_url\":\"https://github.com/mcbeaver98/ZZZPSTools/releases/download/v0.2.1/ZZZPSTools-v0.2.1.zip\"";
+    const good = "88868806027a99e7e84155b4b68fe69eb81ad85e69fbfa4a70d0cfa123164d1d";
+    const replies = [_][]const u8{
+        "{\"tag_name\":\"v0.2.1\"}",
+        "{\"tag_name\":\"v0.2.1\",\"assets\":[]}",
+        "{\"tag_name\":\"v0.2.1\",\"assets\":[{\"name\":\"ZZZPSTools-v0.2.0.zip\",\"size\":5,\"digest\":\"sha256:" ++ good ++ "\"," ++ url ++ "}]}",
+        "{\"tag_name\":\"v0.2.1\",\"assets\":[{\"name\":\"ZZZPSTools-v0.2.1.zip\",\"size\":5,\"digest\":\"md5:0123456789abcdef0123456789abcdef\"," ++ url ++ "}]}",
+        "{\"tag_name\":\"v0.2.1\",\"assets\":[{\"name\":\"ZZZPSTools-v0.2.1.zip\",\"size\":5," ++ url ++ "}]}",
+        "{\"tag_name\":\"v0.2.1\",\"assets\":[{\"name\":\"ZZZPSTools-v0.2.1.zip\",\"size\":5,\"digest\":\"sha256:" ++ good[0..63] ++ "\"," ++ url ++ "}]}",
+        "{\"tag_name\":\"v0.2.1\",\"assets\":[{\"name\":\"ZZZPSTools-v0.2.1.zip\",\"size\":5,\"digest\":\"sha256:" ++ good[0..63] ++ "z\"," ++ url ++ "}]}",
+        "{\"tag_name\":\"v0.2.1\",\"assets\":[{\"name\":\"ZZZPSTools-v0.2.1.zip\",\"size\":5,\"digest\":\"sha256:" ++ good ++ "\"}]}",
+        "{\"tag_name\":\"v0.2.1\",\"assets\":{\"name\":\"ZZZPSTools-v0.2.1.zip\"}}",
+        "{\"tag_name\":\"v0.2.1\",\"assets\":[\"ZZZPSTools-v0.2.1.zip\"]}",
+        "not json",
+    };
+    for (replies) |reply| {
+        if (releaseInstallable(a, reply, "0.2.1")) |found| {
+            std.debug.print("installable from {s}: {s}\n", .{ reply, found.url });
+            return error.TestUnexpectedInstallable;
+        }
+    }
+}
+
+test "status names update-tool only when the release can be installed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const update_tool = "Run `ZZZPSTools update-tool` to update it.";
+
+    var fake: net_mod.Fake = .{ .allocator = a };
+    try fake.put(releases_url, release_reply);
+    var recorder: Recorder = .init(a, &.{});
+    try run(.{ .allocator = a, .io = std.testing.io, .layout = .{ .root = root }, .net = fake.net(), .system = no_windows.system(), .events = recorder.events(), .now = 0, .version = "0.2.0" });
+    try std.testing.expect(recorder.saw("ZZZPSTools 0.2.1 is available (this is 0.2.0)"));
+    try std.testing.expect(recorder.saw(update_tool));
+
+    var bare: net_mod.Fake = .{ .allocator = a };
+    try bare.put(releases_url, "{\"tag_name\":\"v0.2.1\"}");
+    var plain: Recorder = .init(a, &.{});
+    try run(.{ .allocator = a, .io = std.testing.io, .layout = .{ .root = root }, .net = bare.net(), .system = no_windows.system(), .events = plain.events(), .now = 0, .version = "0.2.0" });
+    try std.testing.expect(plain.saw("ZZZPSTools 0.2.1 is available (this is 0.2.0)"));
+    try std.testing.expect(!plain.saw(update_tool));
+}
+
+test "status's newer release carries the file to install" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fake: net_mod.Fake = .{ .allocator = a };
+    try fake.put(releases_url, release_reply);
+    var recorder: Recorder = .init(a, &.{});
+    const ctx: Context = .{
+        .allocator = a,
+        .io = std.testing.io,
+        .layout = .{ .root = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path }) },
+        .net = fake.net(),
+        .system = no_windows.system(),
+        .events = recorder.events(),
+        .now = 0,
+        .version = "0.2.0",
+    };
+    const newer = switch ((try gather(ctx)).release) {
+        .newer => |found| found,
+        else => return error.TestExpectedNewer,
+    };
+    try std.testing.expectEqualStrings("0.2.1", newer.version);
+    try std.testing.expectEqual(@as(u64, 2956761), newer.installable.?.size);
+
+    var old: net_mod.Fake = .{ .allocator = a };
+    try old.put(releases_url, "{\"tag_name\":\"v0.2.0\",\"name\":\"ZZZPSTools 0.2.0\"}");
+    var older = ctx;
+    older.net = old.net();
+    older.version = "0.1.0";
+    const plain = switch ((try gather(older)).release) {
+        .newer => |found| found,
+        else => return error.TestExpectedNewer,
+    };
+    try std.testing.expectEqualStrings("0.2.0", plain.version);
+    try std.testing.expect(plain.installable == null);
 }
 
 test "status says it's checking before anything is fetched" {
@@ -1465,7 +1615,7 @@ test "the facts hold what the window needs" {
     try std.testing.expect(found.logger != null);
     try std.testing.expect(install.live_audio == null);
     try std.testing.expectEqual(@as(usize, 2), install.players.list.len);
-    try std.testing.expectEqualStrings("0.2.0", facts.release.newer);
+    try std.testing.expectEqualStrings("0.2.0", facts.release.newer.version);
 }
 
 test "a failed check is a fact, said in its place" {

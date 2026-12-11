@@ -270,6 +270,8 @@ pub const Look = struct {
     now: i64,
     /// A newer ZZZPSTools release the window has heard of, or null.
     newer_release: ?[]const u8,
+    /// Whether ZZZPSTools can install `newer_release` itself.
+    newer_installable: bool = false,
     /// The Change lane: what this window sent (`sent`), and whether a change is being sent.
     changes: *changes_mod.Changes,
 };
@@ -1459,6 +1461,7 @@ const RunSystem = struct {
         .onPath = onPath,
         .smartAppControl = smartAppControl,
         .fileUsers = fileUsers,
+        .fileVersion = fileVersion,
         .repeat = repeat,
         .stopRepeat = stopRepeat,
     };
@@ -1555,6 +1558,10 @@ const RunSystem = struct {
 
     fn fileUsers(context: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u32 {
         return baseOf(context).fileUsers(allocator, path);
+    }
+
+    fn fileVersion(context: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]const u8 {
+        return baseOf(context).fileVersion(allocator, path);
     }
 
     fn repeat(context: ?*anyopaque, job: system_mod.Job, ms: u32) anyerror!void {

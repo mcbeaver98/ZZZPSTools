@@ -33,6 +33,10 @@ pub fn yesInWindow(label: []const u8, task: []const u8) bool {
 
 pub const rows: []const Row = &.{
     .{
+        .cli = "Run `ZZZPSTools update-tool` to update it.",
+        .window = "Use Update ZZZPSTools on the Update screen to update it.",
+    },
+    .{
         .cli = "The combat logger is off. `ZZZPSTools run --logger` turns it back on.",
         .window = "The combat logger is off. Turn it on again here in Settings.",
     },
@@ -632,6 +636,7 @@ const covered = [_]Source{
     .{ .name = "gui/menu.zig", .text = @embedFile("menu.zig") },
     .{ .name = "gui/worker.zig", .text = @embedFile("worker.zig") },
     .{ .name = "status.zig", .text = @embedFile("../status.zig") },
+    .{ .name = "selfupdate.zig", .text = @embedFile("../selfupdate.zig") },
     .{ .name = "rollback.zig", .text = @embedFile("../rollback.zig") },
     .{ .name = "update.zig", .text = @embedFile("../update.zig") },
     .{ .name = "run.zig", .text = @embedFile("../run.zig") },

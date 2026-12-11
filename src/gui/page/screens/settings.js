@@ -97,11 +97,12 @@
       "zzz.nanoka.cc and zzz.gachabase.net: names, rotations and pictures.",
     ];
     const notice = "ZZZPSTools is not affiliated with or endorsed by HoYoverse. Zenless Zone Zero and its characters, names and artwork are trademarks and copyright of COGNOSPHERE PTE. LTD.";
-    // A newer ZZZPSTools, when a check has heard of one, with its download page.
+    // A newer ZZZPSTools, when a check has heard of one, with Update ZZZPSTools, or its download
+    // page when ZZZPSTools can't install that release itself.
     const newer = facts.newer && typeof facts.newer === "object" ? facts.newer : null;
     return parts.section("About",
       parts.row("ZZZPSTools " + (facts.version || ""), newer ? newer.text : null,
-        newer ? parts.button(newer.button, "settings.release") : "") +
+        newer ? parts.button(newer.button, "settings.release", { off: newer.call === "update.tool" && !!facts.busy, title: newer.call === "update.tool" ? facts.busy || null : null, arg: newer.call }) : "") +
       parts.row("Licences",
         "AGPL-3.0. It builds in Zift (AGPL-3.0), Zig's git client (MIT) and WebView2's SDK (BSD-3-Clause).",
         parts.button("Open the licence", "settings.licence")) +
@@ -165,7 +166,11 @@
       "settings.other_updates": function (on) { return set({ other_updates: on }); },
       "settings.task": function (name) { return engine.call(name); },
       "settings.licence": function () { return engine.call("licence.open"); },
-      "settings.release": function () { return engine.call("release.open"); },
+      // Update ZZZPSTools runs on the Update screen, so the window goes there to show it.
+      "settings.release": function (call) {
+        if (call !== "update.tool") return engine.call("release.open");
+        return engine.call("update.tool").then(function () { window.app.go("update"); });
+      },
     },
   });
 })();

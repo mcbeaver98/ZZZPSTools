@@ -74,6 +74,7 @@ pub const table = [_]Command{
     .{ .name = "update.typed", .does = .{ .now = &updateTyped } },
     .{ .name = "update", .does = .{ .task = .{ .name = "update", .label = "Update", .title = updatescreen.update_title, .screen = "update", .run = &updatescreen.updateTask, .ends = update_ends } } },
     .{ .name = "rollback", .does = .{ .task = .{ .name = "rollback", .label = "Roll back", .title = updatescreen.rollback_title, .screen = "update", .run = &updatescreen.rollbackTask, .ends = rollback_ends } } },
+    .{ .name = "update.tool", .does = .{ .task = .{ .name = "update.tool", .label = updatescreen.tool_button, .title = "Updating ZZZPSTools", .screen = "update", .run = &updatescreen.toolTask, .ends = tool_ends } } },
     .{ .name = "saves.facts", .does = .{ .look = &savesscreen.facts } },
     .{ .name = "import-save", .does = .{ .task = .{ .name = "import-save", .label = "Import", .title = savesscreen.import_title, .screen = "saves", .run = &savesscreen.importTask, .ends = import_ends } } },
     .{ .name = "backups.open", .does = .{ .now = &backupsOpen } },
@@ -219,6 +220,17 @@ const update_ends: taskstate.Ends = .{
     .carry_on = "Starting the update again carries on from here.",
     .back = "Done",
     .stop_question = "Stop the update?",
+};
+
+/// Update ZZZPSTools: until the program is swapped, the version running is the one kept.
+const tool_ends: taskstate.Ends = .{
+    .done = "ZZZPSTools updated",
+    .failed = "ZZZPSTools wasn't updated",
+    .stopped = "Update stopped",
+    .cancelled = "Nothing was changed",
+    .unchanged = "The version you have was kept.",
+    .back = "Done",
+    .stop_question = "Stop updating ZZZPSTools?",
 };
 
 /// Roll back only switches builds.
@@ -675,6 +687,9 @@ test "every command has a name of its own" {
     try std.testing.expectEqualStrings("update", find("update").?.does.task.screen);
     try std.testing.expectEqualStrings("Roll back", find("rollback").?.does.task.label);
     try std.testing.expectEqualStrings("update", find("rollback").?.does.task.screen);
+    try std.testing.expectEqualStrings("Update ZZZPSTools", find("update.tool").?.does.task.label);
+    try std.testing.expectEqualStrings("update", find("update.tool").?.does.task.screen);
+    try std.testing.expectEqualStrings("ZZZPSTools updated", find("update.tool").?.does.task.ends.done);
     // Import a save shows on the Saves screen.
     try std.testing.expectEqualStrings("saves", find("import-save").?.does.task.screen);
     try std.testing.expectEqualStrings("Import", find("import-save").?.does.task.label);

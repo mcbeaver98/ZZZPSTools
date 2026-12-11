@@ -542,6 +542,32 @@ pub fn finalPath(allocator: std.mem.Allocator, folder: []const u8) ![]const u8 {
     return std.unicode.wtf16LeToWtf8Alloc(allocator, path);
 }
 
+extern "version" fn GetFileVersionInfoSizeW(name: [*:0]const u16, handle: ?*u32) callconv(.winapi) u32;
+extern "version" fn GetFileVersionInfoW(name: [*:0]const u16, handle: u32, len: u32, data: [*]u8) callconv(.winapi) windows.BOOL;
+extern "version" fn VerQueryValueW(block: [*]const u8, sub: [*:0]const u16, buffer: *?*anyopaque, len: *u32) callconv(.winapi) windows.BOOL;
+
+/// The start of VS_FIXEDFILEINFO, up to the product version.
+const FixedVersion = extern struct { signature: u32, struc_version: u32, file_ms: u32, file_ls: u32, product_ms: u32, product_ls: u32 };
+
+/// The program file's product version, as `major.minor.patch` (the fourth number left out).
+/// `error.NoVersion` when the file has none, or can't be read.
+pub fn fileVersion(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const path_w = try wide(allocator, path);
+    defer allocator.free(path_w);
+    const size = GetFileVersionInfoSizeW(path_w, null);
+    if (size == 0) return error.NoVersion;
+    const block = try allocator.alignedAlloc(u8, .@"4", size);
+    defer allocator.free(block);
+    if (!GetFileVersionInfoW(path_w, 0, size, block.ptr).toBool()) return error.NoVersion;
+    var value: ?*anyopaque = null;
+    var len: u32 = 0;
+    if (!VerQueryValueW(block.ptr, std.unicode.utf8ToUtf16LeStringLiteral("\\"), &value, &len).toBool()) return error.NoVersion;
+    if (value == null or len < @sizeOf(FixedVersion)) return error.NoVersion;
+    const fixed: *const FixedVersion = @ptrCast(@alignCast(value.?));
+    if (fixed.signature != 0xFEEF04BD) return error.NoVersion;
+    return std.fmt.allocPrint(allocator, "{d}.{d}.{d}", .{ fixed.product_ms >> 16, fixed.product_ms & 0xFFFF, fixed.product_ls >> 16 });
+}
+
 /// The process IDs of the programs that have the file at `path` open. The file is opened for its
 /// attributes only, so asking never gets in the way of a program opening it. `error.FileNotFound`
 /// when it isn't there.
@@ -1438,4 +1464,18 @@ test "wide paths become UTF-8 unchanged" {
     const back = try utf8FromWide(std.testing.allocator, w.ptr);
     defer std.testing.allocator.free(back);
     try std.testing.expectEqualStrings(text, back);
+}
+
+test "a program file's version is read from the file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The test program carries the same version resource as ZZZPSTools.exe (see exedetails.zig).
+    const own = try std.process.executablePathAlloc(std.testing.io, a);
+    try std.testing.expectEqualStrings(@import("build_options").version, try fileVersion(a, own));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "notes.txt", .data = "no version here" });
+    const text_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "notes.txt" });
+    try std.testing.expectError(error.NoVersion, fileVersion(a, text_path));
 }

@@ -50,6 +50,8 @@ pub fn notice(news: ?updatescreen.News, show_updates: bool, other_updates: bool,
         "An update stopped part-way."
     else if (found.available)
         "An update is available."
+    else if (found.newer_release != null)
+        "A new version of ZZZPSTools is available."
     else if (!other_updates)
         return .{}
     else if (found.other) |other|
@@ -103,6 +105,7 @@ fn copyFound(allocator: std.mem.Allocator, found: updatescreen.Found) !updatescr
                 .partway = news.partway,
                 .other = if (news.other) |text| try allocator.dupe(u8, text) else null,
                 .newer_release = if (news.newer_release) |text| try allocator.dupe(u8, text) else null,
+                .installable = news.installable,
             },
         },
         .build = try allocator.dupe(u8, found.build),
@@ -288,6 +291,14 @@ pub const Checks = struct {
         return allocator.dupe(u8, version) catch null;
     }
 
+    /// Whether ZZZPSTools can install the newer release the kept check heard of itself.
+    pub fn newerInstallable(self: *Checks) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const kept = self.kept orelse return false;
+        return kept.found.worded.news.installable;
+    }
+
     /// A check that never started (no memory or no thread for it): tried again `retry_s` later.
     fn abandon(self: *Checks) void {
         self.mutex.lockUncancelable(self.io);
@@ -399,6 +410,17 @@ test "background checks run at launch, every 4 hours, 30 minutes after one that 
     try std.testing.expect(!due(null, false, true, now, true, false, true));
     try std.testing.expect(!due(null, false, true, now, true, true, false));
     try std.testing.expect(!due(null, false, true, now, false, false, false));
+}
+
+test "a newer ZZZPSTools is a reminder of its own, after server updates" {
+    const tool: updatescreen.News = .{ .newer_release = "0.2.1", .installable = true };
+    // Whatever Updates for other servers says.
+    try expectNotice("A new version of ZZZPSTools is available.", true, notice(tool, true, false, false, false));
+    try expectNotice("A new version of ZZZPSTools is available.", true, notice(.{ .newer_release = "0.2.1", .other = "Upstream remielle" }, true, true, false, false));
+    try expectNotice("An update is available.", true, notice(.{ .available = true, .newer_release = "0.2.1" }, true, true, false, false));
+    try expectNotice("An update stopped part-way.", true, notice(.{ .partway = true, .newer_release = "0.2.1" }, true, true, false, false));
+    try expectNotice(null, false, notice(tool, false, true, false, false));
+    try expectNotice(null, true, notice(tool, true, true, true, false));
 }
 
 test "the reminder says the most pressing news, and the dot stays once it's closed" {

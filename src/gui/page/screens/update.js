@@ -149,6 +149,17 @@
       (controls ? '<div class="row-controls">' + controls + "</div>" : "") + "</div>";
   }
 
+  // ZZZPSTools itself: a newer release, and Update ZZZPSTools (off while a task or the servers
+  // run), or the download page when ZZZPSTools can't install that release itself.
+  function tool(screen) {
+    const t = screen && screen.tool;
+    if (!t || typeof t !== "object") return "";
+    const updates = t.call === "update.tool";
+    const why = updates ? busy() : null;
+    return section("tool", "ZZZPSTools", parts.row(t.title, null,
+      parts.button(t.button, "update.tool", { primary: updates, off: why !== null, title: why, arg: t.call })));
+  }
+
   function installed(screen) {
     const i = screen.installed;
     let html = "";
@@ -227,8 +238,8 @@
     let html = '<div class="page update-page"><div class="page-head"><h3>Update</h3>';
     const task = parts.shownTask("update");
     if (task) {
-      // A finished update or roll back can lead straight on to Play.
-      const play = task.state === "ended" && task.outcome === "done" ? parts.button("Go to Play", "update.play") : "";
+      // A finished update or roll back can lead straight on to Play; Update ZZZPSTools reopens the window.
+      const play = task.state === "ended" && task.outcome === "done" && task.name !== "update.tool" ? parts.button("Go to Play", "update.play") : "";
       return html + "</div>" + parts.taskView(task, { end: play }) + "</div>";
     }
     if (!facts) {
@@ -236,10 +247,10 @@
       return html + '</div><div class="note">Loading…</div></div>';
     }
     html += head() + "</div>" + servers();
-    if (facts.set_up === false) return html + notSetUp() + "</div>";
+    if (facts.set_up === false) return html + tool(facts.screen) + notSetUp() + "</div>";
     const screen = facts.screen;
     if (!screen || typeof screen !== "object") return html + noScreenYet() + "</div>";
-    return html + installed(screen) + available(screen) + others() + goBack(screen) + "</div>";
+    return html + tool(screen) + installed(screen) + available(screen) + others() + goBack(screen) + "</div>";
   }
 
   // ---- When to ask again ----
@@ -312,6 +323,7 @@
         return engine.call("update.typed", { commit: box ? box.value : "" });
       },
       "update.rollback": function () { return engine.call("rollback"); },
+      "update.tool": function (call) { return engine.call(call === "update.tool" ? "update.tool" : "release.open"); },
       "update.choose": function () {
         older.open = true;
         older.rows = [];

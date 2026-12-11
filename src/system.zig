@@ -38,6 +38,7 @@ pub const System = struct {
         onPath: *const fn (context: ?*anyopaque, allocator: std.mem.Allocator, name: []const u8) bool,
         smartAppControl: *const fn (context: ?*anyopaque) win.SmartAppControl,
         fileUsers: *const fn (context: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u32,
+        fileVersion: *const fn (context: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]const u8,
         repeat: *const fn (context: ?*anyopaque, job: Job, ms: u32) anyerror!void,
         stopRepeat: *const fn (context: ?*anyopaque) void,
     };
@@ -145,6 +146,11 @@ pub const System = struct {
         return self.vtable.fileUsers(self.context, allocator, path);
     }
 
+    /// The program file's version, `major.minor.patch`; `error.NoVersion` when it has none.
+    pub fn fileVersion(self: System, allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
+        return self.vtable.fileVersion(self.context, allocator, path);
+    }
+
     /// Calls `job` every `ms` milliseconds, on another thread, until `stopRepeat`. One job at a
     /// time: `error.AlreadyRepeating`.
     pub fn repeat(self: System, job: Job, ms: u32) !void {
@@ -242,6 +248,7 @@ pub const Real = struct {
         .onPath = onPath,
         .smartAppControl = smartAppControl,
         .fileUsers = fileUsers,
+        .fileVersion = fileVersion,
         .repeat = repeat,
         .stopRepeat = stopRepeat,
     };
@@ -364,6 +371,10 @@ pub const Real = struct {
 
     fn fileUsers(_: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u32 {
         return win.fileUsers(allocator, path);
+    }
+
+    fn fileVersion(_: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]const u8 {
+        return win.fileVersion(allocator, path);
     }
 
     fn repeat(context: ?*anyopaque, job: Job, ms: u32) anyerror!void {

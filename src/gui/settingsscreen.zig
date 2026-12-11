@@ -15,6 +15,7 @@ const setup = @import("../setup.zig");
 const state_mod = @import("../state.zig");
 const words = @import("../words.zig");
 const worker = @import("worker.zig");
+const updatescreen = @import("updatescreen.zig");
 
 /// The tasks' titles, for the command table and each task's log heading.
 pub const logger_on_title = "Turning the combat logger on";
@@ -40,12 +41,17 @@ const LivePart = struct {
     on: bool,
 };
 
-/// About's line when the window has heard of a newer ZZZPSTools, with its button.
-const Newer = struct { text: []const u8, button: []const u8 = "Open the download page" };
+/// About's line when the window has heard of a newer ZZZPSTools, with its button, which runs
+/// `call`: `update.tool`, or `release.open` when ZZZPSTools can't install that release itself.
+const Newer = struct { text: []const u8, button: []const u8, call: []const u8 };
 
-fn newerOf(allocator: std.mem.Allocator, release: ?[]const u8) !?Newer {
+fn newerOf(allocator: std.mem.Allocator, release: ?[]const u8, installable: bool) !?Newer {
     const version = release orelse return null;
-    return .{ .text = try std.fmt.allocPrint(allocator, "ZZZPSTools {s} is available.", .{version}) };
+    return .{
+        .text = try std.fmt.allocPrint(allocator, "ZZZPSTools {s} is available.", .{version}),
+        .button = if (installable) updatescreen.tool_button else "Open the download page",
+        .call = if (installable) "update.tool" else "release.open",
+    };
 }
 
 /// The `settings` look's reply: the window's settings, ZZZPSTools' version and a newer one the
@@ -67,7 +73,7 @@ pub fn facts(look: worker.Look, _: std.json.Value) ![]const u8 {
         // Updates for other servers only counts with Show new updates on.
         .others_usable = look.settings.show_updates,
         .version = look.version,
-        .newer = try newerOf(a, look.newer_release),
+        .newer = try newerOf(a, look.newer_release, look.newer_installable),
         .busy = try menu.busyReason(a, look.servers, look.task_label),
         .logger = try loggerPart(look, current),
         .live_audio = try livePart(look, current),
@@ -248,6 +254,20 @@ fn gameFolder(world: *World) ![]const u8 {
 
 /// The build's own thaumiel.dll, as the pretend builds make it.
 const normal_dll = "thaumiel.dll";
+
+test "About's button updates ZZZPSTools when it can" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const can = (try newerOf(a, "0.2.1", true)) orelse return error.TestExpectedNewer;
+    try std.testing.expectEqualStrings("ZZZPSTools 0.2.1 is available.", can.text);
+    try std.testing.expectEqualStrings("Update ZZZPSTools", can.button);
+    try std.testing.expectEqualStrings("update.tool", can.call);
+    const cannot = (try newerOf(a, "0.2.1", false)) orelse return error.TestExpectedNewer;
+    try std.testing.expectEqualStrings("Open the download page", cannot.button);
+    try std.testing.expectEqualStrings("release.open", cannot.call);
+    try std.testing.expect(try newerOf(a, null, true) == null);
+}
 
 test "Settings shows the combat logger part only on Battle-stats with a logger" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

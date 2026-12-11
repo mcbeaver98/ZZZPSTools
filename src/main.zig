@@ -19,6 +19,7 @@ const run = @import("run.zig");
 const serve = @import("serve.zig");
 const setup = @import("setup.zig");
 const status = @import("status.zig");
+const selfupdate = @import("selfupdate.zig");
 const system_mod = @import("system.zig");
 const update = @import("update.zig");
 const win = @import("win.zig");
@@ -48,6 +49,8 @@ const usage =
     \\  update   Get newer server and patch versions, or a newer game version
     \\           (update <file>... updates the game with a .ziff, or with hdiff packages;
     \\           update --commit <id> installs that server commit)
+    \\  update-tool
+    \\           Update ZZZPSTools itself to the newest release
     \\  rollback Switch back to the build before the last update
     \\  import-save <file>
     \\           Use a save file (USD_<number>.bin) as a player's save
@@ -69,7 +72,7 @@ const usage =
     \\
 ;
 
-pub const Command = enum { setup, status, run, ctl, update, rollback, @"import-save", logs, clean, verify, @"live-audio", gui, help, serve };
+pub const Command = enum { setup, status, run, ctl, update, rollback, @"import-save", logs, clean, verify, @"live-audio", @"update-tool", gui, help, serve };
 
 /// A command and the options typed after it.
 pub const Invocation = struct {
@@ -159,6 +162,12 @@ pub fn endLine(arena: std.mem.Allocator, command: Command, err: ?anyerror) ![]co
     };
 }
 
+/// `ZZZPSTools update-tool`: the window reopens on the new version; a terminal's command ends,
+/// so the next one uses it.
+fn updateTool(ctx: setup.Context) !void {
+    if (try selfupdate.run(ctx, version) != null) ctx.events.say(.info, "Run your command again to use it.", .{});
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const io = init.io;
@@ -166,6 +175,10 @@ pub fn main(init: std.process.Init) !u8 {
     // the window has no console.
     {
         const args = try init.minimal.args.toSlice(arena);
+        // What an update of ZZZPSTools left: the old program and documents, once nothing runs
+        // them. Not for the server helper, which starts with the servers.
+        const helper = args.len >= 2 and std.mem.eql(u8, args[1], "serve");
+        if (!helper) if (std.process.executablePathAlloc(io, arena)) |own| selfupdate.tidy(arena, io, own) else |_| {};
         const relaunched = init.environ_map.get(gui.relaunched_variable);
         const opened = gui.openedFor(args, relaunched);
         switch (gui.startMode(args, consoleProcesses(), relaunched != null)) {
@@ -280,6 +293,7 @@ pub fn main(init: std.process.Init) !u8 {
         .clean => gamefiles.run(install, .clean),
         .@"live-audio" => livesetup.command(install, if (invocation.options.len == 1) invocation.options[0] else null),
         .verify => gamefiles.run(install, .verify),
+        .@"update-tool" => updateTool(install),
         .status => status.run(.{ .allocator = arena, .io = io, .layout = layout, .net = network, .system = windows.system(), .events = events, .now = now, .version = version }),
         .run => run.run(.{
             .allocator = arena,
@@ -310,6 +324,10 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
+test "help lists update-tool" {
+    try std.testing.expect(std.mem.indexOf(u8, usage, "  update-tool\n           Update ZZZPSTools itself to the newest release\n") != null);
+}
+
 test "commands are recognised, and anything else is refused" {
     try std.testing.expectEqual(Command.help, parseCommand(&.{"ZZZPSTools.exe"}).?.command);
     try std.testing.expectEqual(Command.setup, parseCommand(&.{ "ZZZPSTools.exe", "setup" }).?.command);
@@ -321,6 +339,8 @@ test "commands are recognised, and anything else is refused" {
     try std.testing.expect(parseCommand(&.{ "ZZZPSTools.exe", "setup", "extra" }) == null);
     try std.testing.expectEqual(Command.rollback, parseCommand(&.{ "ZZZPSTools.exe", "rollback" }).?.command);
     try std.testing.expect(parseCommand(&.{ "ZZZPSTools.exe", "rollback", "now" }) == null);
+    try std.testing.expectEqual(Command.@"update-tool", parseCommand(&.{ "ZZZPSTools.exe", "update-tool" }).?.command);
+    try std.testing.expect(parseCommand(&.{ "ZZZPSTools.exe", "update-tool", "now" }) == null);
     try std.testing.expectEqual(Command.update, parseCommand(&.{ "ZZZPSTools.exe", "update" }).?.command);
     try std.testing.expectEqualStrings("D:\\zzz.ziff", parseCommand(&.{ "ZZZPSTools.exe", "update", "D:\\zzz.ziff" }).?.options[0]);
     const packages = parseCommand(&.{ "ZZZPSTools.exe", "update", "a", "b" }).?;
@@ -408,6 +428,7 @@ test {
     _ = @import("console.zig");
     _ = @import("setup.zig");
     _ = @import("status.zig");
+    _ = @import("selfupdate.zig");
     _ = @import("win.zig");
     _ = @import("lock.zig");
     _ = @import("serve.zig");
