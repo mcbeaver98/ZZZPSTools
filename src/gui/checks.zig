@@ -358,6 +358,9 @@ const Run = struct {
         var net = self.base.net;
         net.notes = null;
         net.failure = &self.failure;
+        // The check's own record of the local git copies: each is updated at most once in it.
+        var copies: net_mod.Copies = .{ .root = self.base.layout.root, .allocator = arena.allocator() };
+        net.copies = &copies;
         const ctx: setup.Context = .{
             .allocator = arena.allocator(),
             .io = self.base.io,

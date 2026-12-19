@@ -22,6 +22,9 @@ pub fn text(err: anyerror) ?[]const u8 {
         error.GotWebPage => "A download site sent a web page instead of the file. It may now ask visitors to sign in. Try again later. If it keeps happening, a newer ZZZPSTools may be needed.",
         error.UnexpectedReply => "A download site sent something unexpected. Try again later.",
         error.DownloadDamaged => "A download arrived damaged. Try again to download it again.",
+        error.NotInCopy => "ZZZPSTools' copy of the repo doesn't have this commit. It may be newer than the copy, or no longer on any branch. Try again later.",
+        error.PackDamaged => "ZZZPSTools' copy of a repo is damaged or cut short, so it's downloaded again next time. Try again.",
+        error.NoCopyFolder => "ZZZPSTools has no folder to keep its copy of a repo in. Try again. If it keeps happening, send ZZZPSTools.log when asking for help.",
         error.ZigVersionNotFound => "The Zig version this source needs isn't available from ziglang.org.",
         error.ToolchainIncomplete => "Zig was unpacked but zig.exe is missing. Antivirus software may have removed it.",
         error.StateDamaged => "ZZZPSTools' settings file, state.zon, is damaged. Rename it, then run `ZZZPSTools setup` again.",
@@ -94,7 +97,13 @@ pub fn siteText(buffer: []u8, failure: *const net.Failure) []const u8 {
         .name_not_found => std.fmt.bufPrint(buffer, "Can't find {s}. Check the internet connection. If other sites work, the site may be down or gone.", .{site}),
         .cant_connect => std.fmt.bufPrint(buffer, "Can't connect to {s}. A firewall or the network may be blocking it. If other sites work, try again later.", .{site}),
         .secure_failed => std.fmt.bufPrint(buffer, "{s}'s secure connection couldn't be checked. Antivirus HTTPS scanning, or an unusual certificate installed in Windows, can cause this.", .{site}),
-        .rate_limited => std.fmt.bufPrint(buffer, "GitHub is limiting downloads from this connection (60 an hour without an account). Try again in an hour.", .{}),
+        .rate_limited => if (std.mem.eql(u8, site, "gitlab.com"))
+            (if (failure.retry_after == 0)
+                std.fmt.bufPrint(buffer, "gitlab.com is limiting downloads from this connection. Try again in a few minutes.", .{})
+            else
+                std.fmt.bufPrint(buffer, "gitlab.com is limiting downloads from this connection. Try again in about {d} {s}.", .{ (@as(u64, failure.retry_after) + 59) / 60, if (failure.retry_after <= 60) "minute" else "minutes" }))
+        else
+            std.fmt.bufPrint(buffer, "GitHub is limiting downloads from this connection (60 an hour without an account). Try again in an hour.", .{}),
         .refused => std.fmt.bufPrint(buffer, "{s} refused the download. Try again later. If it keeps happening, the site may be blocking downloads.", .{site}),
         .site_trouble => std.fmt.bufPrint(buffer, "{s} is having problems. Try again later.", .{site}),
         .dropped => std.fmt.bufPrint(buffer, "The connection to {s} kept dropping. Try again. If it keeps happening, the network may be unstable.", .{site}),
@@ -147,6 +156,12 @@ test "the errors of update files and packages have plain words" {
     try std.testing.expectEqualStrings("The record of a game update in progress (.zift-package-update in the game folder) is damaged. Install the game again, or delete that file if you're sure the last update finished.", text(error.InvalidPackageMarker).?);
 }
 
+test "the copy of a repo's errors have plain words" {
+    try std.testing.expectEqualStrings("ZZZPSTools' copy of the repo doesn't have this commit. It may be newer than the copy, or no longer on any branch. Try again later.", text(error.NotInCopy).?);
+    try std.testing.expectEqualStrings("ZZZPSTools' copy of a repo is damaged or cut short, so it's downloaded again next time. Try again.", text(error.PackDamaged).?);
+    try std.testing.expectEqualStrings("ZZZPSTools has no folder to keep its copy of a repo in. Try again. If it keeps happening, send ZZZPSTools.log when asking for help.", text(error.NoCopyFolder).?);
+}
+
 test "sizes read naturally" {
     var buffer: [32]u8 = undefined;
     try std.testing.expectEqualStrings("512 bytes", size(&buffer, 512));
@@ -172,6 +187,19 @@ test "download failures name the site and say what to do" {
     try std.testing.expect(std.mem.startsWith(u8, worded(&buffer, .cant_connect, "ziglang.org"), "Can't connect to ziglang.org."));
     try std.testing.expect(std.mem.startsWith(u8, worded(&buffer, .secure_failed, "github.com"), "github.com's secure connection couldn't be checked."));
     try std.testing.expect(std.mem.startsWith(u8, worded(&buffer, .rate_limited, "api.github.com"), "GitHub is limiting downloads from this connection"));
+    try std.testing.expectEqualStrings("gitlab.com is limiting downloads from this connection. Try again in a few minutes.", worded(&buffer, .rate_limited, "gitlab.com"));
+    try std.testing.expectEqualStrings("GitHub is limiting downloads from this connection (60 an hour without an account). Try again in an hour.", worded(&buffer, .rate_limited, "api.github.com"));
+    // gitlab.com's Retry-After, in seconds, becomes minutes rounded up; GitHub's wording ignores it.
+    var waited = net.Failure.of(.rate_limited, "gitlab.com");
+    waited.retry_after = 3200;
+    try std.testing.expectEqualStrings("gitlab.com is limiting downloads from this connection. Try again in about 54 minutes.", siteText(&buffer, &waited));
+    waited.retry_after = std.math.maxInt(u32);
+    try std.testing.expectEqualStrings("gitlab.com is limiting downloads from this connection. Try again in about 71582789 minutes.", siteText(&buffer, &waited));
+    waited.retry_after = 5;
+    try std.testing.expectEqualStrings("gitlab.com is limiting downloads from this connection. Try again in about 1 minute.", siteText(&buffer, &waited));
+    var github = net.Failure.of(.rate_limited, "api.github.com");
+    github.retry_after = 3200;
+    try std.testing.expect(std.mem.endsWith(u8, siteText(&buffer, &github), "Try again in an hour."));
     try std.testing.expect(std.mem.startsWith(u8, worded(&buffer, .refused, "git.xeondev.com"), "git.xeondev.com refused the download."));
     try std.testing.expect(std.mem.startsWith(u8, worded(&buffer, .site_trouble, "git.xeondev.com"), "git.xeondev.com is having problems."));
     try std.testing.expect(std.mem.startsWith(u8, worded(&buffer, .dropped, "github.com"), "The connection to github.com kept dropping."));

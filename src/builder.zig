@@ -1,23 +1,9 @@
 //! Building the server and the patch from source, and collecting the programs they make.
 
 const std = @import("std");
+const sourcetable = @import("sourcetable.zig");
 
-pub const Kind = enum { server, patch };
-
-pub fn optimizeFlag(kind: Kind) []const u8 {
-    return switch (kind) {
-        .server => "-Doptimize=ReleaseSafe",
-        .patch => "-Doptimize=ReleaseSmall",
-    };
-}
-
-/// The programs each build makes in `zig-out/bin`. Nothing else is kept.
-pub fn outputs(kind: Kind) []const []const u8 {
-    return switch (kind) {
-        .server => &.{ "remielle-dpsv.exe", "remielle-sdksv.exe", "remielle-gamesv.exe" },
-        .patch => &.{ "remielle.exe", "thaumiel.dll" },
-    };
-}
+pub const Kind = sourcetable.Part;
 
 pub const Ran = struct {
     ok: bool,
@@ -48,7 +34,10 @@ pub const Processes = struct {
 };
 
 pub const Request = struct {
+    /// Words the log and names the out folder.
     kind: Kind,
+    /// The arguments to `zig build` and the programs kept, from the server's table entry.
+    step: sourcetable.Build,
     zig_exe: []const u8,
     /// Zig's shared cache, `toolchain/zig-cache`.
     zig_cache: []const u8,
@@ -65,9 +54,13 @@ pub const Request = struct {
 /// `error.BuildFailed` if the build fails; `error.BuildOutputMissing` if it worked
 /// but a program isn't there (usually antivirus), named in `request.missing`.
 pub fn build(allocator: std.mem.Allocator, io: std.Io, runner: Runner, request: Request) !void {
-    const argv = [_][]const u8{ request.zig_exe, "build", optimizeFlag(request.kind), "--global-cache-dir", request.zig_cache };
-    try request.log.print("== Building the {t}: zig build {s} (in {s})\n", .{ request.kind, optimizeFlag(request.kind), request.source_dir });
-    const ran = try runner.runFn(runner.context, allocator, io, &argv, request.source_dir);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(allocator, &.{ request.zig_exe, "build" });
+    try argv.appendSlice(allocator, request.step.args);
+    try argv.appendSlice(allocator, &.{ "--global-cache-dir", request.zig_cache });
+    const joined = try std.mem.join(allocator, " ", request.step.args);
+    try request.log.print("== Building the {t}: zig build {s} (in {s})\n", .{ request.kind, joined, request.source_dir });
+    const ran = try runner.runFn(runner.context, allocator, io, argv.items, request.source_dir);
     try request.log.writeAll(ran.output);
     try request.log.print("== {s}\n\n", .{if (ran.ok) "Finished" else "Failed"});
     try request.log.flush();
@@ -78,7 +71,7 @@ pub fn build(allocator: std.mem.Allocator, io: std.Io, runner: Runner, request: 
     defer bin.close(io);
     var out = try cwd.createDirPathOpen(io, request.out_dir, .{});
     defer out.close(io);
-    for (outputs(request.kind)) |name| {
+    for (request.step.outputs) |name| {
         bin.copyFile(name, out, name, io, .{}) catch |err| {
             if (err != error.FileNotFound) return err;
             if (request.missing) |slot| slot.* = name;
@@ -114,6 +107,7 @@ test "a build runs zig with the right flags and keeps only the programs" {
 
     try build(allocator, io, builds.runner(), .{
         .kind = .patch,
+        .step = sourcetable.of(.battlestats).patch_build,
         .zig_exe = "zig.exe",
         .zig_cache = "cache",
         .source_dir = try std.fs.path.join(allocator, &.{ root, "source" }),
@@ -124,6 +118,33 @@ test "a build runs zig with the right flags and keeps only the programs" {
     _ = try tmp.dir.statFile(io, "build/patch/thaumiel.dll", .{});
     try std.testing.expect(std.mem.indexOf(u8, log.written(), "zig build -Doptimize=ReleaseSmall") != null);
     try std.testing.expect(std.mem.indexOf(u8, log.written(), "pretend build output") != null);
+}
+
+test "a Kaysanrooms patch build keeps the launcher and the base DLL named for its version" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try tmp.dir.createDirPath(io, "source");
+    var builds: @import("testing.zig").FakeBuilds = .{};
+    var log: std.Io.Writer.Allocating = .init(allocator);
+
+    try build(allocator, io, builds.runner(), .{
+        .kind = .patch,
+        .step = try sourcetable.buildFor(allocator, .kaysanrooms, .patch, "CNBetaWin3.5.2"),
+        .zig_exe = "zig.exe",
+        .zig_cache = "cache",
+        .source_dir = try std.fs.path.join(allocator, &.{ root, "source" }),
+        .out_dir = try std.fs.path.join(allocator, &.{ root, "build", "patch" }),
+        .log = &log.writer,
+    });
+    _ = try tmp.dir.statFile(io, "build/patch/kaysan.exe", .{});
+    _ = try tmp.dir.statFile(io, "build/patch/kaysan_base_352.dll", .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "build/patch/kaysan_ui_352.dll", .{}));
+    try std.testing.expect(std.mem.indexOf(u8, log.written(), "zig build launcher -Doptimize=ReleaseSafe") != null);
 }
 
 test "a failed build says so and leaves nothing to install" {
@@ -140,6 +161,7 @@ test "a failed build says so and leaves nothing to install" {
 
     try std.testing.expectError(error.BuildFailed, build(allocator, io, builds.runner(), .{
         .kind = .server,
+        .step = sourcetable.of(.battlestats).server_build,
         .zig_exe = "zig.exe",
         .zig_cache = "cache",
         .source_dir = try std.fs.path.join(allocator, &.{ root, "source" }),

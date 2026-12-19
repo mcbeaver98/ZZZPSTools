@@ -11,6 +11,7 @@ const layout_mod = @import("layout.zig");
 const lock = @import("lock.zig");
 const players = @import("players.zig");
 const serve = @import("serve.zig");
+const sourcetable = @import("sourcetable.zig");
 const system_mod = @import("system.zig");
 const win = @import("win.zig");
 const words = @import("words.zig");
@@ -36,11 +37,38 @@ pub const Ports = struct {
     login: u16 = 20100,
     game: u16 = 20501,
     control: u16 = 15810,
+    /// The file server's port, for sources that have one.
+    files: ?u16 = null,
 };
 
-/// Reads the ports from `dpsv/config.zon`, `sdksv/config.zon` and `gamesv/config.zon` in the
-/// server's source folder. Anything missing keeps the usual port.
-pub fn ports(allocator: std.mem.Allocator, io: std.Io, source: []const u8) Ports {
+/// The dispatch server's config file, relative to the server's source folder: the table's `files.config`, or for a
+/// source whose `build.zig` names it, the default that file gives. Null when it can't be told.
+pub fn dispatchConfig(allocator: std.mem.Allocator, io: std.Io, server_code: []const u8, files: sourcetable.RepoFiles) ?[]const u8 {
+    switch (files.versions_from) {
+        .config => return files.config,
+        .build_default => {
+            const path = std.fs.path.join(allocator, &.{ server_code, files.config }) catch return null;
+            const text = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024)) catch return null;
+            return catalog.defaultConfig(text);
+        },
+    }
+}
+
+/// The ports for `selection`'s servers: from their config files, and the file server's from the table.
+pub fn portsFor(allocator: std.mem.Allocator, io: std.Io, layout: layout_mod.Layout, selection: catalog.Entry) !Ports {
+    const description = sourcetable.of(selection.source);
+    const code = try layout.serverCode(allocator, io, selection);
+    var found = ports(allocator, io, code, dispatchConfig(allocator, io, code, description.files));
+    for (description.helper) |program| if (program.port) |port| {
+        found.files = port;
+        break;
+    };
+    return found;
+}
+
+/// Reads the ports from `dispatch_config` (see `dispatchConfig`; null keeps the usual dispatch port), `sdksv/config.zon`
+/// and `gamesv/config.zon` in the server's source folder. Anything missing keeps the usual port.
+pub fn ports(allocator: std.mem.Allocator, io: std.Io, source: []const u8, dispatch_config: ?[]const u8) Ports {
     const read = struct {
         fn port(a: std.mem.Allocator, i: std.Io, dir: []const u8, file: []const u8, field: []const u8, default: u16) u16 {
             const path = std.fs.path.join(a, &.{ dir, file }) catch return default;
@@ -50,7 +78,7 @@ pub fn ports(allocator: std.mem.Allocator, io: std.Io, source: []const u8) Ports
     };
     const usual: Ports = .{};
     return .{
-        .dispatch = read.port(allocator, io, source, "dpsv/config.zon", "listen_address", usual.dispatch),
+        .dispatch = if (dispatch_config) |file| read.port(allocator, io, source, file, "listen_address", usual.dispatch) else usual.dispatch,
         .login = read.port(allocator, io, source, "sdksv/config.zon", "listen_address", usual.login),
         .game = read.port(allocator, io, source, "gamesv/config.zon", "game_bind_address", usual.game),
         .control = read.port(allocator, io, source, "gamesv/config.zon", "ctl_bind_address", usual.control),
@@ -68,40 +96,49 @@ pub fn portIn(allocator: std.mem.Allocator, config: []const u8, field: []const u
 
 /// Explains each port another program already uses, naming it. `error.Reported` if any is.
 pub fn checkPorts(ctx: Context, wanted: Ports) !void {
-    const checks = [_]struct { win.Protocol, u16, []const u8 }{
+    var checks: [5]struct { win.Protocol, u16, []const u8 } = .{
         .{ .tcp, wanted.dispatch, "the dispatch server" },
         .{ .tcp, wanted.login, "the login server" },
         .{ .udp, wanted.game, "the game server" },
         .{ .udp, wanted.control, "the game server's control port" },
+        .{ .tcp, wanted.files orelse 0, "the file server" },
     };
+    const count: usize = if (wanted.files == null) 4 else 5;
     const running = try ctx.system.processes(ctx.allocator);
     var taken = false;
-    for (checks) |check| {
+    for (checks[0..count]) |check| {
         const pid = try ctx.system.portUser(ctx.allocator, check[0], check[1]) orelse continue;
         const name = if (win.find(running, pid)) |process| process.name else "a program Windows doesn't name";
         ctx.events.say(.failure, "Port {d}, needed by {s}, is already in use by {s} (process {d}).", .{ check[1], check[2], name, pid });
         taken = true;
     }
     if (!taken) return;
-    ctx.events.say(.info, "Close that program, then run `ZZZPSTools run` again. If it's remielle-dpsv.exe, remielle-sdksv.exe or remielle-gamesv.exe, servers started some other way are still running.", .{});
+    const programs = try sourcetable.serverProgramsText(ctx.allocator, if (ctx.selection) |selection| selection.source else .battlestats);
+    ctx.events.say(.info, "Close that program, then run `ZZZPSTools run` again. If it's {s}, servers started some other way are still running.", .{programs});
     return error.Reported;
 }
 
 /// Starts the server helper, in a console window of its own or with none, and returns
 /// its process ID. Its stop event is named after this program's process ID.
 pub fn start(ctx: Context, window: win.Window, logs: bool) !u32 {
+    return startFor(ctx, window, logs, null);
+}
+
+/// `start`, giving the helper the values it can't find for itself (Python, the prepared resources) when there are any.
+pub fn startFor(ctx: Context, window: win.Window, logs: bool, values: ?serve.RunValues) !u32 {
     var name_buffer: [64]u8 = undefined;
     try ctx.system.createEvent(ctx.allocator, serve.stopEventName(&name_buffer, ctx.program.pid));
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(ctx.allocator, &.{ ctx.program.path, "serve", "--for", try std.fmt.allocPrint(ctx.allocator, "{d}", .{ctx.program.pid}) });
     if (logs) try argv.append(ctx.allocator, "--logs");
+    if (values) |given| try argv.appendSlice(ctx.allocator, &.{ "--python", given.python, "--resources", given.resources });
     ctx.events.say(.info, "Starting the servers...", .{});
     return ctx.system.startHelper(ctx.allocator, argv.items, ctx.layout.root, window);
 }
 
 pub const ready_timeout_ms = 30_000;
 
-/// Waits until the dispatch and login servers take connections, then checks a second later
+/// Waits until the dispatch and login servers (and the file server, if there is one) take connections, then checks a second later
 /// that the game server (which can't be asked over UDP) is still running. If a server stops,
 /// says which and why, and returns `error.Reported`.
 pub fn waitReady(ctx: Context, helper: u32, wanted: Ports, logs: bool) !void {
@@ -110,7 +147,8 @@ pub fn waitReady(ctx: Context, helper: u32, wanted: Ports, logs: bool) !void {
         // A stop asked of a front end ends the wait; the caller stops the servers.
         if (ctx.events.stopAsked()) return error.Interrupted;
         if (ctx.system.exitCode(helper)) |code| return explainEnding(ctx, serve.Ending.fromExitCode(code), logs);
-        if (ctx.system.accepts(wanted.dispatch) and ctx.system.accepts(wanted.login)) {
+        const files_ready = if (wanted.files) |port| ctx.system.accepts(port) else true;
+        if (ctx.system.accepts(wanted.dispatch) and ctx.system.accepts(wanted.login) and files_ready) {
             ctx.system.sleep(1000);
             if (ctx.system.exitCode(helper)) |code| return explainEnding(ctx, serve.Ending.fromExitCode(code), logs);
             return;
@@ -129,16 +167,18 @@ pub fn explainEnding(ctx: Context, ending: serve.Ending, logs: bool) error{Repor
         .missing => {
             const build = if (ctx.selection) |selection| layout_mod.buildFolder(ctx.allocator, selection) catch "" else "";
             const folder = ctx.layout.path(ctx.allocator, &.{ "builds", build, "server" }) catch ctx.layout.root;
-            _ = game.explainAntivirus(ctx.events, folder, ctx.layout.root, null) catch {};
+            _ = game.explainAntivirusFor(ctx.allocator, ctx.events, folder, ctx.layout.root, if (ctx.selection) |selection| selection.source else null, if (ctx.selection) |selection| selection.client_version else "") catch {};
         },
         .closed => {
             ctx.events.say(.warning, "The servers were stopped from their own window, so changes since the last save may be lost.", .{});
             ctx.events.say(.info, "Next time, stop them with q in this window: changes are saved first.", .{});
         },
         .failed => |index| {
-            ctx.events.say(.failure, "The {s} stopped with an error, so the other servers were stopped too.", .{serve.titles[index]});
+            // Only `run` starts the helper, and only for its active build.
+            const program = sourcetable.of(ctx.selection.?.source).helper[index];
+            ctx.events.say(.failure, "The {s} stopped with an error, so the other servers were stopped too.", .{program.title});
             if (logs) {
-                const name = std.fmt.allocPrint(ctx.allocator, "{s}.log", .{std.fs.path.stem(serve.programs[index])}) catch "";
+                const name = std.fmt.allocPrint(ctx.allocator, "{s}.log", .{sourcetable.logName(program)}) catch "";
                 const path = ctx.layout.path(ctx.allocator, &.{ "server-logs", name }) catch "";
                 const text = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, ctx.allocator, .limited(16 * 1024 * 1024)) catch "";
                 ctx.events.say(.info, "The end of its log ({s}):\n{s}", .{ path, builder.lastLines(text, 10) });
@@ -157,7 +197,7 @@ pub fn explainEnding(ctx: Context, ending: serve.Ending, logs: bool) error{Repor
 /// Every account on the server, read from `data/`. UIDs start at `base_player_uid` from
 /// the server's `gamesv/config.zon`.
 pub fn accounts(allocator: std.mem.Allocator, io: std.Io, layout: layout_mod.Layout, selection: catalog.Entry) ![]players.Player {
-    const source = try layout.serverSource(allocator, io, selection);
+    const source = try layout.serverCode(allocator, io, selection);
     const config_path = try std.fs.path.join(allocator, &.{ source, "gamesv", "config.zon" });
     const config = std.Io.Dir.cwd().readFileAlloc(io, config_path, allocator, .limited(1024 * 1024)) catch "";
     var data = std.Io.Dir.cwd().openDir(io, try layout.path(allocator, &.{"data"}), .{}) catch |err| switch (err) {
@@ -322,7 +362,7 @@ test "ports come from the servers' config files" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, "sdksv");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sdksv/config.zon", .data = ".{ .listen_address = \"127.0.0.1:21000\" }" });
-    const found = ports(allocator, std.testing.io, try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path }));
+    const found = ports(allocator, std.testing.io, try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path }), "dpsv/config.zon");
     try std.testing.expectEqual(Ports{ .login = 21000 }, found);
 }
 
@@ -566,4 +606,121 @@ test "a stop asked while the servers start ends the wait at once" {
     try std.testing.expect(fake.clock < 1000);
     try std.testing.expectEqual(said, recorder.log.written().len);
     try std.testing.expectEqual(@as(usize, 0), fake.signals);
+}
+
+test "Kaysanrooms' dispatch port comes from the config its build.zig names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "server/dpsv");
+    try tmp.dir.writeFile(io, .{ .sub_path = "server/build.zig", .data = try testing.kaysanBuildZig(a, "352") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "server/dpsv/config.352.zon", .data = ".{ .listen_address = \"127.0.0.1:12411\" }" });
+    const server_dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "server" });
+    try std.testing.expectEqualStrings("dpsv/config.352.zon", dispatchConfig(a, io, server_dir, sourcetable.of(.kaysanrooms).files).?);
+    try std.testing.expectEqualStrings("dpsv/config.zon", dispatchConfig(a, io, server_dir, sourcetable.of(.battlestats).files).?);
+    try std.testing.expectEqual(@as(u16, 12411), ports(a, io, server_dir, dispatchConfig(a, io, server_dir, sourcetable.of(.kaysanrooms).files)).dispatch);
+    try std.testing.expectEqual(Ports{}, ports(a, io, server_dir, null));
+    // A build.zig that can't be read, or names no config, gives none.
+    try std.testing.expect(dispatchConfig(a, io, "nowhere-at-all", sourcetable.of(.kaysanrooms).files) == null);
+}
+
+test "the port hint names each server's own programs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var fake: testing.FakeSystem = .{
+        .others = &.{.{ .pid = 77, .name = "python.exe" }},
+        .ports = &.{.{ .protocol = .tcp, .port = 12401, .pid = 77 }},
+    };
+    var ctl_fake: testing.FakeCtl = .{ .allocator = allocator };
+    var plain: Recorder = .init(allocator, &.{});
+    var ctx = testContext(allocator, &fake, &ctl_fake, &plain, "C:\\ZZZPSTools");
+    ctx.selection = testing.kaysanEntry(.battlestats);
+    try std.testing.expectError(error.Reported, checkPorts(ctx, .{}));
+    try std.testing.expect(plain.saw("If it's remielle-dpsv.exe, remielle-sdksv.exe or remielle-gamesv.exe, servers started some other way are still running."));
+    var kaysan: Recorder = .init(allocator, &.{});
+    ctx = testContext(allocator, &fake, &ctl_fake, &kaysan, "C:\\ZZZPSTools");
+    ctx.selection = testing.kaysanEntry(.kaysanrooms);
+    try std.testing.expectError(error.Reported, checkPorts(ctx, .{}));
+    try std.testing.expect(kaysan.saw("If it's remielle-dpsv.exe, remielle-sdksv.exe, remielle-gamesv.exe or python.exe, servers started some other way are still running."));
+}
+
+test "port 18080 in use is explained, naming the program" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var fake: testing.FakeSystem = .{
+        .others = &.{.{ .pid = 77, .name = "python.exe" }},
+        .ports = &.{.{ .protocol = .tcp, .port = 18080, .pid = 77 }},
+    };
+    var ctl_fake: testing.FakeCtl = .{ .allocator = allocator };
+    var recorder: Recorder = .init(allocator, &.{});
+    const ctx = testContext(allocator, &fake, &ctl_fake, &recorder, "C:\\ZZZPSTools");
+    try std.testing.expectError(error.Reported, checkPorts(ctx, .{ .files = 18080 }));
+    try std.testing.expect(recorder.saw("Port 18080, needed by the file server, is already in use by python.exe (process 77)."));
+    try checkPorts(ctx, .{});
+}
+
+test "the servers aren't ready until the file server takes connections" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    {
+        var fake: testing.FakeSystem = .{ .refuses = 18080 };
+        var ctl_fake: testing.FakeCtl = .{ .allocator = allocator };
+        var recorder: Recorder = .init(allocator, &.{});
+        const ctx = testContext(allocator, &fake, &ctl_fake, &recorder, "C:\\nowhere");
+        const helper = try start(ctx, .hidden, false);
+        try std.testing.expectError(error.Reported, waitReady(ctx, helper, .{ .files = 18080 }, false));
+        try std.testing.expect(recorder.saw("The servers didn't get ready within 30 seconds."));
+    }
+    {
+        var fake: testing.FakeSystem = .{ .refuses = 18080 };
+        var ctl_fake: testing.FakeCtl = .{ .allocator = allocator };
+        var recorder: Recorder = .init(allocator, &.{});
+        const ctx = testContext(allocator, &fake, &ctl_fake, &recorder, "C:\\nowhere");
+        const helper = try start(ctx, .hidden, false);
+        try waitReady(ctx, helper, .{}, false);
+    }
+}
+
+test "a file server that stops while starting is named, with the end of its own log" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try tmp.dir.createDirPath(std.testing.io, "server-logs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "server-logs/file-server.log", .data = "Traceback (most recent call last):\nOSError: [WinError 10048] address in use\n" });
+    var fake: testing.FakeSystem = .{ .helper_ends = .{ .after = 300, .code = 13 } };
+    var ctl_fake: testing.FakeCtl = .{ .allocator = allocator };
+    var recorder: Recorder = .init(allocator, &.{});
+    var ctx = testContext(allocator, &fake, &ctl_fake, &recorder, root);
+    ctx.selection = testing.kaysanEntry(.kaysanrooms);
+    try std.testing.expectError(error.Reported, waitReady(ctx, try start(ctx, .hidden, true), .{ .files = 18080 }, true));
+    try std.testing.expect(recorder.saw("The file server stopped with an error, so the other servers were stopped too."));
+    try std.testing.expect(recorder.saw("OSError: [WinError 10048] address in use"));
+}
+
+test "run's values reach the helper's command line, and without them it's as before" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var fake: testing.FakeSystem = .{};
+    var ctl_fake: testing.FakeCtl = .{ .allocator = allocator };
+    var recorder: Recorder = .init(allocator, &.{});
+    const ctx = testContext(allocator, &fake, &ctl_fake, &recorder, "C:\\nowhere");
+    _ = try startFor(ctx, .hidden, true, .{ .python = "C:\\P\\python.exe", .resources = "D:\\r" });
+    try std.testing.expectEqual(@as(usize, 9), fake.helper_argv.len);
+    try std.testing.expectEqualSlices(u8, "--logs", fake.helper_argv[4]);
+    try std.testing.expectEqualStrings("--python", fake.helper_argv[5]);
+    try std.testing.expectEqualStrings("C:\\P\\python.exe", fake.helper_argv[6]);
+    try std.testing.expectEqualStrings("--resources", fake.helper_argv[7]);
+    try std.testing.expectEqualStrings("D:\\r", fake.helper_argv[8]);
+    _ = try start(ctx, .hidden, true);
+    try std.testing.expectEqual(@as(usize, 5), fake.helper_argv.len);
 }

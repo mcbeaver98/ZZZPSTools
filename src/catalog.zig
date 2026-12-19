@@ -2,26 +2,9 @@
 
 const std = @import("std");
 const zon = @import("zon.zig");
+const sourcetable = @import("sourcetable.zig");
 
-pub const Source = enum {
-    battlestats,
-    remielle,
-
-    pub fn title(self: Source) []const u8 {
-        return switch (self) {
-            .battlestats => "Battle-stats (adds combat logs)",
-            .remielle => "Upstream remielle",
-        };
-    }
-
-    /// The server's short name, as the window and Setup's lines say it.
-    pub fn name(self: Source) []const u8 {
-        return switch (self) {
-            .battlestats => "Battle-stats",
-            .remielle => "Upstream remielle",
-        };
-    }
-};
+pub const Source = sourcetable.Source;
 
 /// The servers Setup offers, in the order it asks. Upstream remielle is off for now, until its
 /// new zinni branch is supported (the owner, 2026-12-11): adding `.remielle` here turns it back on.
@@ -29,7 +12,7 @@ pub const Source = enum {
 /// test in gui/commands.zig holds to this list.
 /// An install already on Upstream keeps working; only Setup leaves it out, and the version check
 /// reads a server only when it's offered or installed (`hosts.toRead`).
-pub const offered = [_]Source{.battlestats};
+pub const offered = [_]Source{ .battlestats, .kaysanrooms, .kaysanrooms_no_voices };
 
 pub const Part = struct {
     branch: []const u8,
@@ -81,7 +64,7 @@ pub fn label(entry: Entry) []const u8 {
 
 /// The server branches offered: `0.1.x`, `0.1.x-<anything>` and `prod`.
 pub fn serverBranchUsed(name: []const u8) bool {
-    return std.mem.eql(u8, name, "0.1.x") or std.mem.startsWith(u8, name, "0.1.x-") or std.mem.eql(u8, name, "prod");
+    return sourcetable.Branches.used(.remielle, name);
 }
 
 /// A development build of Zig (e.g. `0.17.0-dev.2320+1e770dbef`) can't be downloaded by version.
@@ -153,6 +136,45 @@ pub fn pair(allocator: std.mem.Allocator, source: Source, servers: []const Serve
     }
     std.mem.sort(Entry, entries.items, {}, newerFirst);
     return entries.toOwnedSlice(allocator);
+}
+
+/// Pairs each server branch with the patch branch of the same name at the same commit (one repo
+/// holds both), one entry per version, newest version first. Nothing that needs a development
+/// build of Zig is offered. The patch's `version` isn't used: the server's config names them.
+pub fn pairOwn(allocator: std.mem.Allocator, source: Source, servers: []const ServerBranch, patches: []const PatchBranch) ![]Entry {
+    var entries: std.ArrayList(Entry) = .empty;
+    for (servers) |server| {
+        if (isDevelopmentZig(server.zig)) continue;
+        const patch = for (patches) |patch| {
+            if (std.mem.eql(u8, patch.name, server.name) and std.mem.eql(u8, patch.commit, server.commit)) break patch;
+        } else continue;
+        if (isDevelopmentZig(patch.zig)) continue;
+        for (server.versions) |version| try entries.append(allocator, .{
+            .source = source,
+            .client_version = version,
+            .server = .{ .branch = server.name, .commit = server.commit, .zig = server.zig },
+            .patch = .{ .branch = patch.name, .commit = patch.commit, .zig = patch.zig },
+            .exe_name = patch.exe_name,
+        });
+    }
+    std.mem.sort(Entry, entries.items, {}, newerFirst);
+    return entries.toOwnedSlice(allocator);
+}
+
+/// The config a server's `build.zig` uses when none is given: the text after `orelse "` that
+/// follows `"dispatch-config"`, relative to the server's folder. Null when there's none, or it's
+/// absolute, climbs out with `..`, uses `\`, or isn't a `.zon` file.
+pub fn defaultConfig(build_zig: []const u8) ?[]const u8 {
+    const option = "\"dispatch-config\"";
+    const at = std.mem.indexOf(u8, build_zig, option) orelse return null;
+    const marker = "orelse \"";
+    const start = (std.mem.indexOfPos(u8, build_zig, at + option.len, marker) orelse return null) + marker.len;
+    const end = std.mem.indexOfScalarPos(u8, build_zig, start, '"') orelse return null;
+    const path = build_zig[start..end];
+    if (path.len <= ".zon".len or !std.mem.endsWith(u8, path, ".zon")) return null;
+    if (path[0] == '/' or std.mem.indexOfAny(u8, path, "\\:\n") != null) return null;
+    if (std.mem.indexOf(u8, path, "..") != null) return null;
+    return path;
 }
 
 fn newerFirst(_: void, a: Entry, b: Entry) bool {
@@ -331,8 +353,8 @@ test "the patch's version and game program come from its README and launcher" {
     try std.testing.expect(exeName("const exe_name = \"notes.txt\";") == null);
 }
 
-test "Setup offers only Battle-stats until the zinni branch is supported" {
-    try std.testing.expectEqualSlices(Source, &.{.battlestats}, &offered);
+test "Setup offers Battle-stats and both Kaysanrooms entries" {
+    try std.testing.expectEqualSlices(Source, &.{ .battlestats, .kaysanrooms, .kaysanrooms_no_voices }, &offered);
     try std.testing.expectEqualStrings("Battle-stats", Source.battlestats.name());
     try std.testing.expectEqualStrings("Upstream remielle", Source.remielle.name());
 }
@@ -438,4 +460,50 @@ test "a branch's head tells whether a build is the newest" {
     try std.testing.expect(isNewest(heads, entry));
     entry.server.commit = "c1";
     try std.testing.expect(isNewest(&.{}, entry));
+}
+
+test "Kaysanrooms names its config in build.zig" {
+    const text =
+        \\    const dispatch_config = b.option(
+        \\        []const u8,
+        \\        "dispatch-config",
+        \\        "Use a dispatch configuration relative to the server source directory",
+        \\    ) orelse "dpsv/config.352.zon";
+    ;
+    try std.testing.expectEqualStrings("dpsv/config.352.zon", defaultConfig(text).?);
+    try std.testing.expect(defaultConfig("const x = 1;") == null);
+    try std.testing.expect(defaultConfig("\"dispatch-config\", \"\") orelse \"../config.zon\";") == null);
+    try std.testing.expect(defaultConfig("\"dispatch-config\", \"\") orelse \"dpsv/config.352.json\";") == null);
+    try std.testing.expect(defaultConfig("\"dispatch-config\", \"\") orelse \"dpsv\\\\config.352.zon\";") == null);
+    try std.testing.expect(defaultConfig("\"dispatch-config\", \"\") orelse \"/dpsv/config.352.zon\";") == null);
+    try std.testing.expect(defaultConfig("\"dispatch-config\", \"\") orelse \"C:/dpsv/config.352.zon\";") == null);
+}
+
+test "a server and its patch at the same commit pair by branch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const servers = [_]ServerBranch{
+        .{ .name = "kaysanroomswithparse", .commit = "k1", .zig = "0.16.0", .versions = &.{"CNBetaWin3.5.2"} },
+        .{ .name = "next", .commit = "k2", .zig = "0.17.0-dev.1+abc", .versions = &.{"CNBetaWin3.6.0"} },
+    };
+    const patches = [_]PatchBranch{
+        .{ .name = "kaysanroomswithparse", .commit = "k1", .commit_time = 0, .zig = "0.16.0", .version = "", .exe_name = "ZenlessZoneZeroBeta.exe" },
+        .{ .name = "next", .commit = "k2", .commit_time = 0, .zig = "0.16.0", .version = "", .exe_name = "ZenlessZoneZeroBeta.exe" },
+        // Another branch's commit is never this server's patch.
+        .{ .name = "other", .commit = "k1", .commit_time = 0, .zig = "0.16.0", .version = "", .exe_name = "Other.exe" },
+    };
+    const entries = try pairOwn(allocator, .kaysanrooms, &servers, &patches);
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    try std.testing.expectEqual(Source.kaysanrooms, entries[0].source);
+    try std.testing.expectEqualStrings("CNBetaWin3.5.2", entries[0].client_version);
+    try std.testing.expectEqualStrings("k1", entries[0].server.commit);
+    try std.testing.expectEqualStrings(entries[0].server.commit, entries[0].patch.commit);
+    try std.testing.expectEqualStrings("kaysanroomswithparse", entries[0].patch.branch);
+    try std.testing.expectEqualStrings("0.16.0", entries[0].patch.zig);
+    try std.testing.expectEqualStrings("ZenlessZoneZeroBeta.exe", entries[0].exe_name);
+
+    // A patch at another commit of the same branch isn't paired.
+    const moved = [_]PatchBranch{.{ .name = "kaysanroomswithparse", .commit = "k9", .commit_time = 0, .zig = "0.16.0", .version = "", .exe_name = "ZenlessZoneZeroBeta.exe" }};
+    try std.testing.expectEqual(@as(usize, 0), (try pairOwn(allocator, .kaysanrooms, servers[0..1], &moved)).len);
 }

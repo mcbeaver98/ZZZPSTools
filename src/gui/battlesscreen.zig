@@ -9,13 +9,16 @@ const battlelogs = @import("../battlelogs.zig");
 const battlereport = @import("../battlereport.zig");
 const battles = @import("../battles.zig");
 const catalog = @import("../catalog.zig");
+const sourcetable = @import("../sourcetable.zig");
 const gameinfo = @import("../gameinfo.zig");
 const layout_mod = @import("../layout.zig");
 const log = @import("../log.zig");
+const logs_mod = @import("../logs.zig");
 const names_mod = @import("../names.zig");
 const setup = @import("../setup.zig");
 const state_mod = @import("../state.zig");
 const words = @import("../words.zig");
+const net = @import("../net.zig");
 const menu = @import("menu.zig");
 const settingsfile = @import("settingsfile.zig");
 const taskstate = @import("taskstate.zig");
@@ -28,7 +31,6 @@ const upstream_text = "Upstream remielle doesn't save battles; Battle-stats does
 const no_battles_text = "No battles yet. They appear here when a battle ends while the servers run.";
 const no_match_text = "No battles match.";
 const no_layout_text = "This build's battle reports can't be read, so scores and shares aren't shown.";
-const cant_read_text = "Can't read the battles in data\\logs.";
 
 // ---- the dates ----
 
@@ -100,7 +102,7 @@ pub fn folderOf(allocator: std.mem.Allocator, io: std.Io, layout: layout_mod.Lay
     const folder = args.object.get("folder") orelse return error.NotUnderstood;
     if (session != .string or folder != .string) return error.NotUnderstood;
     if (!plainName(session.string) or !plainName(folder.string)) return error.NoSuchBattle;
-    const path = try layout.path(allocator, &.{ "data", "logs", session.string, folder.string });
+    const path = try std.fs.path.join(allocator, &.{ try logs_mod.activeRoot(allocator, io, layout), session.string, folder.string });
     const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
         error.Canceled => return err,
         else => return error.NoSuchBattle,
@@ -221,11 +223,11 @@ pub fn readEvery(look: worker.Look, root: std.Io.Dir, selection: catalog.Entry) 
     const a = look.allocator;
     const names = try names_mod.saved(a, look.io, root);
     const info = try gameinfo.load(a, look.io, root);
-    const fields = if (look.layout.serverSource(a, look.io, selection)) |source|
-        battlereport.loadFields(a, look.io, source, names.report())
+    const fields = if (look.layout.serverCode(a, look.io, selection)) |source|
+        battlereport.loadFields(a, look.io, source, battlereport.fieldsPathFor(a, selection), names.report())
     else |err| return err;
 
-    var logs = root.openDir(look.io, "data" ++ std.fs.path.sep_str ++ "logs", .{ .iterate = true }) catch |err| switch (err) {
+    var logs = root.openDir(look.io, try layout_mod.Layout.battleRelative(a, selection), .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return .no_logs,
         error.Canceled => return err,
         else => return .{ .problem = err },
@@ -249,9 +251,14 @@ pub fn readEvery(look: worker.Look, root: std.Io.Dir, selection: catalog.Entry) 
     } };
 }
 
-fn problemOf(a: std.mem.Allocator, err: anyerror) !Problem {
-    const reason = try words.reasonText(a, err, null) orelse try std.fmt.allocPrint(a, "Something unexpected went wrong. If it keeps happening, report it with this code: {s}", .{@errorName(err)});
-    return .{ .text = cant_read_text, .reason = reason };
+/// "Can't read the battles in data\logs." (or `data\battlestats`, by the server's battle folder).
+fn cantReadText(a: std.mem.Allocator, selection: catalog.Entry) ![]const u8 {
+    return std.fmt.allocPrint(a, "Can't read the battles in data\\{s}.", .{sourcetable.of(selection.source).battle_folder});
+}
+
+fn problemOf(a: std.mem.Allocator, selection: catalog.Entry, err: anyerror, failure: ?*const net.Failure) !Problem {
+    const reason = try words.reasonText(a, err, failure) orelse try std.fmt.allocPrint(a, "Something unexpected went wrong. If it keeps happening, report it with this code: {s}", .{@errorName(err)});
+    return .{ .text = try cantReadText(a, selection), .reason = reason };
 }
 
 fn optionsOf(a: std.mem.Allocator, comptime T: type) ![]const Option {
@@ -318,7 +325,7 @@ pub fn list(look: worker.Look, args: std.json.Value) ![]const u8 {
         return stringify(a, reply);
     };
     reply.set_up = true;
-    if (active.selection.source != .battlestats) {
+    if (!sourcetable.of(active.selection.source).battle_logs) {
         reply.upstream = true;
         reply.empty = upstream_text;
         return stringify(a, reply);
@@ -330,7 +337,7 @@ pub fn list(look: worker.Look, args: std.json.Value) ![]const u8 {
             return stringify(a, reply);
         },
         .problem => |err| {
-            reply.problem = try problemOf(a, err);
+            reply.problem = try problemOf(a, active.selection, err, look.net.lastFailure());
             return stringify(a, reply);
         },
         .found => |found| found,
@@ -532,6 +539,36 @@ test "Battles lists every date and shows the picked date's battles" {
     try testing.expectEqualStrings("2026-11-02", get(get(none, "view"), "day").string);
 }
 
+test "Battles lists the active server's battles" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const world = try installed(a, true);
+    defer world.deinit();
+    try fixture(world, a);
+    // A Kaysanrooms battle in data\battlestats, on its own date.
+    var kays = try world.tmp.dir.createDirPathOpen(testing.io, "ZZZPSTools/data/battlestats/2026-10-30_10-00-00", .{});
+    defer kays.close(testing.io);
+    try battles.battleIn(kays, "B01 kays", .{ .number = 1, .report = try battlereport.sampleReportOf(a, .{ .score = 2000, .time = 90 }) });
+
+    // Battle-stats: the first two dates only.
+    const own = try parsed(a, try list(lookAt(world), .null));
+    try testing.expectEqualStrings("2026-11-02", get(get(own, "view"), "day").string);
+    try testing.expectEqual(@as(usize, 2), get(own, "days").array.items.len);
+
+    // Kaysanrooms: only the second.
+    var current = try world.state();
+    current.active.?.selection = @import("../testing.zig").kaysanEntry(.kaysanrooms);
+    var root = try std.Io.Dir.cwd().openDir(testing.io, world.root, .{});
+    defer root.close(testing.io);
+    try state_mod.save(testing.io, root, current);
+    const got = try parsed(a, try list(lookAt(world), .null));
+    try testing.expect(!get(got, "upstream").bool);
+    try testing.expectEqualStrings("2026-10-30", get(get(got, "view"), "day").string);
+    try testing.expectEqual(@as(usize, 1), get(got, "days").array.items.len);
+    try testing.expectEqualStrings("Battle 1;", try titles(a, got));
+}
+
 test "the view's sort, Show only and search come from the engine's rules" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -679,6 +716,17 @@ test "a battle just after midnight UTC is still today's by local time" {
     const days = get(got, "days").array.items;
     try testing.expectEqualStrings("Today, 2 Nov", get(days[0], "label").string);
     try testing.expectEqualStrings("Yesterday, 1 Nov", get(days[1], "label").string);
+}
+
+test "the can't-read words name the server's battle folder" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var plain = @import("../testing.zig").kaysanEntry(.kaysanrooms);
+    plain.source = .battlestats;
+    try testing.expectEqualStrings("Can't read the battles in data\\logs.", try cantReadText(a, plain));
+    try testing.expectEqualStrings("Can't read the battles in data\\battlestats.", try cantReadText(a, @import("../testing.zig").kaysanEntry(.kaysanrooms)));
+    try testing.expectEqualStrings("Can't read the battles in data\\battlestats.", try cantReadText(a, @import("../testing.zig").kaysanEntry(.kaysanrooms_no_voices)));
 }
 
 test "a data logs that can't be read as a folder is a problem, not a failure" {

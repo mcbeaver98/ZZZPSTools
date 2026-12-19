@@ -9,6 +9,7 @@ const commits = @import("../commits.zig");
 const events_mod = @import("../events.zig");
 const game = @import("../game.zig");
 const hosts = @import("../hosts.zig");
+const mirror = @import("../mirror.zig");
 const older = @import("../older.zig");
 const rollback = @import("../rollback.zig");
 const setup = @import("../setup.zig");
@@ -238,7 +239,7 @@ pub fn word(allocator: std.mem.Allocator, inputs: Inputs) !Worded {
         },
         .failed = null,
         .problem = if (install.catalog_problem) |*problem| .{
-            .text = "Can't check for updates right now, so the saved list of versions is used. It may be out of date.",
+            .text = try status.problemLine(allocator, problem.*),
             .reason = try words.reasonText(allocator, problem.err, if (problem.failure) |*failure| failure else null),
         } else null,
         .available = rows.items,
@@ -539,6 +540,9 @@ pub fn commitsLook(look: worker.Look, args: std.json.Value) ![]const u8 {
     var more = false;
     var problem: ?[]const u8 = null;
     var page: usize = 1;
+    var reads: usize = 0;
+    var refused_run: usize = 0;
+    var budget_spent = false;
     read: while (true) : (page += 1) {
         const listed = commits.list(ctx, repo, selection.server.branch, page) catch |err| {
             if (err == error.OutOfMemory or err == error.Canceled) return err;
@@ -550,11 +554,39 @@ pub fn commitsLook(look: worker.Look, args: std.json.Value) ![]const u8 {
         for (listed) |commit| {
             const text = if (commit.message.len > 0) commit.message else commit.summary;
             if (commits.mergesBranches(text) or std.mem.eql(u8, commit.id, selection.server.commit)) continue;
+            // A kept verdict costs nothing; a commit still to read costs one of the call's reads.
+            const verdict = commits.knownInstallable(&cache, selection.source, commit.id) orelse unknown: {
+                if (reads >= older.verdict_reads) {
+                    more = true;
+                    budget_spent = true;
+                    break :read;
+                }
+                reads += 1;
+                // A read that fails (a site refusing, rate limit included) ends the call at once:
+                // asking on only makes the site refuse longer. The rows found so far stay.
+                const read = commits.readInstallable(ctx, selection.source, commit.id) catch |err| {
+                    if (err == error.OutOfMemory or err == error.Canceled or err == error.Interrupted) return err;
+                    problem = try words.reasonText(a, err, look.net.lastFailure()) orelse "Can't check more of these commits right now. Try again later.";
+                    more = true;
+                    break :read;
+                };
+                // Refused commits come in runs: after a few in a row, the rest are very likely older ones.
+                if (read == .no) {
+                    refused_run += 1;
+                    if (refused_run >= older.refused_in_a_row) {
+                        more = true;
+                        budget_spent = true;
+                        break :read;
+                    }
+                } else refused_run = 0;
+                break :unknown read;
+            };
+            if (verdict == .no) continue;
             if (rows.items.len >= count) {
                 more = true;
                 break :read;
             }
-            try rows.append(a, try commitOf(a, commit, try gameVersionOf(ctx, repo, commit.id), this_year));
+            try rows.append(a, try commitOf(a, commit, try gameVersionOf(ctx, selection.source, commit.id), this_year));
         }
         if (listed.len < commits.page_size) break;
         if (rows.items.len >= count) {
@@ -563,16 +595,25 @@ pub fn commitsLook(look: worker.Look, args: std.json.Value) ![]const u8 {
             break;
         }
     }
+    if (budget_spent and rows.items.len < count and problem == null) {
+        problem = try older.noneText(a, rows.items.len > 0, reads, setupscreen.sourceName(selection.source));
+    }
+    if (rows.items.len == 0 and !more and problem == null and commits.hasRequirements(selection.source)) {
+        problem = try std.fmt.allocPrint(a, older.no_installable, .{ setupscreen.sourceName(selection.source), selection.server.branch });
+    }
+    // With no other problem: a copy that couldn't be updated may be missing the newest commits.
+    if (problem == null) problem = try mirror.staleText(a, look.net, repo);
     return std.json.Stringify.valueAlloc(a, CommitsReply{ .rows = rows.items, .more = more, .next = count + commits_step, .problem = problem }, .{});
 }
+
 
 fn emptyCommits(allocator: std.mem.Allocator, count: usize) ![]const u8 {
     return std.json.Stringify.valueAlloc(allocator, CommitsReply{ .rows = &.{}, .more = false, .next = count + commits_step, .problem = null }, .{});
 }
 
 /// A server commit's newest game version, or "" when it can't be read right now.
-fn gameVersionOf(ctx: commits.Context, repo: hosts.Repo, id: []const u8) ![]const u8 {
-    const versions = commits.serverVersions(ctx, repo, id) catch |err| {
+fn gameVersionOf(ctx: commits.Context, source: catalog.Source, id: []const u8) ![]const u8 {
+    const versions = commits.serverVersions(ctx, source, id) catch |err| {
         if (err == error.OutOfMemory or err == error.Canceled) return err;
         return "";
     };
@@ -883,7 +924,7 @@ test "Other servers names a server with a newer game version than yours offers" 
     const a = arena.allocator();
     const mine = entryOf(.battlestats, "CNBetaWin3.3.4", old_server, patch_one);
     const entries = [_]catalog.Entry{ mine, entryOf(.remielle, "CNBetaWin3.3.5", new_server, patch_one) };
-    const worded = try word(a, .{ .facts = factsOf(.{ .folder = "b", .selection = mine }, &entries), .back = .no_previous, .now = 0, .offered = &hosts.sources });
+    const worded = try word(a, .{ .facts = factsOf(.{ .folder = "b", .selection = mine }, &entries), .back = .no_previous, .now = 0, .offered = &@import("../testing.zig").two_servers });
     const others = (try parsed(a, worded.others)).array.items;
     try testing.expectEqual(@as(usize, 1), others.len);
     try testing.expectEqualStrings("Upstream remielle has an update", try string(others[0], "title"));
@@ -896,11 +937,11 @@ test "Other servers names a server with a newer game version than yours offers" 
 
     // Not when the installed server lists that version too, or the other's is another client.
     const both = [_]catalog.Entry{ mine, entryOf(.battlestats, "CNBetaWin3.3.5", new_server, patch_one), entries[1] };
-    const same = try word(a, .{ .facts = factsOf(.{ .folder = "b", .selection = mine }, &both), .back = .no_previous, .now = 0, .offered = &hosts.sources });
+    const same = try word(a, .{ .facts = factsOf(.{ .folder = "b", .selection = mine }, &both), .back = .no_previous, .now = 0, .offered = &@import("../testing.zig").two_servers });
     try testing.expectEqualStrings("[]", same.others);
     try testing.expect(same.news.other == null);
     const global = [_]catalog.Entry{ mine, entryOf(.remielle, "OSPRODWin3.3.9", new_server, patch_one) };
-    const away = try word(a, .{ .facts = factsOf(.{ .folder = "b", .selection = mine }, &global), .back = .no_previous, .now = 0, .offered = &hosts.sources });
+    const away = try word(a, .{ .facts = factsOf(.{ .folder = "b", .selection = mine }, &global), .back = .no_previous, .now = 0, .offered = &@import("../testing.zig").two_servers });
     try testing.expectEqualStrings("[]", away.others);
     try testing.expect(away.news.other == null);
 }
@@ -984,6 +1025,24 @@ test "the screen says why a saved list is used, and when ZZZPSTools has a newer 
     const bare = try word(a, .{ .facts = empty, .back = .no_previous, .now = 0 });
     const failed = try field(try parsed(a, bare.screen), "failed");
     try testing.expectEqualStrings("ZZZPSTools isn't set up yet. Set it up first, in Setup.", failed.string);
+}
+
+test "the screen says the copy line when the installed server's copy couldn't be updated" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mine = entryOf(.battlestats, "CNBetaWin3.3.4", old_server, patch_one);
+    const entries = [_]catalog.Entry{mine};
+    var facts = factsOf(.{ .folder = "b", .selection = mine }, &entries);
+    facts.install.?.catalog_problem = .{ .err = error.RateLimited, .failure = .{ .status = 429 }, .copy = .{ .site = "gitlab.com", .title = "Kaysanrooms" } };
+    const worded = try word(a, .{ .facts = facts, .back = .no_previous, .now = 0 });
+    const problem = try field(try parsed(a, worded.screen), "problem");
+    try testing.expectEqualStrings("Can't reach gitlab.com to update ZZZPSTools' copy of Kaysanrooms, so its newest commits may be missing.", try string(problem, "text"));
+    try testing.expect((try string(problem, "reason")).len > 0);
+    // A local failure doesn't blame the site.
+    facts.install.?.catalog_problem = .{ .err = error.AccessDenied, .failure = null, .copy = .{ .site = "gitlab.com", .title = "Kaysanrooms" } };
+    const local = try field(try parsed(a, (try word(a, .{ .facts = facts, .back = .no_previous, .now = 0 })).screen), "problem");
+    try testing.expectEqualStrings("Can't update ZZZPSTools' copy of Kaysanrooms, so its newest commits may be missing.", try string(local, "text"));
 }
 
 // ---- tests of the check, the commit list and the tasks ----
@@ -1261,4 +1320,203 @@ test "the roll back task goes back to the previous build" {
     var recorder: Recorder = .init(a, &.{});
     try rollbackTask(world.context(&recorder), .null);
     try testing.expectEqualStrings(first, (try world.state()).active.?.selection.server.commit);
+}
+
+/// Installed Kaysanrooms at `commit`, on `kaysanroomswithparse`, with its pretend host.
+fn kaysanInstalled(world: *World, commit: []const u8) !void {
+    try fixtures.addKaysanrooms(world.allocator, &world.fake);
+    _ = try world.installed();
+    var current = try world.state();
+    current.active.?.selection = fixtures.kaysanEntry(.kaysanrooms);
+    current.active.?.selection.server.commit = commit;
+    var root = try std.Io.Dir.cwd().openDir(std.testing.io, world.root, .{});
+    defer root.close(std.testing.io);
+    try state_mod.save(std.testing.io, root, current);
+}
+
+test "Update's older commits on Kaysanrooms are only installable ones, and a list of none says why" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const world = try World.init(a);
+    defer world.deinit();
+    try kaysanInstalled(world, fixtures.kaysan_commit);
+
+    const out = try parsed(a, try commitsLook(lookAt(world), .null));
+    const rows = (try field(out, "rows")).array.items;
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expect(std.mem.startsWith(u8, try string(rows[0], "id"), fixtures.kaysan_old_352_commit[0..8]));
+    try testing.expect(std.mem.startsWith(u8, try string(rows[1], "id"), fixtures.kaysan_351_commit[0..8]));
+    try testing.expect(!(try field(out, "more")).bool);
+    try testing.expect((try field(out, "problem")) == .null);
+
+    // Installed at the head of a branch whose other commits can't be installed: none is listed, and why.
+    const bare = try World.init(a);
+    defer bare.deinit();
+    _ = try kaysanInstalledWith(bare, &.{ .real_351, .no_logger });
+    const none = try parsed(a, try commitsLook(lookAt(bare), .null));
+    try testing.expectEqual(@as(usize, 0), (try field(none, "rows")).array.items.len);
+    try testing.expect(!(try field(none, "more")).bool);
+    try testing.expectEqualStrings("No older commit of Kaysanrooms on branch kaysanroomswithparse can be installed by ZZZPSTools, so none is listed.", try string(none, "problem"));
+}
+
+/// Installed Kaysanrooms at the head of a pretend `kaysanroomswithparse` whose older commits are
+/// of `kinds` (newest first); the ids, the head first. The copy is made already.
+fn kaysanInstalledWith(world: *World, kinds: []const fixtures.KaysanKind) ![]const []const u8 {
+    const ids = try kaysanInstalledNoCopy(world, kinds);
+    _ = try hosts.copyOf(world.allocator, std.testing.io, world.fake.net(), hosts.kaysanrooms);
+    return ids;
+}
+
+/// `kaysanInstalledWith` with no copy made.
+fn kaysanInstalledNoCopy(world: *World, kinds: []const fixtures.KaysanKind) ![]const []const u8 {
+    const a = world.allocator;
+    const steps = try a.alloc(fixtures.KaysanStep, kinds.len + 1);
+    steps[0] = .{ .kind = .installable_352 };
+    for (kinds, steps[1..]) |kind, *step| step.* = .{ .kind = kind };
+    const ids = try fixtures.addKaysanHistory(a, &world.fake, steps, &fixtures.kaysan_main_steps);
+    _ = try world.installed();
+    var current = try world.state();
+    current.active.?.selection = fixtures.kaysanEntry(.kaysanrooms);
+    current.active.?.selection.server.commit = ids.with_parse[0];
+    var root = try std.Io.Dir.cwd().openDir(std.testing.io, world.root, .{});
+    defer root.close(std.testing.io);
+    try state_mod.save(std.testing.io, root, current);
+    return ids.with_parse;
+}
+
+/// How many Kaysanrooms server commits commits.zon keeps a "can't be installed" for.
+fn keptRefusals(world: *World) !usize {
+    var root = try std.Io.Dir.cwd().openDir(std.testing.io, world.root, .{});
+    defer root.close(std.testing.io);
+    const cache = try commits.Cache.load(world.allocator, std.testing.io, root);
+    var count: usize = 0;
+    for (cache.facts.items) |facts| {
+        if (!std.mem.eql(u8, facts.repo, "kaysanrooms-server")) continue;
+        if (facts.installable) |can| if (!can) {
+            count += 1;
+        };
+    }
+    return count;
+}
+
+test "Update's older-commit list stops reading after 6 refused commits in a row" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const world = try World.init(a);
+    defer world.deinit();
+    // The head, then 60 commits that have no files at all.
+    _ = try kaysanInstalledWith(world, &@as([60]fixtures.KaysanKind, @splat(.no_files)));
+
+    const first = try parsed(a, try commitsLook(lookAt(world), .null));
+    try testing.expect((try field(first, "more")).bool);
+    try testing.expectEqual(@as(usize, 0), (try field(first, "rows")).array.items.len);
+    try testing.expectEqualStrings("None of the next 6 commits of Kaysanrooms can be installed by ZZZPSTools.", try string(first, "problem"));
+    try testing.expectEqual(@as(usize, 6), try keptRefusals(world));
+
+    // Kept verdicts cost nothing: the next call reads 6 more past the 6 it knows.
+    const second = try parsed(a, try commitsLook(lookAt(world), try parsed(a, "{\"count\":16}")));
+    try testing.expect((try field(second, "more")).bool);
+    try testing.expectEqual(@as(usize, 12), try keptRefusals(world));
+    try testing.expectEqualStrings("None of the next 6 commits of Kaysanrooms can be installed by ZZZPSTools.", try string(second, "problem"));
+}
+
+test "Update's older-commit list reads at most 12 unknown verdicts per call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const world = try World.init(a);
+    defer world.deinit();
+    // Every sixth commit has a blank build.zig (an answer that tells nothing), the rest have no files.
+    var kinds: [40]fixtures.KaysanKind = undefined;
+    for (&kinds, 0..) |*kind, n| kind.* = if (n % 6 == 5) .blank_build else .no_files;
+    _ = try kaysanInstalledWith(world, &kinds);
+
+    const out = try parsed(a, try commitsLook(lookAt(world), .null));
+    try testing.expect((try field(out, "more")).bool);
+    try testing.expectEqual(@as(usize, 2), (try field(out, "rows")).array.items.len);
+    try testing.expectEqualStrings("The next 12 commits of Kaysanrooms after these can't be installed by ZZZPSTools, so they aren't listed.", try string(out, "problem"));
+    // 12 read: the 2 blank ones listed, and 10 refusals kept.
+    try testing.expectEqual(@as(usize, 10), try keptRefusals(world));
+}
+
+test "Update's older-commit list with no copy and gitlab.com refusing says why, after one ls-refs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const world = try World.init(a);
+    defer world.deinit();
+    var kinds: [10]fixtures.KaysanKind = @splat(.no_files);
+    kinds[0] = .blank_build;
+    kinds[2] = .installable_352;
+    _ = try kaysanInstalledNoCopy(world, &kinds);
+    try world.fake.failWith("https://gitlab.com/", .{ .status = 429 }, std.math.maxInt(usize));
+    // gitlab.com says when to come back: 3200 seconds.
+    world.fake.retry_after = 3200;
+    world.fake.copies = try fixtures.copiesAt(a, world.root);
+    const before = world.fake.requests;
+    const lists_before = world.fake.ref_lists;
+
+    const out = try parsed(a, try commitsLook(lookAt(world), .null));
+    // One ls-refs, and nothing after the refusal.
+    try testing.expectEqual(@as(usize, 1), world.fake.requests - before);
+    try testing.expectEqual(@as(usize, 1), world.fake.ref_lists - lists_before);
+    try testing.expectEqual(@as(usize, 0), (try field(out, "rows")).array.items.len);
+    try testing.expect(!(try field(out, "more")).bool);
+    try testing.expectEqualStrings("Can't download the list of commits for Kaysanrooms, branch kaysanroomswithparse. gitlab.com is limiting downloads from this connection. Try again in about 54 minutes.", try string(out, "problem"));
+}
+
+test "a Choose… on Kaysanrooms costs at most two git requests and no web request" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const world = try World.init(a);
+    defer world.deinit();
+    try kaysanInstalled(world, fixtures.kaysan_commit);
+    world.fake.ref_lists = 0;
+    world.fake.pack_fetches = 0;
+    world.fake.record_urls = true;
+    world.fake.copies = try fixtures.copiesAt(a, world.root);
+    const out = try parsed(a, try commitsLook(lookAt(world), .null));
+    try testing.expectEqual(@as(usize, 2), (try field(out, "rows")).array.items.len);
+    try testing.expect(world.fake.ref_lists + world.fake.pack_fetches <= 2);
+    for (world.fake.urls.items) |url| try testing.expect(std.mem.indexOf(u8, url, "gitlab.com") == null);
+    // Show more (a new look): one ls-refs, no fetch.
+    world.fake.copies = try fixtures.copiesAt(a, world.root);
+    _ = try commitsLook(lookAt(world), try parsed(a, "{\"count\":16}"));
+    try testing.expectEqual(@as(usize, 2), world.fake.ref_lists);
+    try testing.expectEqual(@as(usize, 1), world.fake.pack_fetches);
+    for (world.fake.urls.items) |url| try testing.expect(std.mem.indexOf(u8, url, "gitlab.com") == null);
+}
+
+test "Update's older commits say when the Kaysanrooms copy couldn't be updated" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Copy made; a new look finds gitlab.com answering 429: the rows are the copy's, and the
+    // problem says its newest commits may be missing.
+    const world = try World.init(a);
+    defer world.deinit();
+    try kaysanInstalled(world, fixtures.kaysan_commit);
+    _ = try hosts.copyOf(a, std.testing.io, world.fake.net(), hosts.kaysanrooms);
+    world.fake.copies = try fixtures.copiesAt(a, world.root);
+    try world.fake.failWith("https://gitlab.com/", .{ .status = 429 }, std.math.maxInt(usize));
+    const out = try parsed(a, try commitsLook(lookAt(world), .null));
+    try testing.expectEqual(@as(usize, 2), (try field(out, "rows")).array.items.len);
+    const problem = try string(out, "problem");
+    try testing.expect(std.mem.startsWith(u8, problem, "Can't reach gitlab.com to update ZZZPSTools' copy of Kaysanrooms, so its newest commits may be missing."));
+    try testing.expect(std.mem.indexOf(u8, problem, "gitlab.com is limiting downloads from this connection.") != null);
+
+    // No copy and gitlab.com refusing: no rows, and why, with gitlab.com's words.
+    const bare = try World.init(a);
+    defer bare.deinit();
+    try kaysanInstalled(bare, fixtures.kaysan_commit);
+    bare.fake.copies = try fixtures.copiesAt(a, bare.root);
+    try bare.fake.failWith("https://gitlab.com/", .{ .status = 429 }, std.math.maxInt(usize));
+    const none = try parsed(a, try commitsLook(lookAt(bare), .null));
+    try testing.expectEqual(@as(usize, 0), (try field(none, "rows")).array.items.len);
+    const why = try string(none, "problem");
+    try testing.expect(std.mem.startsWith(u8, why, "Can't download the list of commits for Kaysanrooms, branch kaysanroomswithparse."));
+    try testing.expect(std.mem.indexOf(u8, why, "gitlab.com is limiting downloads from this connection.") != null);
 }

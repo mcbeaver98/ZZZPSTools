@@ -34,7 +34,7 @@
   // The page's address says which states to start in: #first,programfiles,blocked,buildfails,verifyproblems.
   const flags = window.location.hash.replace(/^#/, "").split(",");
   const world = {
-    installed: flags.indexOf("first") >= 0 ? "none" : "battlestats", // "battlestats" | "upstream" | "none"
+    installed: flags.indexOf("first") >= 0 ? "none" : "battlestats", // an id in `serverInfo`, or "none"
     servers: "stopped",       // "stopped" | "here" | "terminal"
     game: false,              // the game is running
     logger: "on",             // "on" | "off" | "gone" | "unasked" | "none"
@@ -66,11 +66,40 @@
   // The update reminder was closed: hidden until the next launch.
   let reminderClosed = false;
 
-  // catalog.offered: the servers Setup offers. Upstream remielle is off until its zinni branch is
-  // supported; adding "upstream" turns it back on, here as in the engine.
-  const offeredServers = ["battlestats"];
-  // Whether the server that isn't installed is offered: only then is it named under Other servers.
-  function otherOffered() { return offeredServers.indexOf(world.installed === "upstream" ? "battlestats" : "upstream") >= 0; }
+  // catalog.offered: the servers Setup offers, in its order. Upstream remielle is off until its
+  // zinni branch is supported; adding "upstream" turns it back on, here as in the engine.
+  const offeredServers = ["battlestats", "kaysanrooms", "kaysanrooms-no-voices"];
+  // Each server's Setup title, short name and notes (src/sourcetable.zig), and the versions
+  // sentence setup.serverNotes ends its note with for the made-up list.
+  const serverInfo = {
+    "battlestats": {
+      title: "Battle-stats (adds combat logs)", name: "Battle-stats",
+      notes: "Remielle with battle stats added. After every battle it saves the battle's report and each agent's gear, shows a summary of damage, daze and anomaly, and fills the Battles screen. Works with a combat logger and ZZZ Combat Analytics.",
+      versions: "One version: the newest CN Beta.",
+    },
+    "upstream": {
+      title: "Upstream remielle", name: "Upstream remielle",
+      notes: "The original Remielle server, by xeondev. It usually gets updates the soonest, but has the most limited feature set: no battle reports, summaries or Battles screen.",
+      versions: "More versions to choose from, including Live (prod), which emulates the currently available live version of ZZZ.",
+    },
+    "kaysanrooms": {
+      title: "Kaysanrooms", name: "Kaysanrooms",
+      notes: "A Remielle-based server that supports the newest CN Beta clients first. It needs Python 3, and its patch installs a prebuilt combat logger.",
+      versions: "One version: the newest CN Beta.",
+    },
+    "kaysanrooms-no-voices": {
+      title: "Kaysanrooms (no voices)", name: "Kaysanrooms (no voices)",
+      notes: "Kaysanrooms without voice downloads, and with different game fixes from Kaysanrooms. It needs Python 3, and its patch installs a prebuilt combat logger.",
+      versions: "One version: the newest CN Beta.",
+    },
+  };
+  // The first offered server that isn't installed, or null: only it is named under Other servers.
+  function otherServer() {
+    for (const id of offeredServers) if (id !== world.installed) return id;
+    return null;
+  }
+  // Whether a server that isn't installed is offered.
+  function otherOffered() { return otherServer() !== null; }
 
   // What the last check found, as updatescreen.News: "partway", "available", "tool", "other" or null.
   function newsOf() {
@@ -112,7 +141,8 @@
   ];
 
   function facts() {
-    const upstream = world.installed === "upstream";
+    // No Battles screen without battle logs (sourcetable's battle_logs): only Battle-stats has them.
+    const upstream = world.installed !== "battlestats" && world.installed !== "none";
     const notice = updateNotice();
     const menu = [];
     screens.forEach(function (screen) {
@@ -176,6 +206,9 @@
   }
 
   function loggerPart() {
+    if (world.installed === "kaysanrooms") {
+      return { state: "bundled", note: "Part of Kaysanrooms: its patch brings its own combat logger, so there's nothing to switch here." };
+    }
     if (world.installed !== "battlestats" || world.logger === "none") return null;
     return {
       state: world.logger,
@@ -186,16 +219,19 @@
   }
 
   function livePart() {
+    // Kaysanrooms puts in the live game's voices; its section shows with or without a copy.
+    if (world.installed === "kaysanrooms") {
+      return { copy: world.live === "none" ? null : "14.2 GB", on: false, imports: true, elsewhere: null, note: "Voices: Kaysanrooms downloads the game's voices (about 25 GB) at the login screen." };
+    }
     if (world.live === "none") return null;
     return { copy: "14.2 GB", on: world.live === "on" };
   }
 
   // Setup's facts: what's installed (made up), and why its buttons are off.
   function setupFacts() {
-    const upstream = world.installed === "upstream";
     return {
       installed: world.installed === "none" ? null : {
-        title: (upstream ? "Upstream remielle" : "Battle-stats") + " for " + named,
+        title: sourceName() + " for " + named,
         commits: "Server aaaa11112222, patch cccc33334444",
         folder: "D:\\Games\\ZZZ Beta",
       },
@@ -232,8 +268,8 @@
   // What the page last asked Update to do: {pick} ("finish" for Finish it), {commit}, or null.
   let updateArgs = null;
 
-  function sourceName() { return world.installed === "upstream" ? "Upstream remielle" : "Battle-stats"; }
-  function otherName() { return world.installed === "upstream" ? "Battle-stats" : "Upstream remielle"; }
+  function sourceName() { return (serverInfo[world.installed] || serverInfo.battlestats).name; }
+  function otherName() { return serverInfo[otherServer() || "upstream"].name; }
   function numberPart(v) { return v.replace(/^[A-Za-z]+/, ""); }
   function partway() { return world.avail === "partway" || world.avail === "stepped"; }
 
@@ -340,7 +376,7 @@
         note: pickedCommit ? "You picked this commit on purpose. The newest on " + branch + " is " + commitList[0].short + "." : null,
       },
       failed: null,
-      problem: trouble ? { text: "Can't check for updates right now, so the saved list of versions is used. It may be out of date.", reason: trouble.words } : null,
+      problem: trouble ? { text: isKaysan() ? "Can't reach gitlab.com to update ZZZPSTools' copy of Kaysanrooms, so its newest commits may be missing." : "Can't check for updates right now, so the saved list of versions is used. It may be out of date.", reason: trouble.words } : null,
       available: rows, older: { off: olderOff }, back: back, tool: toolSection(),
     };
   }
@@ -502,7 +538,9 @@
   }
 
   // taskstate.runWords: the servers card's words for `run`'s state and the steps it reported.
-  const gameStepUnder = "Windows will ask for permission: remielle.exe needs administrator rights to start the game with the patch.";
+  // Per server: Kaysanrooms starts the game with kaysan.exe (sourcetable's launcher).
+  function gameStepUnder() { return "Windows will ask for permission: " + (isKaysan() ? "kaysan.exe" : "remielle.exe") + " needs administrator rights to start the game with the patch."; }
+  function isKaysan() { return world.installed.indexOf("kaysanrooms") === 0; }
   const bannerTip = "Next time, switch the voice language on the title screen: no kick needed.";
   const stepWords = {
     checking: "The game and the patch are ready.",
@@ -520,7 +558,7 @@
       w.kick_off = stillStarting;
       w.live_off = stillStarting;
       w.steps = steps.map(function (step, i) {
-        return { text: stepWords[step], under: step === "game" ? gameStepUnder : null, done: i + 1 < steps.length };
+        return { text: stepWords[step], under: step === "game" ? gameStepUnder() : null, done: i + 1 < steps.length };
       });
     } else if (r.phase === "running" || r.phase === "confirm_stop") {
       // The local time the servers got ready.
@@ -885,6 +923,16 @@
         api.say("success", "The live audio copy is deleted.");
       },
     },
+    "voices.import": {
+      name: "voices.import", title: "Putting in the live game's voices",
+      run: async function (api) {
+        api.say("info", "Voices: Kaysanrooms downloads the game's voices (about 25 GB) at the login screen.");
+        api.say("info", "The live game on this PC has 14.2 GB of them, which can be put in first so only the rest is downloaded.");
+        if (!(await api.ask({ kind: "yes_no", label: "Put in the live game's voices first?", default: true }))) return;
+        await api.sleep(1200);
+        api.say("success", "Put in 2 voice files (14.2 GB) from the live game. The game downloads the rest at the login screen.");
+      },
+    },
   };
 
   // Setup's words, as the engine's rows give them (src/gui/commands.zig).
@@ -929,13 +977,12 @@
     words: "Something on this PC or network blocks a download site. Antivirus web protection, such as Malwarebytes, or a router filter usually does this.",
   };
 
-  // setup.serverNotes: what both servers do, then one note for each choice.
+  // setup.serverNotes: what the offered servers do, then one note for each choice.
   const serverNotes = {
-    question: "Both run the game, and both let you change characters, gear and Shiyu Defense / Deadly Assault while you play. You can switch later in Setup.",
-    choices: [
-      "Remielle with battle stats added. After every battle it saves the battle's report and each agent's gear, shows a summary of damage, daze and anomaly, and fills the Battles screen. Works with a combat logger and ZZZ Combat Analytics. One version: the newest CN Beta.",
-      "The original Remielle server, by xeondev. It usually gets updates the soonest, but has the most limited feature set: no battle reports, summaries or Battles screen. More versions to choose from, including Live (prod), which emulates the currently available live version of ZZZ.",
-    ],
+    question: offeredServers.length === 2
+      ? "Both run the game, and both let you change characters, gear and Shiyu Defense / Deadly Assault while you play. You can switch later in Setup."
+      : "Each runs the game and lets you change characters, gear and Shiyu Defense / Deadly Assault while you play. You can switch later in Setup.",
+    choices: offeredServers.map(function (id) { return serverInfo[id].notes + " " + serverInfo[id].versions; }),
   };
 
   const liveLabel = "Live (prod): emulates the currently available live version of ZZZ";
@@ -1033,18 +1080,21 @@
     await api.sleep(800);
 
     api.step("server");
-    let battlestats = true;
+    let server = offeredServers[0];
     if (offeredServers.length > 1) {
       const source = await api.ask({
-        kind: "choose", label: "Server", choices: ["Battle-stats", "Upstream remielle"], default: world.installed === "upstream" ? 1 : 0,
+        kind: "choose", label: "Server", choices: offeredServers.map(function (id) { return serverInfo[id].title; }),
+        default: Math.max(0, offeredServers.indexOf(world.installed)),
         note: serverNotes.question, choice_notes: serverNotes.choices,
       });
-      battlestats = source === 0;
+      server = offeredServers[source];
     } else api.say("info", "Upstream remielle is unavailable for now, so Battle-stats is used.");
+    // Only Battle-stats asks about a combat logger: the Kaysanrooms entries bring their own.
+    const battlestats = server === "battlestats";
 
     api.step("version");
     const versions = [named + " - CN Beta"];
-    if (!battlestats) versions.push("OSPRODWin3.2.0 - " + liveLabel);
+    if (server === "upstream") versions.push("OSPRODWin3.2.0 - " + liveLabel);
     versions.push("An older commit...");
     const version = await api.ask({ kind: "choose", label: "Version", choices: versions, default: 0 });
     if (version === versions.length - 1) api.say("info", "Older commits can't be picked in the preview; the newest version is used.");
@@ -1084,7 +1134,7 @@
       await api.work("Copying the live audio", 14200000000, "bytes", 3000, { files: 5254, speed: 190000000 });
       world.live = "on";
     }
-    world.installed = battlestats ? "battlestats" : "upstream";
+    world.installed = server;
     if (!battlestats) world.logger = "none";
     else if (extras.logger) world.logger = "on";
     else if (world.logger === "none") world.logger = "unasked";
@@ -1605,7 +1655,7 @@
       }
       const found = commitList.find(function (c) { return c.id.indexOf(typed) === 0; }) || null;
       if (!found) {
-        api.say("failure", "No commit " + typed + " in " + (world.installed === "upstream" ? "Upstream remielle" : "Battle-stats (adds combat logs)") + ".");
+        api.say("failure", "No commit " + typed + " in " + (serverInfo[world.installed] || serverInfo.battlestats).title + ".");
         throw REPORTED;
       }
       const version = found.version;
@@ -1698,7 +1748,7 @@
       previousBuild = now;
       if (world.avail === "none") world.avail = "build";
       pickedCommit = null;
-      api.say("success", "Switched back to the previous build: " + (world.installed === "upstream" ? "Upstream remielle" : "Battle-stats (adds combat logs)") +
+      api.say("success", "Switched back to the previous build: " + (serverInfo[world.installed] || serverInfo.battlestats).title +
         " for " + named + " (server commit " + builtNow.server + ", patch commit " + builtNow.patch + ").");
       api.say("info", "Roll back again to switch to the other build.");
     },
@@ -1910,7 +1960,7 @@
       // servers.checkPorts says it (in the window's words).
       if (world.playFails) {
         api.say("failure", "Port 20501, needed by the game server, is already in use by madeup-server.exe (process 4242).");
-        api.say("info", "Close that program, then use Start servers and game again. If it's remielle-dpsv.exe, remielle-sdksv.exe or remielle-gamesv.exe, servers started some other way are still running.");
+        api.say("info", "Close that program, then use Start servers and game again. If it's " + (isKaysan() ? "remielle-dpsv.exe, remielle-sdksv.exe, remielle-gamesv.exe or python.exe" : "remielle-dpsv.exe, remielle-sdksv.exe or remielle-gamesv.exe") + ", servers started some other way are still running.");
         throw REPORTED;
       }
       if (!jump) {
@@ -1929,7 +1979,7 @@
       r.since = Math.floor(Date.now() / 1000);
       r.step = "game";
       report();
-      api.say("info", "Starting the game. Windows asks for permission first, because remielle.exe needs administrator rights.");
+      api.say("info", "Starting the game. Windows asks for permission first, because " + (isKaysan() ? "kaysan.exe" : "remielle.exe") + " needs administrator rights.");
       if (!jump) await api.sleep(1400);
     } catch (err) {
       // A Stop while starting asks nothing: nobody could have played, so nothing is saved.
@@ -2899,7 +2949,7 @@
     unreadable: "The server's saved rotations couldn't be read, so only what you change here shows.",
   };
   const leftOver = "This build doesn't have this ID. It's left over from an older build, so the game may show nothing for this entry. Use another rotation for it.";
-  const useNote = "This is for everyone on the server. It isn't in the game until you log out and in again, and Kick does the logging out. The server keeps it when it stops cleanly: with Stop servers, or when you close the game or this window. It's lost if the servers crash.";
+  function useNote() { return "This is for everyone on the server. " + (isKaysan() ? "It shows in the game straight away." : "It isn't in the game until you log out and in again, and Kick does the logging out.") + " The server keeps it when it stops cleanly: with Stop servers, or when you close the game or this window. It's lost if the servers crash."; }
 
   function isId(v) { return Number.isInteger(v) && v >= 0 && v <= 4294967295; }
   function trimSpaces(text) { return text.replace(/^ +| +$/g, ""); }
@@ -2995,7 +3045,7 @@
       bosses: bosses.slice(0, 3), hard: hardBoss,
       note: details ? null : serverNames.length ? "No details for this one yet, so these names come from the server." : "No details for this one yet.",
       open: want.open.indexOf(r.id) < 0 ? null : {
-        uses: use(r.normal, false, "Use for", "Use this rotation").concat(use(r.hard, true, "Hard mode for", "Use hard mode")), note: useNote, parts: inside,
+        uses: use(r.normal, false, "Use for", "Use this rotation").concat(use(r.hard, true, "Hard mode for", "Use hard mode")), note: useNote(), parts: inside,
       },
     };
   }
@@ -3020,7 +3070,7 @@
       if (rotWorld.refuses || !inTable(zone)) return say("warning", "The server rejected this value, so nothing was changed.");
       const rotation = rotationOf(zone);
       rotSent[entry.number] = zone;
-      say("success", entry.name + " now uses " + rotation + ". The game shows it after logging in again, and the server keeps it when it stops cleanly.");
+      say("success", entry.name + " now uses " + rotation + ". The game shows it " + (isKaysan() ? "straight away" : "after logging in again") + ", and the server keeps it when it stops cleanly.");
       const same = whoHas(before, entry.number, rotation);
       if (same.other) say("info", sameWarning(same.other, entry.short));
       return undefined;
@@ -3534,6 +3584,7 @@
     "logger.off": function () { return startTaskNamed("logger.off"); },
     "logger.file": function () { return startTaskNamed("logger.file"); },
     "liveaudio.delete": function () { return startTaskNamed("liveaudio.delete"); },
+    "voices.import": function () { return startTaskNamed("voices.import"); },
     "setup": function () { return startTaskNamed("setup"); },
     "verify": function () { return startTaskNamed("verify"); },
     "clean": function () { return startTaskNamed("clean"); },
@@ -4012,7 +4063,7 @@
           cfg.theme = value;
           event("theme", theme());
         }),
-      choice("Installed", [["battlestats", "Battle-stats"], ["upstream", "Upstream"], ["none", "Not set up"]],
+      choice("Installed", [["battlestats", "Battle-stats"], ["upstream", "Upstream"], ["kaysanrooms", "Kaysanrooms"], ["kaysanrooms-no-voices", "Kaysanrooms (no voices)"], ["none", "Not set up"]],
         function () { return world.installed; },
         function (value) { world.installed = value; pushFacts(); reshow(); }),
       choice("Play: servers", [["stopped", "Stopped"], ["here", "Started in the window"], ["terminal", "From a command-line window"]],

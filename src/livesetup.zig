@@ -11,7 +11,9 @@ const System = @import("system.zig").System;
 const liveaudio = @import("liveaudio.zig");
 const livecopy = @import("livecopy.zig");
 const setup = @import("setup.zig");
+const sourcetable = @import("sourcetable.zig");
 const state_mod = @import("state.zig");
+const voiceimport = @import("voiceimport.zig");
 const words = @import("words.zig");
 const Events = @import("events.zig").Events;
 
@@ -28,9 +30,10 @@ pub const Wanted = struct { live_folder: []const u8 };
 /// Asks about live audio for the beta `game` (live-audio spec 3.1): with `first_question`, the
 /// line and "Use the live game's voices and sounds?" (preselected: whether it's on); then
 /// the live game, found or typed, and its audio's size. Null: no live audio. Other clients
-/// are never asked.
-pub fn ask(ctx: setup.Context, current: state_mod.State, game: state_mod.Game, first_question: bool) !?Wanted {
+/// are never asked, nor is a server that imports the live game's voices instead (`source`).
+pub fn ask(ctx: setup.Context, current: state_mod.State, game: state_mod.Game, source: sourcetable.Source, first_question: bool) !?Wanted {
     if (!isBeta(game.exe_name)) return null;
+    if (sourcetable.of(source).voices == .import) return null;
     const events = ctx.events;
     if (first_question) {
         events.say(.info, "Live audio: the beta can play with the voices and sound effects of the live game installed on this PC. Its audio (about 14 GB) is copied once into the game folder. The newest agents of the beta's own version stay silent with it.", .{});
@@ -38,6 +41,25 @@ pub fn ask(ctx: setup.Context, current: state_mod.State, game: state_mod.Game, f
         if (!try events.prompter.yesNo("Use the live game's voices and sounds?", on)) return null;
     }
 
+    const chosen = try pickLive(ctx, current) orelse {
+        events.say(.info, "Live audio stays off.", .{});
+        return null;
+    };
+
+    var size_buffer: [32]u8 = undefined;
+    const size = words.size(&size_buffer, try livecopy.audioSize(ctx.allocator, ctx.io, chosen));
+    if (try ctx.free_space(ctx.io, game.folder)) |free| {
+        var free_buffer: [32]u8 = undefined;
+        events.say(.info, "The live game's audio is {s}; the game's drive has {s} free.", .{ size, words.size(&free_buffer, free) });
+    } else events.say(.info, "The live game's audio is {s}.", .{size});
+    return .{ .live_folder = chosen };
+}
+
+/// The live game to use: the one used before (`current.live_audio`) first, then the ones found
+/// on this PC; one found is asked about, several are chosen from, and none (or "Another
+/// folder...") asks for the folder. Null when the player gives no folder.
+pub fn pickLive(ctx: setup.Context, current: state_mod.State) !?[]const u8 {
+    const events = ctx.events;
     var candidates: std.ArrayList([]const u8) = .empty;
     // The live game used before comes first.
     if (current.live_audio) |live| if (live.live_folder.len != 0 and livecopy.isLive(ctx.io, live.live_folder)) try candidates.append(ctx.allocator, live.live_folder);
@@ -58,10 +80,7 @@ pub fn ask(ctx: setup.Context, current: state_mod.State, game: state_mod.Game, f
     }
     while (chosen == null) {
         const typed = std.mem.trim(u8, try events.prompter.path("Live game folder (the one with ZenlessZoneZero.exe)", null, setup.folder_hint), " \t\"");
-        if (typed.len == 0) {
-            events.say(.info, "Live audio stays off.", .{});
-            return null;
-        }
+        if (typed.len == 0) return null;
         const folder = try livecopy.cleanFolder(ctx.allocator, try layout_mod.cleanPath(ctx.allocator, ctx.io, typed));
         if (!livecopy.isLive(ctx.io, folder)) {
             events.say(.warning, "{s} has no ZenlessZoneZero_Data\\StreamingAssets\\Audio, so it isn't the live game.", .{folder});
@@ -69,14 +88,7 @@ pub fn ask(ctx: setup.Context, current: state_mod.State, game: state_mod.Game, f
         }
         chosen = folder;
     }
-
-    var size_buffer: [32]u8 = undefined;
-    const size = words.size(&size_buffer, try livecopy.audioSize(ctx.allocator, ctx.io, chosen.?));
-    if (try ctx.free_space(ctx.io, game.folder)) |free| {
-        var free_buffer: [32]u8 = undefined;
-        events.say(.info, "The live game's audio is {s}; the game's drive has {s} free.", .{ size, words.size(&free_buffer, free) });
-    } else events.say(.info, "The live game's audio is {s}.", .{size});
-    return .{ .live_folder = chosen.? };
+    return chosen;
 }
 
 /// Room kept free on the game's drive besides the copy.
@@ -236,6 +248,14 @@ fn exists(io: std.Io, path: []const u8) bool {
     return true;
 }
 
+/// Whether the active server gets its voices by importing the live game's files (Kaysanrooms)
+/// and the game is the beta: live audio's swap isn't used then.
+pub fn importsVoices(current: state_mod.State) bool {
+    const active = current.active orelse return false;
+    const game = current.game orelse return false;
+    return isBeta(game.exe_name) and sourcetable.of(active.selection.source).voices == .import;
+}
+
 /// `ZZZPSTools live-audio [on|off]` (live-audio spec 3.7): with nothing after it, says whether
 /// live audio is on and asks; `on` finds the live game and copies its audio; `off` puts the
 /// beta's audio back and offers to delete the copy.
@@ -259,6 +279,10 @@ pub fn command(ctx: setup.Context, arg: ?[]const u8) !void {
         events.say(.failure, "Live audio is only for the CN Beta.", .{});
         return error.Reported;
     }
+    if (importsVoices(current)) {
+        events.say(.failure, voiceimport.words.elsewhere, .{});
+        return error.Reported;
+    }
     try servers.takeLock(setup.lockContext(ctx, current), root, .setup);
     defer lock.release(ctx.allocator, io, root, ctx.program.pid);
     // A session the LiveAudio script left in the game folder is taken over by turning live
@@ -268,14 +292,16 @@ pub fn command(ctx: setup.Context, arg: ?[]const u8) !void {
     } else if (try liveaudio.scriptSessionAbove(ctx.allocator, io, try liveaudio.paths(ctx.allocator, game.folder, game.exe_name))) return refuseScriptAbove(events);
 
     const was_on = if (current.live_audio) |live| live.on else false;
+    // With no active install, live audio stays allowed.
+    const source: sourcetable.Source = if (current.active) |active| active.selection.source else .battlestats;
     switch (what) {
-        .on => if (try ask(ctx, current, game, false)) |wanted| try turnOn(ctx, root, &current, game, wanted),
+        .on => if (try ask(ctx, current, game, source, false)) |wanted| try turnOn(ctx, root, &current, game, wanted),
         .off => try turnOff(ctx, root, &current, game),
         .ask => {
             if (current.live_audio) |live| {
                 if (live.on) events.say(.info, "Live audio: on (live game {s})", .{live.live_folder}) else events.say(.info, "Live audio: off", .{});
             } else events.say(.info, "Live audio: off", .{});
-            if (try ask(ctx, current, game, true)) |wanted| {
+            if (try ask(ctx, current, game, source, true)) |wanted| {
                 try turnOn(ctx, root, &current, game, wanted);
             } else if (was_on) try turnOff(ctx, root, &current, game);
         },
@@ -293,8 +319,7 @@ fn turnOff(ctx: setup.Context, root: std.Io.Dir, current: *state_mod.State, game
     ctx.events.say(.info, "Live audio is off.", .{});
     const size = try copySize(a, io, game);
     if (size == 0) return;
-    var size_buffer: [32]u8 = undefined;
-    const label = try std.fmt.allocPrint(a, "Delete the live audio copy ({s}) too?", .{words.size(&size_buffer, size)});
+    const label = try std.fmt.allocPrint(a, "Delete the live audio copy ({s}) too?", .{try copyLabel(a, io, game, size)});
     if (!try ctx.events.prompter.yesNo(label, false)) return;
     try removeCopy(a, io, game);
 }
@@ -311,6 +336,34 @@ pub fn copySize(allocator: std.mem.Allocator, io: std.Io, game: state_mod.Game) 
     var size: u64 = 0;
     for (try liveaudio.filesUnder(allocator, io, copy)) |rel| size += (try std.Io.Dir.cwd().statFile(io, try std.fs.path.join(allocator, &.{ copy, rel }), .{})).size;
     return size;
+}
+
+/// How much of the copy is also in the beta's own voice folder as the same file (the hard links
+/// a voices import makes, at `Persistent\Audio\Windows\<path under the copy's StreamingAssets or
+/// Persistent>`). Deleting the copy frees none of that.
+pub fn sharedSize(allocator: std.mem.Allocator, io: std.Io, game: state_mod.Game) !u64 {
+    const copy = try copyFolder(allocator, game);
+    const p = try liveaudio.paths(allocator, game.folder, game.exe_name);
+    var shared: u64 = 0;
+    for (try liveaudio.filesUnder(allocator, io, copy)) |rel| {
+        const cut = std.mem.indexOfScalar(u8, rel, '\\') orelse continue;
+        const tree = rel[0..cut];
+        if (!std.ascii.eqlIgnoreCase(tree, "StreamingAssets") and !std.ascii.eqlIgnoreCase(tree, "Persistent")) continue;
+        const from = try std.fs.path.join(allocator, &.{ copy, rel });
+        const to = try std.fs.path.join(allocator, &.{ p.persistent, rel[cut + 1 ..] });
+        if (liveaudio.sameFile(io, from, to)) shared += (try std.Io.Dir.cwd().statFile(io, from, .{})).size;
+    }
+    return shared;
+}
+
+/// "6.8 KB" or, when some of it is linked into the beta, "6.8 KB, frees 3.9 KB".
+fn copyLabel(allocator: std.mem.Allocator, io: std.Io, game: state_mod.Game, total: u64) ![]const u8 {
+    var total_buffer: [32]u8 = undefined;
+    const shared = try sharedSize(allocator, io, game);
+    if (shared == 0) return allocator.dupe(u8, words.size(&total_buffer, total));
+    var freed_buffer: [32]u8 = undefined;
+    if (total -| shared == 0) return std.fmt.allocPrint(allocator, "{s}, frees nothing", .{words.size(&total_buffer, total)});
+    return std.fmt.allocPrint(allocator, "{s}, frees {s}", .{ words.size(&total_buffer, total), words.size(&freed_buffer, total -| shared) });
 }
 
 /// Deletes the live audio copy in `game`'s folder, and the beta's store with it (the next `run`
@@ -347,8 +400,7 @@ pub fn deleteCopy(ctx: setup.Context) !void {
     // Live audio a closed `run` left in the game goes back first: the copy is what's swapped in,
     // and the store holds the beta's own files meanwhile.
     try settle(ctx.allocator, io, events, ctx.system, current);
-    var size_buffer: [32]u8 = undefined;
-    const label = try std.fmt.allocPrint(ctx.allocator, "Delete the live audio copy ({s})? Turning live audio on again copies it again.", .{words.size(&size_buffer, size)});
+    const label = try std.fmt.allocPrint(ctx.allocator, "Delete the live audio copy ({s})? Turning live audio on again copies it again.", .{try copyLabel(ctx.allocator, io, game, size)});
     if (!try events.prompter.yesNo(label, false)) return;
     try removeCopy(ctx.allocator, io, game);
     events.say(.success, "The live audio copy is deleted.", .{});
@@ -496,6 +548,88 @@ test "live-audio off from the command line still asks and deletes as before" {
     var none: Recorder = .init(a, &.{});
     try command(world.context(&none), "off");
     try std.testing.expectEqualStrings("", none.questions.written());
+}
+
+/// A copy of 1000 + 2000 + 4000 bytes; the first `linked` files are hard-linked into the beta's
+/// own voice folder, where a voices import puts them.
+fn writeSizedCopy(a: std.mem.Allocator, io: std.Io, game: state_mod.Game, linked: usize) !void {
+    const p = try liveaudio.paths(a, game.folder, game.exe_name);
+    const files = [_]struct { folder: []const u8, rel: []const u8, size: usize }{
+        .{ .folder = p.live_sa, .rel = "Windows\\Full\\A.pck", .size = 1000 },
+        .{ .folder = p.live_sa, .rel = "Windows\\Full\\B.pck", .size = 2000 },
+        .{ .folder = p.live_pers, .rel = "Windows\\Full\\En\\C.pck", .size = 4000 },
+    };
+    for (files, 0..) |file, i| {
+        const data = try a.alloc(u8, file.size);
+        @memset(data, 'x');
+        try liveaudio.writeAt(a, io, file.folder, file.rel, data);
+        if (i >= linked) continue;
+        const to = try std.fs.path.join(a, &.{ p.persistent, file.rel });
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(to).?);
+        try win.hardLink(a, try std.fs.path.join(a, &.{ file.folder, file.rel }), to);
+    }
+}
+
+fn askDeleteCopy(a: std.mem.Allocator, world: *setup.World, io: std.Io) ![]const u8 {
+    var current = try world.state();
+    current.live_audio = .{ .on = false, .live_folder = try world.at("Live"), .game_folder = current.game.?.folder };
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    try state_mod.save(io, root, current);
+    var recorder: Recorder = .init(a, &.{.{ .yes_no = false }});
+    try deleteCopy(world.context(&recorder));
+    return a.dupe(u8, recorder.questions.written());
+}
+
+test "Delete the copy names what it frees after a linked import" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const world = try setup.World.init(a);
+    defer world.deinit();
+    _ = try world.installed();
+    const game = (try world.state()).game.?;
+    try writeSizedCopy(a, io, game, 2);
+    try std.testing.expectEqual(@as(u64, 7000), try copySize(a, io, game));
+    try std.testing.expectEqual(@as(u64, 3000), try sharedSize(a, io, game));
+    try std.testing.expectEqualStrings("Delete the live audio copy (7 KB, frees 4 KB)? Turning live audio on again copies it again. [no]\n", try askDeleteCopy(a, world, io));
+}
+
+test "Delete the copy with nothing linked, or everything linked, reads naturally" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const none = try setup.World.init(a);
+    defer none.deinit();
+    _ = try none.installed();
+    try writeSizedCopy(a, io, (try none.state()).game.?, 0);
+    try std.testing.expectEqualStrings("Delete the live audio copy (7 KB)? Turning live audio on again copies it again. [no]\n", try askDeleteCopy(a, none, io));
+
+    const all = try setup.World.init(a);
+    defer all.deinit();
+    _ = try all.installed();
+    const game = (try all.state()).game.?;
+    try writeSizedCopy(a, io, game, 3);
+    try std.testing.expectEqual(@as(u64, 7000), try sharedSize(a, io, game));
+    try std.testing.expectEqualStrings("Delete the live audio copy (7 KB, frees nothing)? Turning live audio on again copies it again. [no]\n", try askDeleteCopy(a, all, io));
+}
+
+test "turning live audio off asks what the copy frees when some of it is linked" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const world = try setup.World.init(a);
+    defer world.deinit();
+    _ = try world.installed();
+    const game = (try world.state()).game.?;
+    try writeSizedCopy(a, io, game, 2);
+    try world.liveAudioOn(game.folder);
+    var recorder: Recorder = .init(a, &.{.{ .yes_no = false }});
+    try command(world.context(&recorder), "off");
+    try std.testing.expectEqualStrings("Delete the live audio copy (7 KB, frees 4 KB) too? [no]\n", recorder.questions.written());
 }
 
 test "settle doesn't touch the game while it runs" {
@@ -672,4 +806,48 @@ test "a live-audio that can't be looked into leaves the copy where it is" {
     try std.testing.expectEqualStrings(old.game, (try bringCopy(a, io, old.game, game, p, null)).?);
     try std.testing.expect(exists(io, old.live_sa));
     try std.testing.expectEqualStrings("mine", try liveaudio.readAt(a, io, game.folder, "live-audio"));
+}
+
+test "live audio isn't asked on Kaysanrooms" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const world = try setup.World.init(a);
+    defer world.deinit();
+    const game: state_mod.Game = .{ .folder = try world.at("game"), .exe_name = beta_exe };
+
+    var silent: Recorder = .init(a, &.{});
+    try std.testing.expectEqual(@as(?Wanted, null), try ask(world.context(&silent), .{}, game, .kaysanrooms, true));
+    try std.testing.expectEqualStrings("", silent.questions.written());
+    try std.testing.expectEqualStrings("", silent.log.written());
+
+    // Without voices it asks as before.
+    var asked: Recorder = .init(a, &.{.{ .yes_no = false }});
+    try std.testing.expectEqual(@as(?Wanted, null), try ask(world.context(&asked), .{}, game, .kaysanrooms_no_voices, true));
+    try std.testing.expect(asked.finished());
+    try std.testing.expect(std.mem.indexOf(u8, asked.questions.written(), "Use the live game's voices and sounds?") != null);
+}
+
+test "live-audio on Kaysanrooms says the other way" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const world = try setup.World.init(a);
+    defer world.deinit();
+    _ = try world.installed();
+    var current = try world.state();
+    current.active.?.selection = testing.kaysanEntry(.kaysanrooms);
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    try state_mod.save(io, root, current);
+    const before = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ world.root, "state.zon" }), a, .unlimited);
+
+    for ([_]?[]const u8{ null, "on" }) |arg| {
+        var recorder: Recorder = .init(a, &.{});
+        try std.testing.expectError(error.Reported, command(world.context(&recorder), arg));
+        try std.testing.expectEqualStrings("failure: " ++ voiceimport.words.elsewhere ++ "\n", recorder.log.written());
+        try std.testing.expectEqualStrings("", recorder.questions.written());
+        try std.testing.expectEqualStrings(before, try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ world.root, "state.zon" }), a, .unlimited));
+    }
 }

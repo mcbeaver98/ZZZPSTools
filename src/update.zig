@@ -5,6 +5,7 @@
 const std = @import("std");
 const zift = @import("zift");
 const catalog = @import("catalog.zig");
+const sourcetable = @import("sourcetable.zig");
 const commits = @import("commits.zig");
 const game = @import("game.zig");
 const layout_mod = @import("layout.zig");
@@ -176,7 +177,7 @@ pub fn runWith(ctx: Context, options: Options) !void {
         return err;
     };
     // Upstream never uses the logger (gui-design spec 10): its copy is made sure of first.
-    const logger_out = choice.selection.source != .battlestats and try loggersetup.keepForUpstream(setup.loggerContext(ctx), current, installed.folder);
+    const logger_out = try loggersetup.makeWay(setup.loggerContext(ctx), current, installed.folder, choice.selection.source);
     try backupSaves(ctx, root);
     const built = try setup.prepare(ctx, current, choice.selection);
     // A new update replaces a record of an older one, which this isn't carrying on.
@@ -558,7 +559,7 @@ fn forCommit(ctx: Context, commit_ctx: commits.Context, listing: catalog.Listing
     }
     if (installed_now) return .{ .choice = .{ .selection = active, .picked = picked } };
     if (std.mem.eql(u8, installed, wanted)) return .{ .choice = .{ .selection = entry, .picked = picked } };
-    if (catalog.compareVersions(installed, wanted) == .gt) return switch (try setup.olderGame(ctx, folder, installed, wanted, .commit, false)) {
+    if (catalog.compareVersions(installed, wanted) == .gt) return switch (try setup.olderGame(ctx, folder, installed, wanted, .commit, false, sourcetable.of(entry.source).client_pin == null)) {
         .other_pick => .another,
         .anyway => .{ .choice = .{ .selection = entry, .picked = picked } },
         .other_folder => unreachable, // Not offered without the game-folder choice.
@@ -778,7 +779,7 @@ test "update on Upstream with a logger kept from before puts the normal thaumiel
     try std.testing.expectEqual(catalog.Source.remielle, saved.active.?.selection.source);
     try std.testing.expectEqualStrings(newer_patch, saved.active.?.selection.patch.commit);
     try std.testing.expect(!saved.combat_logger);
-    try std.testing.expectEqual(@as(?game.PatchProblem, null), try game.checkPatch(allocator, io, game_path, saved.patch_files));
+    try std.testing.expectEqual(@as(?game.PatchProblem, null), try game.checkPatch(allocator, io, game_path, sourcetable.of(saved.active.?.selection.source).game_files, saved.patch_files));
     try std.testing.expect(!std.mem.eql(u8, dll, try world.tmp.dir.readFileAlloc(io, "game/thaumiel.dll", allocator, .limited(1 << 20))));
     try std.testing.expectEqualSlices(u8, dll, try world.tmp.dir.readFileAlloc(io, "ZZZPSTools/logger/thaumiel.dll", allocator, .limited(1 << 20)));
 }

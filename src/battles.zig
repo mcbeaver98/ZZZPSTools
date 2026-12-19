@@ -1071,8 +1071,8 @@ test "the battles in a real ZZZPSTools folder read (only with ZZZPSTOOLS_BATTLES
     const active = (current.active orelse return error.NotSetUp).selection;
     const names = try names_mod.saved(a, io, root);
     const layout: layout_mod.Layout = .{ .root = root_path };
-    const fields = battlereport.loadFields(a, io, try layout.serverSource(a, io, active), names.report());
-    var logs = try root.openDir(io, "data" ++ std.fs.path.sep_str ++ "logs", .{ .iterate = true });
+    const fields = battlereport.loadFields(a, io, try layout.serverCode(a, io, active), battlereport.fieldsPathFor(a, active), names.report());
+    var logs = try root.openDir(io, try layout_mod.Layout.battleRelative(a, active), .{ .iterate = true });
     defer logs.close(io);
 
     var out: std.Io.Writer.Allocating = .init(a);

@@ -2,50 +2,43 @@
 
 const std = @import("std");
 const catalog = @import("catalog.zig");
+const sourcetable = @import("sourcetable.zig");
 const net_mod = @import("net.zig");
+const mirror = @import("mirror.zig");
 const Net = net_mod.Net;
 
-/// `forgejo` is any Forgejo or Gitea site: git.xeondev.com and gitea.com answer alike.
-pub const Host = enum { github, forgejo };
+pub const Host = sourcetable.Host;
+pub const Repo = sourcetable.Repo;
 
-pub const Repo = struct {
-    host: Host,
-    /// A `forgejo` repo's site, e.g. `gitea.com`. GitHub repos leave it empty.
-    site: []const u8 = "",
-    /// `<owner>/<name>`.
-    path: []const u8,
-    /// Short name for folders, e.g. `battlestats`.
-    name: []const u8,
-};
-
-/// Battle-stats left GitHub (alliegatah/remielle-battlestats) for gitea.com on 2026-12-05,
-/// keeping its history, so it keeps the name its folders and remembered commits use.
-pub const battlestats: Repo = .{ .host = .forgejo, .site = "gitea.com", .path = "analytics.moe/analytics-server", .name = "battlestats" };
-pub const remielle: Repo = .{ .host = .forgejo, .site = "git.xeondev.com", .path = "remielle/remielle", .name = "remielle" };
-pub const thaumiel: Repo = .{ .host = .forgejo, .site = "git.xeondev.com", .path = "remielle/thaumiel", .name = "thaumiel" };
-/// Battle-stats' own patch since 2026-12-05: thaumiel's `master` history, then its own commits.
-pub const analytics_patch: Repo = .{ .host = .forgejo, .site = "gitea.com", .path = "analytics.moe/analytics-patch", .name = "analytics-patch" };
+pub const battlestats = sourcetable.battlestats;
+pub const remielle = sourcetable.remielle;
+pub const thaumiel = sourcetable.thaumiel;
+pub const analytics_patch = sourcetable.analytics_patch;
+pub const kaysanrooms = sourcetable.kaysanrooms;
 
 pub fn serverRepo(source: catalog.Source) Repo {
-    return switch (source) {
-        .battlestats => battlestats,
-        .remielle => remielle,
-    };
+    return sourcetable.of(source).server_repo;
 }
 
 /// The repo `source`'s patch comes from.
 pub fn patchRepo(source: catalog.Source) Repo {
-    return switch (source) {
-        .battlestats => analytics_patch,
-        .remielle => thaumiel,
-    };
+    return sourcetable.of(source).patch_repo;
 }
 
 pub fn branchesUrl(allocator: std.mem.Allocator, repo: Repo) ![]u8 {
     return switch (repo.host) {
         .github => std.fmt.allocPrint(allocator, "https://api.github.com/repos/{s}/branches?per_page=100", .{repo.path}),
         .forgejo => std.fmt.allocPrint(allocator, "https://{s}/api/v1/repos/{s}/branches?limit=50", .{ repo.site, repo.path }),
+        .gitlab => blk: {
+            const id = try projectId(allocator, repo.path);
+            break :blk std.fmt.allocPrint(allocator, "https://{s}/api/v4/projects/{s}/repository/branches?per_page=100", .{ repo.site, id });
+        },
     };
+}
+
+/// A GitLab project's path as its API wants it in an address: each `/` becomes `%2F`.
+pub fn projectId(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.mem.replaceOwned(u8, allocator, path, "/", "%2F");
 }
 
 /// `file` at `commit`. (git.xeondev.com's `/raw/commit/` links want a browser's cookies, seen
@@ -54,6 +47,7 @@ pub fn fileUrl(allocator: std.mem.Allocator, repo: Repo, commit: []const u8, fil
     return switch (repo.host) {
         .github => std.fmt.allocPrint(allocator, "https://raw.githubusercontent.com/{s}/{s}/{s}", .{ repo.path, commit, file }),
         .forgejo => std.fmt.allocPrint(allocator, "https://{s}/api/v1/repos/{s}/raw/{s}?ref={s}", .{ repo.site, repo.path, file, commit }),
+        .gitlab => std.fmt.allocPrint(allocator, "https://{s}/{s}/-/raw/{s}/{s}", .{ repo.site, repo.path, commit, file }),
     };
 }
 
@@ -63,6 +57,7 @@ pub fn gitUrl(allocator: std.mem.Allocator, repo: Repo) ![]u8 {
     return switch (repo.host) {
         .github => std.fmt.allocPrint(allocator, "https://github.com/{s}.git", .{repo.path}),
         .forgejo => std.fmt.allocPrint(allocator, "https://{s}/{s}.git", .{ repo.site, repo.path }),
+        .gitlab => std.fmt.allocPrint(allocator, "https://{s}/{s}.git", .{ repo.site, repo.path }),
     };
 }
 
@@ -84,9 +79,10 @@ pub fn parseBranches(allocator: std.mem.Allocator, host: Host, text: []const u8)
         const commit = item.object.get("commit") orelse return error.UnexpectedReply;
         const id = stringField(commit, switch (host) {
             .github => "sha",
-            .forgejo => "id",
+            .forgejo, .gitlab => "id",
         }) orelse return error.UnexpectedReply;
-        const time = if (stringField(commit, "timestamp")) |stamp| catalog.parseTimestamp(stamp) orelse 0 else 0;
+        const stamp = stringField(commit, "timestamp") orelse stringField(commit, "committed_date");
+        const time = if (stamp) |text_stamp| catalog.parseTimestamp(text_stamp) orelse 0 else 0;
         try branches.append(allocator, .{ .name = name, .commit = id, .time = time });
     }
     return branches.toOwnedSlice(allocator);
@@ -98,25 +94,50 @@ fn stringField(value: std.json.Value, name: []const u8) ?[]const u8 {
     return if (found == .string) found.string else null;
 }
 
+/// The repo's branches: for a GitLab repo the heads of ZZZPSTools' local copy (`copyOf`), with
+/// no web request; for any other host its API's branch list.
 pub fn listBranches(allocator: std.mem.Allocator, io: std.Io, net: Net, repo: Repo) ![]Branch {
+    if (repo.host == .gitlab) {
+        const copy = try copyOf(allocator, io, net, repo);
+        const branches = try allocator.alloc(Branch, copy.heads.len);
+        for (copy.heads, branches) |head, *branch| branch.* = .{ .name = head.name, .commit = head.commit, .time = head.time };
+        return branches;
+    }
     return parseBranches(allocator, repo.host, try net.text(allocator, io, try branchesUrl(allocator, repo)));
 }
 
-/// A file at `commit`, or null when the branch doesn't have it.
-fn fetchFile(allocator: std.mem.Allocator, io: std.Io, net: Net, repo: Repo, commit: []const u8, file: []const u8) !?[]u8 {
-    return net.text(allocator, io, try fileUrl(allocator, repo, commit, file)) catch |err| switch (err) {
+/// ZZZPSTools' local git copy of `repo` (`mirror.get` with its git address), updated at most once
+/// per command.
+pub fn copyOf(allocator: std.mem.Allocator, io: std.Io, net: Net, repo: Repo) !mirror.Copy {
+    return mirror.get(allocator, io, net, repo, try gitUrl(allocator, repo));
+}
+
+/// `path` (from the repo's root) at `commit`, or null when the commit doesn't have it. A GitLab
+/// repo is read from its local copy (`error.NotInCopy` for a commit the copy lacks); any other
+/// host over the web, a 404 being null.
+pub fn readFile(allocator: std.mem.Allocator, io: std.Io, net: Net, repo: Repo, commit: []const u8, path: []const u8) !?[]u8 {
+    if (repo.host == .gitlab) return (try copyOf(allocator, io, net, repo)).file(commit, path);
+    return net.text(allocator, io, try fileUrl(allocator, repo, commit, path)) catch |err| switch (err) {
         error.NotFound => null,
         else => |e| e,
     };
 }
 
-/// What each branch of the patch `repo` supports, read from its files.
-fn patchBranches(allocator: std.mem.Allocator, io: std.Io, net: Net, repo: Repo) ![]const catalog.PatchBranch {
+/// `file` of `source`'s `part` at `commit` (inside the part's folder), or null when the branch doesn't have it.
+fn fetchFile(allocator: std.mem.Allocator, io: std.Io, net: Net, source: catalog.Source, part: sourcetable.Part, commit: []const u8, file: []const u8) !?[]u8 {
+    const description = sourcetable.of(source);
+    const path = try sourcetable.inFolder(allocator, description.folderOf(part), file);
+    return readFile(allocator, io, net, description.repoOf(part), commit, path);
+}
+
+/// What each branch of `source`'s patch repo supports, read from its files.
+fn patchBranches(allocator: std.mem.Allocator, io: std.Io, net: Net, source: catalog.Source) ![]const catalog.PatchBranch {
+    const files = sourcetable.of(source).files;
     var patches: std.ArrayList(catalog.PatchBranch) = .empty;
-    for (try listBranches(allocator, io, net, repo)) |branch| {
-        const readme = try fetchFile(allocator, io, net, repo, branch.commit, "README.md") orelse continue;
-        const launcher = try fetchFile(allocator, io, net, repo, branch.commit, "src/launcher.zig") orelse continue;
-        const build_zon = try fetchFile(allocator, io, net, repo, branch.commit, "build.zig.zon") orelse continue;
+    for (try listBranches(allocator, io, net, patchRepo(source))) |branch| {
+        const readme = try fetchFile(allocator, io, net, source, .patch, branch.commit, files.patch_version) orelse continue;
+        const launcher = try fetchFile(allocator, io, net, source, .patch, branch.commit, files.patch_launcher) orelse continue;
+        const build_zon = try fetchFile(allocator, io, net, source, .patch, branch.commit, files.patch_zon) orelse continue;
         try patches.append(allocator, .{
             .name = branch.name,
             .commit = branch.commit,
@@ -130,7 +151,7 @@ fn patchBranches(allocator: std.mem.Allocator, io: std.Io, net: Net, repo: Repo)
 }
 
 /// The server sources, in the order the list is read and shown.
-pub const sources = [_]catalog.Source{ .battlestats, .remielle };
+pub const sources = sourcetable.all;
 
 /// The sources whose part of the list is read: those Setup offers, and the installed one (an
 /// install on a server no longer offered still checks its own updates), in `sources`' order.
@@ -152,12 +173,21 @@ pub const Fetched = struct {
     listing: catalog.Listing,
     /// In `sources`' order; empty when every part is fresh.
     missed: []const Missed,
+    /// The sources whose part was read from a local copy that couldn't be updated, so its
+    /// newest commits may be missing; in `sources`' order. Their parts are in `listing`.
+    stale: []const Missed = &.{},
     /// The sources that were to be read (`toRead`); the others have no part in `listing`.
     read: []const catalog.Source,
 
     /// Why `source`'s part is the saved one, or null when it's fresh (or wasn't read).
     pub fn missedFor(self: Fetched, source: catalog.Source) ?Missed {
         for (self.missed) |missed| if (missed.source == source) return missed;
+        return null;
+    }
+
+    /// Why `source`'s part came from a copy that couldn't be updated, or null when it didn't.
+    pub fn staleFor(self: Fetched, source: catalog.Source) ?Missed {
+        for (self.stale) |stale| if (stale.source == source) return stale;
         return null;
     }
 
@@ -178,6 +208,7 @@ pub fn fetchCatalog(allocator: std.mem.Allocator, io: std.Io, net: Net, saved: c
     var entries: std.ArrayList(catalog.Entry) = .empty;
     var heads: std.ArrayList(catalog.Head) = .empty;
     var missed: std.ArrayList(Missed) = .empty;
+    var stale: std.ArrayList(Missed) = .empty;
     for (sources) |source| {
         if (std.mem.indexOfScalar(catalog.Source, read, source) == null) continue;
         const part = readSource(allocator, io, net, source) catch |err| {
@@ -189,23 +220,30 @@ pub fn fetchCatalog(allocator: std.mem.Allocator, io: std.Io, net: Net, saved: c
         };
         try entries.appendSlice(allocator, part.entries);
         try heads.appendSlice(allocator, part.heads);
+        // Read from a copy that couldn't be updated: used as fresh, and named.
+        if (serverRepo(source).host == .gitlab) if (mirror.staleOf(net, serverRepo(source))) |why|
+            try stale.append(allocator, .{ .source = source, .err = why.err, .failure = why.failure });
     }
     return .{
         .listing = .{ .entries = try entries.toOwnedSlice(allocator), .heads = try heads.toOwnedSlice(allocator) },
         .missed = try missed.toOwnedSlice(allocator),
+        .stale = try stale.toOwnedSlice(allocator),
         .read = read,
     };
 }
 
 /// `source`'s part of the list: its versions, and the heads of its used server branches.
 fn readSource(allocator: std.mem.Allocator, io: std.Io, net: Net, source: catalog.Source) !catalog.Listing {
-    const repo = serverRepo(source);
+    const description = sourcetable.of(source);
+    const files = description.files;
     var servers: std.ArrayList(catalog.ServerBranch) = .empty;
     var heads: std.ArrayList(catalog.Head) = .empty;
-    for (try listBranches(allocator, io, net, repo)) |branch| {
-        if (!catalog.serverBranchUsed(branch.name)) continue;
-        const config = try fetchFile(allocator, io, net, repo, branch.commit, "dpsv/config.zon") orelse continue;
-        const build_zon = try fetchFile(allocator, io, net, repo, branch.commit, "build.zig.zon") orelse continue;
+    // `.same_commit`: each used branch's patch, read at the server's own commit.
+    var own_patches: std.ArrayList(catalog.PatchBranch) = .empty;
+    for (try listBranches(allocator, io, net, description.server_repo)) |branch| {
+        if (!description.branches.used(branch.name)) continue;
+        const config = try configText(allocator, io, net, source, branch.commit) orelse continue;
+        const build_zon = try fetchFile(allocator, io, net, source, .server, branch.commit, files.server_zon) orelse continue;
         const server: catalog.ServerBranch = .{
             .name = branch.name,
             .commit = branch.commit,
@@ -214,8 +252,88 @@ fn readSource(allocator: std.mem.Allocator, io: std.Io, net: Net, source: catalo
         };
         try servers.append(allocator, server);
         try heads.append(allocator, .{ .source = source, .branch = server.name, .commit = server.commit, .zig = server.zig, .versions = server.versions });
+        if (description.patch_source == .same_commit) {
+            // A head without the files ZZZPSTools installs from is a head, not a version to install.
+            if (try hasRequiredFiles(allocator, io, net, source, branch.commit, server.versions)) {
+                if (try ownPatch(allocator, io, net, source, branch)) |patch| try own_patches.append(allocator, patch);
+            }
+        }
     }
-    return .{ .entries = try catalog.pair(allocator, source, servers.items, try patchBranches(allocator, io, net, patchRepo(source))), .heads = heads.items };
+    const entries = switch (description.patch_source) {
+        .search => try catalog.pair(allocator, source, servers.items, try patchBranches(allocator, io, net, source)),
+        .same_commit => try catalog.pairOwn(allocator, source, servers.items, own_patches.items),
+    };
+    return .{ .entries = entries, .heads = heads.items };
+}
+
+/// Whether every file `sourcetable.installRequires` names is at `commit`, for the newest of
+/// `versions`: false for a 404 or a blank answer. True with no read for a source that needs no
+/// files. A failed download is returned.
+fn hasRequiredFiles(allocator: std.mem.Allocator, io: std.Io, net: Net, source: catalog.Source, commit: []const u8, versions: []const []const u8) !bool {
+    const version = catalog.newestVersion(versions) orelse return true;
+    for (try sourcetable.installRequires(allocator, source, version)) |required| {
+        const text = try readFile(allocator, io, net, required.repo, commit, required.path) orelse return false;
+        if (isBlank(text)) return false;
+    }
+    return true;
+}
+
+/// The patch at `branch`'s own commit, for a source whose repo holds both parts: null when its
+/// files are missing or unusable.
+fn ownPatch(allocator: std.mem.Allocator, io: std.Io, net: Net, source: catalog.Source, branch: Branch) !?catalog.PatchBranch {
+    const files = sourcetable.of(source).files;
+    const launcher = try fetchFile(allocator, io, net, source, .patch, branch.commit, files.patch_launcher) orelse return null;
+    const build_zon = try fetchFile(allocator, io, net, source, .patch, branch.commit, files.patch_zon) orelse return null;
+    return .{
+        .name = branch.name,
+        .commit = branch.commit,
+        .commit_time = branch.time,
+        .zig = catalog.minimumZig(allocator, build_zon) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        },
+        .version = "",
+        .exe_name = catalog.exeName(launcher) orelse return null,
+    };
+}
+
+/// What reading a commit's config gave: its text, a definite no (`missing`), or an empty answer,
+/// which is often a bad read (`blank`).
+pub const Config = union(enum) { text: []u8, missing, blank };
+
+/// The config that names the game versions `source`'s server supports at `commit`:
+/// `files.config` itself, or for `.build_default` the config its `build.zig` names (inside the
+/// server's folder). `.missing` when either file is missing (404), or a non-blank `build.zig`
+/// names no usable config; `.blank` when a file read is empty or only blank space. A network
+/// failure is returned.
+pub fn configRead(allocator: std.mem.Allocator, io: std.Io, net: Net, source: catalog.Source, commit: []const u8) !Config {
+    const files = sourcetable.of(source).files;
+    const named = try fetchFile(allocator, io, net, source, .server, commit, files.config) orelse return .missing;
+    if (isBlank(named)) return .blank;
+    const text = switch (files.versions_from) {
+        .config => named,
+        .build_default => try fetchFile(allocator, io, net, source, .server, commit, catalog.defaultConfig(named) orelse return .missing) orelse return .missing,
+    };
+    if (isBlank(text)) return .blank;
+    return .{ .text = text };
+}
+
+/// `configRead`'s text, or null when there's none.
+pub fn configText(allocator: std.mem.Allocator, io: std.Io, net: Net, source: catalog.Source, commit: []const u8) !?[]u8 {
+    return switch (try configRead(allocator, io, net, source, commit)) {
+        .text => |text| text,
+        .missing, .blank => null,
+    };
+}
+
+/// Whether `text` is empty or only blank space.
+pub fn isBlank(text: []const u8) bool {
+    return std.mem.trim(u8, text, " \t\r\n").len == 0;
+}
+
+/// `path`, relative to the root of `source`'s server repo, at `commit`. Null when it isn't there.
+pub fn rootFile(allocator: std.mem.Allocator, io: std.Io, net: Net, source: catalog.Source, commit: []const u8, path: []const u8) !?[]u8 {
+    return readFile(allocator, io, net, serverRepo(source), commit, path);
 }
 
 test "branch lists from GitHub and git.xeondev.com both parse" {
@@ -260,7 +378,7 @@ test "the catalog is read from every branch's files" {
     const allocator = arena.allocator();
     var fake: @import("net.zig").Fake = .{ .allocator = allocator };
     try @import("testing.zig").addRemote(allocator, &fake);
-    const listing = (try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} }, &sources)).listing;
+    const listing = (try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} }, &@import("testing.zig").two_servers)).listing;
     const entries = listing.entries;
     try std.testing.expectEqual(@as(usize, 3), listing.heads.len);
     try std.testing.expectEqual(catalog.Source.battlestats, listing.heads[0].source);
@@ -333,7 +451,7 @@ test "a server whose site can't be read keeps its saved part, and the other is r
     kept.source = .remielle;
     kept.client_version = "CNBetaWin3.3.5";
     const saved_head: catalog.Head = .{ .source = .remielle, .branch = "0.1.x", .commit = "cccccccccccccccccccccccccccccccccccccccc", .zig = "0.16.0", .versions = &.{"CNBetaWin3.3.5"} };
-    const fetched = try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{ state_sample, kept }, .heads = &.{saved_head} }, &sources);
+    const fetched = try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{ state_sample, kept }, .heads = &.{saved_head} }, &@import("testing.zig").two_servers);
 
     try std.testing.expectEqual(@as(usize, 1), fetched.missed.len);
     const missed = fetched.missedFor(.remielle).?;
@@ -352,7 +470,7 @@ test "a server whose site can't be read keeps its saved part, and the other is r
 
     // Neither site: the saved list, both named.
     try fake.failWith(try branchesUrl(allocator, battlestats), .{ .status = 403 }, 100);
-    const offline = try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{ state_sample, kept }, .heads = &.{saved_head} }, &sources);
+    const offline = try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{ state_sample, kept }, .heads = &.{saved_head} }, &@import("testing.zig").two_servers);
     try std.testing.expect(offline.none());
     try std.testing.expectEqual(@as(usize, 2), offline.listing.entries.len);
     try std.testing.expectEqualStrings(state_sample.server.commit, offline.listing.entries[0].server.commit);
@@ -400,7 +518,7 @@ test "each source pairs with its own patch" {
         try fake.put(try fileUrl(allocator, patch[0], patch[1], "build.zig.zon"), fixtures.build_zon);
     }
 
-    const listing = (try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} }, &sources)).listing;
+    const listing = (try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} }, &@import("testing.zig").two_servers)).listing;
     try std.testing.expectEqual(@as(usize, 2), listing.entries.len);
     try std.testing.expectEqual(catalog.Source.battlestats, listing.entries[0].source);
     try std.testing.expectEqualStrings("CNBetaWin3.5.1", listing.entries[0].client_version);
@@ -423,10 +541,250 @@ test "a branch whose newest commit has no patch keeps its head" {
     try fake.put(try fileUrl(allocator, battlestats, newest, "dpsv/config.zon"), ".{ .listen_address = \"127.0.0.1:12401\", .versions = .{ .@\"CNBetaWin3.3.5\" = .{ .servers = .{\"remielle\"} } } }");
     try fake.put(try fileUrl(allocator, battlestats, newest, "build.zig.zon"), fixtures.build_zon);
 
-    const listing = (try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} }, &sources)).listing;
+    const listing = (try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} }, &@import("testing.zig").two_servers)).listing;
     for (listing.entries) |entry| try std.testing.expect(entry.source != .battlestats);
     const head = catalog.headOf(listing.heads, .battlestats, "0.1.x").?;
     try std.testing.expectEqualStrings(newest, head.commit);
     try std.testing.expectEqualStrings("0.16.0", head.zig);
     try std.testing.expectEqualStrings("CNBetaWin3.3.5", head.versions[0]);
+}
+
+test "a GitLab repo's addresses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    try std.testing.expectEqualStrings("https://gitlab.com/api/v4/projects/na-group9403544%2Fkaysanrooms/repository/branches?per_page=100", try branchesUrl(allocator, kaysanrooms));
+    try std.testing.expectEqualStrings("https://gitlab.com/na-group9403544/kaysanrooms/-/raw/abc/server/build.zig.zon", try fileUrl(allocator, kaysanrooms, "abc", "server/build.zig.zon"));
+    try std.testing.expectEqualStrings("https://gitlab.com/na-group9403544/kaysanrooms.git", try gitUrl(allocator, kaysanrooms));
+    try std.testing.expectEqualStrings("a%2Fb%2Fc", try projectId(allocator, "a/b/c"));
+}
+
+test "a GitLab branch list gives each branch's commit and time" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const branches = try parseBranches(allocator, .gitlab,
+        \\[{"name":"kaysanroomswithparse","commit":{"id":"78fc4e1e1c369e54a9ba5ed0cffc8963d435ec64","short_id":"78fc4e1e","created_at":"2026-12-14T16:54:11.000-06:00","title":"Fix embedded 3.5.2 combat event classification and parry answers","message":"Fix embedded 3.5.2 combat event classification and parry answers\n","committed_date":"2026-12-14T16:54:11.000-06:00"},"merged":false,"protected":true,"default":false},
+        \\ {"name":"main","commit":{"id":"cd36802990a7c5e30ee3f678071ae4000d043a63","committed_date":"2026-12-13T09:00:00.000+01:00"},"protected":true,"default":true}]
+    );
+    try std.testing.expectEqual(@as(usize, 2), branches.len);
+    try std.testing.expectEqualStrings("kaysanroomswithparse", branches[0].name);
+    try std.testing.expectEqualStrings("78fc4e1e1c369e54a9ba5ed0cffc8963d435ec64", branches[0].commit);
+    try std.testing.expectEqual(@as(i64, 1797288851), branches[0].time); // 2026-12-14T22:54:11Z
+    try std.testing.expectEqualStrings("cd36802990a7c5e30ee3f678071ae4000d043a63", branches[1].commit);
+    try std.testing.expectError(error.UnexpectedReply, parseBranches(allocator, .gitlab, "{\"message\":\"404 Project Not Found\"}"));
+}
+
+/// A folder `name` in `tmp`, as a ZZZPSTools folder for a record of the local copies.
+fn copiesIn(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []const u8) !*net_mod.Copies {
+    return @import("testing.zig").copiesAt(allocator, try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, name }));
+}
+
+test "a GitLab branch list and files come from the copy, and a missing file is null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const fixtures = @import("testing.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fake: net_mod.Fake = .{ .allocator = allocator, .record_urls = true };
+    _ = try fixtures.addKaysanHistory(allocator, &fake, &fixtures.kaysan_with_parse_steps, &fixtures.kaysan_main_steps);
+    fake.copies = try copiesIn(allocator, &tmp, "root");
+    const network = fake.net();
+    const branches = try listBranches(allocator, std.testing.io, network, kaysanrooms);
+    try std.testing.expectEqual(@as(usize, 2), branches.len);
+    try std.testing.expectEqualStrings("kaysanroomswithparse", branches[0].name);
+    try std.testing.expectEqualStrings(fixtures.kaysan_commit, branches[0].commit);
+    try std.testing.expectEqualStrings("main", branches[1].name);
+    try std.testing.expectEqualStrings(fixtures.kaysan_main_commit, branches[1].commit);
+    try std.testing.expectEqual(catalog.parseTimestamp("2026-12-13T09:00:00.000+01:00").?, branches[1].time);
+    try std.testing.expect(try readFile(allocator, std.testing.io, network, kaysanrooms, fixtures.kaysan_commit, "nope.txt") == null);
+    try std.testing.expect(std.mem.startsWith(u8, (try readFile(allocator, std.testing.io, network, kaysanrooms, fixtures.kaysan_commit, "server/build.zig.zon")).?, ".{"));
+    for (fake.urls.items) |url| try std.testing.expect(std.mem.indexOf(u8, url, "gitlab.com") == null);
+}
+
+test "a catalog check reads Kaysanrooms with at most two git requests and no web request" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const fixtures = @import("testing.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fake: net_mod.Fake = .{ .allocator = a };
+    try fixtures.addKaysanrooms(a, &fake);
+    fake.copies = try copiesIn(a, &tmp, "root");
+    fake.record_urls = true;
+    const fetched = try fetchCatalog(a, io, fake.net(), .{ .entries = &.{} }, &.{ .kaysanrooms, .kaysanrooms_no_voices });
+    try std.testing.expectEqual(@as(usize, 2), fetched.listing.entries.len);
+    try std.testing.expect(fake.ref_lists + fake.pack_fetches <= 2);
+    for (fake.urls.items) |url| try std.testing.expect(std.mem.indexOf(u8, url, "gitlab.com") == null);
+    // Next command, nothing moved: one ls-refs, no fetch, still no web request.
+    fake.copies = try copiesIn(a, &tmp, "root");
+    _ = try fetchCatalog(a, io, fake.net(), .{ .entries = &.{} }, &.{ .kaysanrooms, .kaysanrooms_no_voices });
+    try std.testing.expectEqual(@as(usize, 2), fake.ref_lists);
+    try std.testing.expectEqual(@as(usize, 1), fake.pack_fetches);
+    for (fake.urls.items) |url| try std.testing.expect(std.mem.indexOf(u8, url, "gitlab.com") == null);
+}
+
+test "a Kaysanrooms list from a copy that couldn't be updated is the copy's, and named stale" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const fixtures = @import("testing.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fake: net_mod.Fake = .{ .allocator = a };
+    try fixtures.addKaysanrooms(a, &fake);
+    // Copy made; new command; gitlab.com answers 429.
+    fake.copies = try copiesIn(a, &tmp, "root");
+    const first = try fetchCatalog(a, io, fake.net(), .{ .entries = &.{} }, &.{ .kaysanrooms, .kaysanrooms_no_voices });
+    try std.testing.expectEqual(@as(usize, 0), first.stale.len);
+    fake.copies = try copiesIn(a, &tmp, "root");
+    try fake.failWith("https://gitlab.com/", .{ .status = 429 }, std.math.maxInt(usize));
+    const fetched = try fetchCatalog(a, io, fake.net(), .{ .entries = &.{} }, &.{ .kaysanrooms, .kaysanrooms_no_voices });
+    try std.testing.expectEqual(@as(usize, 0), fetched.missed.len);
+    try std.testing.expectEqual(@as(usize, 2), fetched.stale.len);
+    try std.testing.expectEqual(error.RateLimited, fetched.staleFor(.kaysanrooms).?.err);
+    try std.testing.expectEqual(error.RateLimited, fetched.staleFor(.kaysanrooms_no_voices).?.err);
+    try std.testing.expectEqual(@as(usize, 2), fetched.listing.entries.len);
+    try std.testing.expectEqualStrings(fixtures.kaysan_commit, fetched.listing.entries[0].server.commit);
+    try std.testing.expect(!fetched.none());
+    // No copy and gitlab.com refusing: both Kaysanrooms parts missed (saved parts kept), as today.
+    fake.copies = try copiesIn(a, &tmp, "empty");
+    const saved: catalog.Listing = .{ .entries = &.{fixtures.kaysanEntry(.kaysanrooms)} };
+    const offline = try fetchCatalog(a, io, fake.net(), saved, &.{ .kaysanrooms, .kaysanrooms_no_voices });
+    try std.testing.expectEqual(@as(usize, 2), offline.missed.len);
+    try std.testing.expectEqual(@as(usize, 0), offline.stale.len);
+    try std.testing.expect(offline.none());
+    try std.testing.expectEqual(@as(usize, 1), offline.listing.entries.len);
+    try std.testing.expectEqualStrings(fixtures.kaysan_commit, offline.listing.entries[0].server.commit);
+}
+
+test "Kaysanrooms' list comes from its two branches, each with its own server" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const fixtures = @import("testing.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fake: net_mod.Fake = .{ .allocator = allocator };
+    try fixtures.addKaysanrooms(allocator, &fake);
+    fake.copies = try copiesIn(allocator, &tmp, "root");
+    // A request for today's `dpsv/config.zon` would use one of these up (and fail the read).
+    const never = 1000;
+    for ([_][]const u8{ fixtures.kaysan_commit, fixtures.kaysan_main_commit }) |commit| {
+        try fake.failWith(try fileUrl(allocator, kaysanrooms, commit, "server/dpsv/config.zon"), .{ .status = 404 }, never);
+    }
+
+    const fetched = try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} }, &.{ .kaysanrooms, .kaysanrooms_no_voices });
+    try std.testing.expectEqual(@as(usize, 0), fetched.missed.len);
+    const listing = fetched.listing;
+    try std.testing.expectEqual(@as(usize, 2), listing.entries.len);
+    try std.testing.expectEqual(@as(usize, 2), listing.heads.len);
+
+    const with_voices = listing.entries[0];
+    try std.testing.expectEqual(catalog.Source.kaysanrooms, with_voices.source);
+    try std.testing.expectEqualStrings("kaysanroomswithparse", with_voices.server.branch);
+    try std.testing.expectEqualStrings(fixtures.kaysan_commit, with_voices.server.commit);
+    try std.testing.expectEqualStrings("CNBetaWin3.5.2", with_voices.client_version);
+    try std.testing.expectEqualStrings(with_voices.server.commit, with_voices.patch.commit);
+    try std.testing.expectEqualStrings("kaysanroomswithparse", with_voices.patch.branch);
+    try std.testing.expectEqualStrings("0.16.0", with_voices.server.zig);
+    try std.testing.expectEqualStrings("0.16.0", with_voices.patch.zig);
+    try std.testing.expectEqualStrings("ZenlessZoneZeroBeta.exe", with_voices.exe_name);
+
+    const no_voices = listing.entries[1];
+    try std.testing.expectEqual(catalog.Source.kaysanrooms_no_voices, no_voices.source);
+    try std.testing.expectEqualStrings("main", no_voices.server.branch);
+    try std.testing.expectEqualStrings(fixtures.kaysan_main_commit, no_voices.server.commit);
+    try std.testing.expectEqualStrings(fixtures.kaysan_main_commit, no_voices.patch.commit);
+    try std.testing.expectEqualStrings("main", no_voices.patch.branch);
+    try std.testing.expectEqualStrings("CNBetaWin3.5.2", no_voices.client_version);
+
+    try std.testing.expectEqual(catalog.Source.kaysanrooms, listing.heads[0].source);
+    try std.testing.expectEqualStrings("kaysanroomswithparse", listing.heads[0].branch);
+    try std.testing.expectEqual(catalog.Source.kaysanrooms_no_voices, listing.heads[1].source);
+    try std.testing.expectEqualStrings("main", listing.heads[1].branch);
+
+    // No `dpsv/config.zon` was asked for.
+    for (fake.scripted.items) |scripted| try std.testing.expectEqual(@as(usize, never), scripted.times);
+}
+
+test "a Kaysanrooms config is the one its build.zig names, and a root file is read from the repo's root" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const fixtures = @import("testing.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fake: net_mod.Fake = .{ .allocator = allocator };
+    const ids = try fixtures.addKaysanHistory(allocator, &fake, &.{
+        .{ .kind = .installable_352 },
+        .{ .kind = .installable_351 },
+        .{ .kind = .no_files },
+        .{ .kind = .odd_build },
+        .{ .kind = .blank_build },
+        .{ .kind = .blank_config },
+        .{ .kind = .real_351 },
+    }, &fixtures.kaysan_main_steps);
+    fake.copies = try copiesIn(allocator, &tmp, "root");
+    const head, const v351, const no_files, const odd_build, const blank_build, const blank_config, const real_351 = ids.with_parse[0..7].*;
+    const io = std.testing.io;
+    const config = (try configText(allocator, io, fake.net(), .kaysanrooms, v351)).?;
+    try std.testing.expectEqualStrings("CNBetaWin3.5.1", (try catalog.configVersions(allocator, config))[0]);
+    const pin = (try rootFile(allocator, io, fake.net(), .kaysanrooms, head, "scripts/Install-ClientPatch352.ps1")).?;
+    try std.testing.expect(std.mem.startsWith(u8, pin, "\xEF\xBB\xBF"));
+    try std.testing.expect(try rootFile(allocator, io, fake.net(), .kaysanrooms, head, "nope.txt") == null);
+    // A commit without a build.zig, or with one that names no config, has no config.
+    try std.testing.expect(try configText(allocator, io, fake.net(), .kaysanrooms, no_files) == null);
+    try std.testing.expect(try configText(allocator, io, fake.net(), .kaysanrooms, odd_build) == null);
+    // Both are a definite no; an empty answer isn't.
+    try std.testing.expect(try configRead(allocator, io, fake.net(), .kaysanrooms, no_files) == .missing);
+    try std.testing.expect(try configRead(allocator, io, fake.net(), .kaysanrooms, odd_build) == .missing);
+    try std.testing.expect(try configRead(allocator, io, fake.net(), .kaysanrooms, real_351) == .missing);
+    try std.testing.expect(try configRead(allocator, io, fake.net(), .kaysanrooms, blank_build) == .blank);
+    try std.testing.expect(try configRead(allocator, io, fake.net(), .kaysanrooms, blank_config) == .blank);
+    try std.testing.expect(try configRead(allocator, io, fake.net(), .kaysanrooms, head) == .text);
+    // A commit the copy doesn't have isn't read anywhere else (it was a 404 on the web).
+    try std.testing.expectError(error.NotInCopy, configRead(allocator, io, fake.net(), .kaysanrooms, "0000000000000000000000000000000000000000"));
+}
+
+test "a Kaysanrooms head without its pin script is a head, not a version to install" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const fixtures = @import("testing.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // `kaysanroomswithparse` is at a commit that has its pin script but no logger.
+    var fake: net_mod.Fake = .{ .allocator = allocator };
+    const ids = try fixtures.addKaysanHistory(allocator, &fake, &.{.{ .kind = .no_logger }}, &fixtures.kaysan_main_steps);
+    fake.copies = try copiesIn(allocator, &tmp, "a");
+    const fetched = try fetchCatalog(allocator, std.testing.io, fake.net(), .{ .entries = &.{} }, &.{ .kaysanrooms, .kaysanrooms_no_voices });
+    try std.testing.expectEqual(@as(usize, 0), fetched.missed.len);
+    const listing = fetched.listing;
+    try std.testing.expectEqual(@as(usize, 2), listing.heads.len);
+    try std.testing.expectEqual(catalog.Source.kaysanrooms, listing.heads[0].source);
+    try std.testing.expectEqualStrings(ids.with_parse[0], listing.heads[0].commit);
+    for (listing.entries) |entry| try std.testing.expect(entry.source != .kaysanrooms);
+    try std.testing.expectEqual(@as(usize, 1), listing.entries.len);
+    try std.testing.expectEqual(catalog.Source.kaysanrooms_no_voices, listing.entries[0].source);
+
+    // A blank pin script is no entry either.
+    var blank_fake: net_mod.Fake = .{ .allocator = allocator };
+    _ = try fixtures.addKaysanHistory(allocator, &blank_fake, &.{.{ .kind = .blank_pin }}, &.{});
+    blank_fake.copies = try copiesIn(allocator, &tmp, "b");
+    const blank = try fetchCatalog(allocator, std.testing.io, blank_fake.net(), .{ .entries = &.{} }, &.{.kaysanrooms});
+    try std.testing.expectEqual(@as(usize, 1), blank.listing.heads.len);
+    try std.testing.expectEqual(@as(usize, 0), blank.listing.entries.len);
+
+    // With no copy and gitlab.com failing, the Kaysanrooms part is missed.
+    var failing: net_mod.Fake = .{ .allocator = allocator };
+    try fixtures.addKaysanrooms(allocator, &failing);
+    failing.copies = try copiesIn(allocator, &tmp, "c");
+    try failing.failWith("https://gitlab.com/", .{ .status = 503 }, std.math.maxInt(usize));
+    const failed = try fetchCatalog(allocator, std.testing.io, failing.net(), .{ .entries = &.{} }, &.{.kaysanrooms});
+    try std.testing.expectEqual(@as(usize, 1), failed.missed.len);
 }

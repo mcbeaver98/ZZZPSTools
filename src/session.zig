@@ -38,7 +38,7 @@ pub const Session = struct {
 
     /// Reads the item lists from the installed server's source.
     pub fn init(ctx: Context) !Session {
-        return .{ .ctx = ctx, .lists = try items.load(ctx.allocator, ctx.io, try ctx.layout.serverSource(ctx.allocator, ctx.io, ctx.selection), ctx.names) };
+        return .{ .ctx = ctx, .lists = try items.load(ctx.allocator, ctx.io, try ctx.layout.serverCode(ctx.allocator, ctx.io, ctx.selection), ctx.names) };
     }
 
     /// Runs one rmctl command, printing it first. True when the server took it.

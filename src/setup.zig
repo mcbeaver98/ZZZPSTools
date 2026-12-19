@@ -5,10 +5,12 @@ const std = @import("std");
 const zift = @import("zift");
 const builder = @import("builder.zig");
 const catalog = @import("catalog.zig");
+const clientpin = @import("clientpin.zig");
 const commits = @import("commits.zig");
 const game = @import("game.zig");
 const gamecheck = @import("gamecheck.zig");
 const hosts = @import("hosts.zig");
+const mirror = @import("mirror.zig");
 const layout_mod = @import("layout.zig");
 const livesetup = @import("livesetup.zig");
 const loggersetup = @import("loggersetup.zig");
@@ -16,12 +18,18 @@ const lock = @import("lock.zig");
 const net_mod = @import("net.zig");
 const older = @import("older.zig");
 const players = @import("players.zig");
+const prebuilt = @import("prebuilt.zig");
+const prestart = @import("prestart.zig");
+const python = @import("python.zig");
+const serve = @import("serve.zig");
 const servers = @import("servers.zig");
+const sourcetable = @import("sourcetable.zig");
 const state_mod = @import("state.zig");
 const steps = @import("steps.zig");
 const system_mod = @import("system.zig");
 const toolchain = @import("toolchain.zig");
 const unlock = @import("unlock.zig");
+const voiceimport = @import("voiceimport.zig");
 const words = @import("words.zig");
 const events_mod = @import("events.zig");
 const Events = events_mod.Events;
@@ -67,7 +75,12 @@ pub fn run(ctx: Context) !void {
 
     const listing = try refreshCatalog(ctx, root, &current, null);
     try checkStop();
-    var pick = try pickVersion(ctx, commit_ctx, listing, try pickSource(ctx, current, listing));
+    const source = try pickSource(ctx, current, listing);
+    // Before anything is downloaded or built.
+    if (sourcetable.of(source).needs_python) {
+        _ = try python.find(ctx.allocator, io, ctx.system, ctx.runner, ctx.layout.root) orelse return python.refuseMissing(ctx.events, source);
+    }
+    var pick = try pickVersion(ctx, commit_ctx, listing, source);
     var folder = try pickGame(ctx, current, pick.entry);
     const update = while (true) {
         switch (try checkClient(ctx, commit_ctx, listing, folder, pick.entry, pick.from)) {
@@ -92,13 +105,13 @@ pub fn run(ctx: Context) !void {
     const selection = pick.entry;
     // Asked with the other questions, before the builds; copied after them (live-audio spec 3.1).
     ctx.events.hint(.{ .step = .extras });
-    const live = try livesetup.ask(ctx, current, .{ .folder = folder, .exe_name = selection.exe_name }, true);
+    const live = try livesetup.ask(ctx, current, .{ .folder = folder, .exe_name = selection.exe_name }, selection.source, true);
     // Battle-stats only: the other server writes no battle files for the logger to match.
-    const logger_wanted: loggersetup.Wanted = if (selection.source == .battlestats) try loggersetup.ask(loggerContext(ctx), current, folder, selection.client_version) else .nothing;
+    const logger_wanted: loggersetup.Wanted = if (sourcetable.of(selection.source).logger.keepsPlayerDll()) try loggersetup.ask(loggerContext(ctx), current, folder, selection.client_version) else .nothing;
     ctx.events.hint(.{ .step = .install });
     // Upstream never uses it (gui-design spec 10): `finish` puts the normal thaumiel.dll in, so the
     // logger's copy is made sure of first, before anything changes.
-    const logger_out = selection.source != .battlestats and try loggersetup.keepForUpstream(loggerContext(ctx), current, folder);
+    const logger_out = try loggersetup.makeWay(loggerContext(ctx), current, folder, selection.source);
     // Before anything changes and before the builds: what the .ziff can't do in this game.
     if (update) |files| if (files == .ziffs) try steps.checkAll(stepsContext(ctx), folder, files.ziffs, (try game.unfinishedKind(ctx.io, ctx.events, folder)) != null);
 
@@ -117,7 +130,11 @@ pub fn run(ctx: Context) !void {
     // The question above has already settled what happens to a logger that's gone.
     _ = try finish(ctx, root, &current, selection, built, folder, pick.from == .commit and !catalog.isNewest(listing.heads, selection));
     if (logger_out) loggersetup.sayUpstream(loggerContext(ctx));
-    if (live) |wanted| try livesetup.turnOn(ctx, root, &current, current.game.?, wanted);
+    if (livesetup.importsVoices(current)) {
+        // Kaysanrooms gets the live game's voice files instead of live audio's swap: the beta's own
+        // audio is already back (`settle`), and live audio stays off.
+        try voiceimport.offer(ctx, root, &current, current.game.?, true);
+    } else if (live) |wanted| try livesetup.turnOn(ctx, root, &current, current.game.?, wanted);
     try loggersetup.apply(loggerContext(ctx), root, &current, .{
         .game = current.game.?,
         .game_version = selection.client_version,
@@ -199,21 +216,22 @@ pub const Built = struct {
 /// folder changes.
 pub fn prepare(ctx: Context, current: state_mod.State, selection: catalog.Entry) !Built {
     const folder = try layout_mod.buildFolder(ctx.allocator, selection);
-    const finished = try buildComplete(ctx, try ctx.layout.path(ctx.allocator, &.{ "builds", folder }));
+    const finished = try buildComplete(ctx, try ctx.layout.path(ctx.allocator, &.{ "builds", folder }), selection);
     if (try needsWork(ctx, selection, finished)) try checkSpace(ctx);
     const server_zig = try toolchain.ensure(ctx.allocator, ctx.io, ctx.net, ctx.layout, selection.server.zig, ctx.events);
     const patch_zig = if (finished) "" else try toolchain.ensure(ctx.allocator, ctx.io, ctx.net, ctx.layout, selection.patch.zig, ctx.events);
     try checkStop();
     var archives: std.ArrayList(state_mod.FileHash) = .empty;
     try archives.appendSlice(ctx.allocator, current.source_archives);
-    const server_dir = try fetchSource(ctx, hosts.serverRepo(selection.source), selection.server, &archives);
+    const server_dir = try fetchSource(ctx, hosts.serverRepo(selection.source), sourcetable.of(selection.source).server_folder, selection.server, &archives);
     try checkStop();
     if (finished) {
         ctx.events.say(.info, "Using the finished build in builds\\{s}.", .{folder});
     } else {
-        const patch_dir = try fetchSource(ctx, hosts.patchRepo(selection.source), selection.patch, &archives);
+        const patch_dir = try fetchSource(ctx, hosts.patchRepo(selection.source), sourcetable.of(selection.source).patch_folder, selection.patch, &archives);
         try checkStop();
-        try buildBoth(ctx, folder, server_zig, patch_zig, server_dir, patch_dir);
+        const description = sourcetable.of(selection.source);
+        try buildBoth(ctx, selection, folder, server_zig, patch_zig, try std.fs.path.join(ctx.allocator, &.{ server_dir, description.server_folder }), try std.fs.path.join(ctx.allocator, &.{ patch_dir, description.patch_folder }));
     }
     return .{ .folder = folder, .archives = archives.items };
 }
@@ -228,14 +246,16 @@ pub const Finished = struct { logger_gone: bool };
 /// remielle a kept logger is replaced too: callers make sure of its copy first
 /// (`loggersetup.keepForUpstream`).
 pub fn finish(ctx: Context, root: std.Io.Dir, current: *state_mod.State, selection: catalog.Entry, built: Built, folder: []const u8, picked: bool) !Finished {
+    // Again after a client update, and for `update`: the game must be the one the commit pinned.
+    try checkPinnedGame(ctx, folder, selection);
     ctx.events.hint(.changing);
     ctx.events.say(.info, "Installing the patch into the game folder...", .{});
     const patch_dir = try ctx.layout.path(ctx.allocator, &.{ "builds", built.folder, "patch" });
     // A logger kept in another game folder stays behind there, and Upstream never uses one.
     const same_folder = if (current.game) |known| std.ascii.eqlIgnoreCase(known.folder, folder) else false;
-    const keep = same_folder and selection.source == .battlestats;
-    const installed = game.installPatch(ctx.allocator, ctx.io, patch_dir, folder, if (keep) state_mod.loggerHash(current.*) else null) catch |err| switch (err) {
-        error.PatchFilesMissing => return game.explainAntivirus(ctx.events, folder, ctx.layout.root, null),
+    const keep = same_folder and sourcetable.of(selection.source).logger.keepsPlayerDll();
+    const installed = game.installPatch(ctx.allocator, ctx.io, patch_dir, folder, try sourcetable.gameFiles(ctx.allocator, selection.source, selection.client_version), if (keep) state_mod.loggerHash(current.*) else null) catch |err| switch (err) {
+        error.PatchFilesMissing => return game.explainAntivirusFor(ctx.allocator, ctx.events, folder, ctx.layout.root, selection.source, selection.client_version),
         else => |e| return e,
     };
     current.patch_files = installed.files;
@@ -311,6 +331,12 @@ pub fn refreshCatalog(ctx: Context, root: std.Io.Dir, current: *state_mod.State,
         } else ctx.events.say(.warning, "Can't download the list of versions for {s}, and there's no saved copy yet, so it has no versions to offer right now.", .{missed.source.title()});
         words.reason(ctx.events, missed.err, if (missed.failure) |*failure| failure else null);
     }
+    // A part read from a copy that couldn't be updated is used, said once per repo where it matters.
+    for (fetched.stale) |stale| {
+        if (installed == null or installed == stale.source) {
+            mirror.sayStale(ctx.events, ctx.net, hosts.serverRepo(stale.source));
+        } else ctx.events.note("The list of versions for {s} was read from ZZZPSTools' copy of its repo, which couldn't be updated ({s}).", .{ stale.source.title(), @errorName(stale.err) });
+    }
     current.catalog = fetched.listing.entries;
     current.heads = fetched.listing.heads;
     // The list's time is when the installed server's part was fetched (any part, before setup).
@@ -327,19 +353,19 @@ fn hasPart(listing: catalog.Listing, source: catalog.Source) bool {
     return false;
 }
 
-/// What a window shows under the "Server" question: what both servers do, then one note for each
+/// What a window shows under the "Server" question: what the servers do, then one note for each
 /// choice (each server in `offered`, in its order), whose last sentence is worked out from `listing`.
 pub fn serverNotes(allocator: std.mem.Allocator, listing: catalog.Listing, offered: []const catalog.Source) !events_mod.Notes {
     const choices = try allocator.alloc(?[]const u8, offered.len);
     for (offered, choices) |source, *choice| {
-        const base = switch (source) {
-            .battlestats => "Remielle with battle stats added. After every battle it saves the battle's report and each agent's gear, shows a summary of damage, daze and anomaly, and fills the Battles screen. Works with a combat logger and ZZZ Combat Analytics.",
-            .remielle => "The original Remielle server, by xeondev. It usually gets updates the soonest, but has the most limited feature set: no battle reports, summaries or Battles screen.",
-        };
+        const base = sourcetable.of(source).notes;
         choice.* = try std.fmt.allocPrint(allocator, "{s} {s}", .{ base, try versionsSentence(allocator, listing, source) });
     }
     return .{
-        .question = "Both run the game, and both let you change characters, gear and Shiyu Defense / Deadly Assault while you play. You can switch later in Setup.",
+        .question = if (offered.len == 2)
+            "Both run the game, and both let you change characters, gear and Shiyu Defense / Deadly Assault while you play. You can switch later in Setup."
+        else
+            "Each runs the game and lets you change characters, gear and Shiyu Defense / Deadly Assault while you play. You can switch later in Setup.",
         .choices = choices,
     };
 }
@@ -413,7 +439,11 @@ fn pickVersion(ctx: Context, commit_ctx: commits.Context, listing: catalog.Listi
             ctx.events.say(.failure, "No version of {s} can be installed right now, because none has a matching patch.", .{source.title()});
             return error.Reported;
         }
-        ctx.events.say(.info, "No version of {s} has a matching patch right now. An older commit may still have one.", .{source.title()});
+        if (commits.hasRequirements(source)) {
+            ctx.events.say(.info, "The newest commit of {s} can't be installed by ZZZPSTools yet. An older commit may still work.", .{source.name()});
+        } else {
+            ctx.events.say(.info, "No version of {s} has a matching patch right now. An older commit may still have one.", .{source.title()});
+        }
     }
     try labels.append(ctx.allocator, "An older commit...");
     const index = try ctx.events.prompter.choose("Version", labels.items, 0);
@@ -845,9 +875,10 @@ fn checkClient(ctx: Context, commit_ctx: commits.Context, listing: catalog.Listi
     const installed = try clientVersion(ctx, folder);
     if (std.mem.eql(u8, installed, wanted)) {
         try checkExe(ctx, folder, selection);
+        try checkPinOnline(ctx, folder, installed, selection);
         return .{ .ready = .{ .files = null } };
     }
-    if (catalog.compareVersions(installed, wanted) == .gt) return switch (try olderGame(ctx, folder, installed, wanted, picked, true)) {
+    if (catalog.compareVersions(installed, wanted) == .gt) return switch (try olderGame(ctx, folder, installed, wanted, picked, true, sourcetable.of(selection.source).client_pin == null)) {
         .other_folder => .other_folder,
         .other_pick => .other_pick,
         .anyway => .{ .ready = .{ .files = null } },
@@ -862,33 +893,77 @@ fn checkClient(ctx: Context, commit_ctx: commits.Context, listing: catalog.Listi
     return .{ .ready = .{ .files = files, .entry = asked.stop_at } };
 }
 
+/// The game's pin script for `selection`, relative to its server repo's root; null when its
+/// server pins no GameAssembly.dll.
+fn pinFile(ctx: Context, selection: catalog.Entry) !?[]const u8 {
+    const pattern = sourcetable.of(selection.source).client_pin orelse return null;
+    return try sourcetable.named(ctx.allocator, pattern, selection.client_version);
+}
+
+/// Early, before anything is downloaded: the game's GameAssembly.dll against the pin in
+/// `selection`'s commit, read online. When it can't be read, only the log says so: `finish`
+/// checks again from the downloaded source.
+fn checkPinOnline(ctx: Context, folder: []const u8, installed: []const u8, selection: catalog.Entry) !void {
+    const pin_file = try pinFile(ctx, selection) orelse return;
+    const text = hosts.rootFile(ctx.allocator, ctx.io, ctx.net, selection.source, selection.server.commit, pin_file) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        else => {
+            ctx.events.note("The pin in {s} couldn't be downloaded ({s}), so it's checked once the source is downloaded.", .{ pin_file, @errorName(err) });
+            return;
+        },
+    };
+    const found = try clientpin.problem(ctx.allocator, ctx.io, folder, installed, selection.client_version, text) orelse return;
+    return clientpin.refuse(ctx.events, selection.source, selection.client_version, folder, selection.server.commit, pin_file, found);
+}
+
+/// For a server that pins the game's GameAssembly.dll: the game in `folder` against the pin in
+/// `selection`'s downloaded source, before its patch goes in (`finish`, `rollback`).
+pub fn checkPinnedGame(ctx: Context, folder: []const u8, selection: catalog.Entry) !void {
+    if (sourcetable.of(selection.source).client_pin == null) return;
+    const source = try ctx.layout.serverSource(ctx.allocator, ctx.io, selection);
+    const installed = try clientVersion(ctx, folder);
+    return clientpin.checkGame(ctx.allocator, ctx.io, ctx.events, source, folder, installed, selection);
+}
+
 pub const OlderGame = enum { other_folder, other_pick, anyway };
 
 /// Says the game in `folder` (`installed`) is newer than `wanted` and asks what now. Without
-/// `folder_choice` (update) there's no "Pick a game folder". Cancel is error.Aborted.
-pub fn olderGame(ctx: Context, folder: []const u8, installed: []const u8, wanted: []const u8, picked: Picked, folder_choice: bool) !OlderGame {
+/// `folder_choice` (update) there's no "Pick a game folder", and without `anyway` (a server that
+/// pins the game's GameAssembly.dll) no "Install it anyway". Cancel is error.Aborted.
+pub fn olderGame(ctx: Context, folder: []const u8, installed: []const u8, wanted: []const u8, picked: Picked, folder_choice: bool, anyway: bool) !OlderGame {
     switch (picked) {
         .commit => ctx.events.say(.warning, "That commit is for {s}, but the game in {s} is {s}.", .{ wanted, folder, installed }),
         .version => ctx.events.say(.warning, "This version is for {s}, but the game in {s} is {s}.", .{ wanted, folder, installed }),
     }
     ctx.events.say(.info, "A game can't be taken back to an older version, and a {s} game can't connect to a server made for {s}.", .{ catalog.numberPart(installed), catalog.numberPart(wanted) });
+    // The choices and what each means, side by side, so a missing row moves none of the others.
+    const Meaning = enum { other_folder, other_pick, anyway, cancel };
     var choices: std.ArrayList([]const u8) = .empty;
-    if (folder_choice) try choices.append(ctx.allocator, try std.fmt.allocPrint(ctx.allocator, "Pick a game folder that has {s}", .{wanted}));
+    var meanings: std.ArrayList(Meaning) = .empty;
+    if (folder_choice) {
+        try choices.append(ctx.allocator, try std.fmt.allocPrint(ctx.allocator, "Pick a game folder that has {s}", .{wanted}));
+        try meanings.append(ctx.allocator, .other_folder);
+    }
     try choices.append(ctx.allocator, switch (picked) {
         .commit => "Pick another commit",
         .version => "Pick another version",
     });
-    try choices.append(ctx.allocator, "Install it anyway (the game most likely won't connect)");
+    try meanings.append(ctx.allocator, .other_pick);
+    if (anyway) {
+        try choices.append(ctx.allocator, "Install it anyway (the game most likely won't connect)");
+        try meanings.append(ctx.allocator, .anyway);
+    }
     try choices.append(ctx.allocator, if (folder_choice) "Cancel setup" else "Cancel");
-    const offset: usize = if (folder_choice) 0 else 1;
-    switch (try ctx.events.prompter.choose("What now?", choices.items, 0) + offset) {
-        0 => return .other_folder,
-        1 => return .other_pick,
-        2 => {
+    try meanings.append(ctx.allocator, .cancel);
+    const picked_index = try ctx.events.prompter.choose("What now?", choices.items, 0);
+    switch (meanings.items[@min(picked_index, meanings.items.len - 1)]) {
+        .other_folder => return .other_folder,
+        .other_pick => return .other_pick,
+        .anyway => {
             ctx.events.say(.warning, "Installing it anyway. The game most likely won't connect until the game and the server are the same version.", .{});
             return .anyway;
         },
-        else => return error.Aborted,
+        .cancel => return error.Aborted,
     }
 }
 
@@ -1473,7 +1548,7 @@ pub fn backupSaves(ctx: Context, root: std.Io.Dir) !void {
 fn needsWork(ctx: Context, selection: catalog.Entry, finished: bool) !bool {
     if (!finished) return true;
     _ = std.Io.Dir.cwd().statFile(ctx.io, try ctx.layout.zigExe(ctx.allocator, selection.server.zig), .{}) catch return true;
-    return try ctx.layout.foundSource(ctx.allocator, ctx.io, hosts.serverRepo(selection.source).name, selection.server.branch, selection.server.commit) == null;
+    return try ctx.layout.foundSource(ctx.allocator, ctx.io, hosts.serverRepo(selection.source).name, sourcetable.of(selection.source).server_folder, selection.server.branch, selection.server.commit) == null;
 }
 
 fn checkSpace(ctx: Context) !void {
@@ -1493,10 +1568,10 @@ fn checkSpace(ctx: Context) !void {
 /// any branch's name (`Layout.foundSource`), else `sources/<folder>/` unpacked from a
 /// `<folder>.zip` kept from before while it has the SHA-256 recorded for it, otherwise fetched
 /// with git, which records nothing (spec: git sources). A `.zip` that doesn't match is dropped.
-fn fetchSource(ctx: Context, repo: hosts.Repo, part: catalog.Part, archives: *std.ArrayList(state_mod.FileHash)) ![]const u8 {
+fn fetchSource(ctx: Context, repo: hosts.Repo, folder: []const u8, part: catalog.Part, archives: *std.ArrayList(state_mod.FileHash)) ![]const u8 {
     const io = ctx.io;
     const cwd = std.Io.Dir.cwd();
-    if (try ctx.layout.foundSource(ctx.allocator, io, repo.name, part.branch, part.commit)) |found| return found;
+    if (try ctx.layout.foundSource(ctx.allocator, io, repo.name, folder, part.branch, part.commit)) |found| return found;
     const name = try layout_mod.sourceFolder(ctx.allocator, repo.name, part.branch, part.commit);
     const dir = try ctx.layout.path(ctx.allocator, &.{ "sources", name });
     const zip = try std.fmt.allocPrint(ctx.allocator, "{s}.zip", .{dir});
@@ -1520,24 +1595,9 @@ fn fetchSource(ctx: Context, repo: hosts.Repo, part: catalog.Part, archives: *st
         if (recorded) |index| _ = archives.orderedRemove(index);
         // Such as the sign-in page git.xeondev.com sent instead of an archive.
         cwd.deleteFile(io, zip) catch {};
-        ctx.events.say(.info, "Downloading the {s} source ({s}, commit {s})...", .{ repo.name, part.branch, short });
-        var unwritten: []const u8 = "";
-        ctx.net.fetchGit(ctx.allocator, io, .{
-            .repo_url = try hosts.gitUrl(ctx.allocator, repo),
-            .commit = part.commit,
-            .dest = dir,
-            .events = ctx.events,
-            .label = name,
-            .unwritten = &unwritten,
-        }) catch |err| switch (err) {
-            error.SourceFileNotWritten => {
-                ctx.events.say(.failure, "Couldn't write the {s} source into sources\\{s}: {s} couldn't be created. Antivirus software may have blocked it. Check its quarantine or protection history, then try again.", .{ repo.name, name, unwritten });
-                return error.Reported;
-            },
-            else => |e| return e,
-        };
+        if (!try unpackFromCopy(ctx, repo, dir, name, part)) try downloadSource(ctx, repo, dir, name, part);
     }
-    _ = cwd.statFile(io, try std.fs.path.join(ctx.allocator, &.{ dir, "build.zig" }), .{}) catch {
+    _ = cwd.statFile(io, try std.fs.path.join(ctx.allocator, &.{ dir, folder, "build.zig" }), .{}) catch {
         cwd.deleteTree(io, dir) catch {};
         ctx.events.say(.failure, "The {s} source ({s}, commit {s}) has no build.zig, so ZZZPSTools can't build it. Pick another version or commit.", .{ repo.name, part.branch, short });
         return error.Reported;
@@ -1545,11 +1605,86 @@ fn fetchSource(ctx: Context, repo: hosts.Repo, part: catalog.Part, archives: *st
     return dir;
 }
 
+/// For a GitLab repo, checks `part.commit` out of ZZZPSTools' local copy into `dir` (`sources\<name>`)
+/// and returns true. False, with a log note, when there's no copy, it fails, or it lacks the commit:
+/// the source is then fetched with git as for any other repo.
+fn unpackFromCopy(ctx: Context, repo: hosts.Repo, dir: []const u8, name: []const u8, part: catalog.Part) !bool {
+    if (repo.host != .gitlab) return false;
+    const short = part.commit[0..@min(12, part.commit.len)];
+    const copy = hosts.copyOf(ctx.allocator, ctx.io, ctx.net, repo) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled, error.Interrupted => return err,
+        else => {
+            ctx.events.note("No copy of {s} to unpack commit {s} from ({s}), so it's fetched with git.", .{ repo.name, short, @errorName(err) });
+            return false;
+        },
+    };
+    const has = copy.has(part.commit) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        else => {
+            ctx.events.note("The copy of {s} couldn't be read ({s}), so commit {s} is fetched with git.", .{ repo.name, @errorName(err), short });
+            return false;
+        },
+    };
+    if (!has) {
+        ctx.events.note("The copy of {s} doesn't have commit {s}, so it's fetched with git.", .{ repo.name, short });
+        return false;
+    }
+    ctx.events.say(.info, "Unpacking the {s} source ({s}, commit {s}) from ZZZPSTools' copy of its repo...", .{ repo.name, part.branch, short });
+    var unwritten: []const u8 = "";
+    copy.checkout(part.commit, dir, &unwritten) catch |err| switch (err) {
+        error.SourceFileNotWritten => {
+            ctx.events.say(.failure, "Couldn't write the {s} source into sources\\{s}: {s} couldn't be created. Antivirus software may have blocked it. Check its quarantine or protection history, then try again.", .{ repo.name, name, unwritten });
+            return error.Reported;
+        },
+        error.OutOfMemory, error.Canceled => return err,
+        else => {
+            ctx.events.note("Commit {s} of {s} couldn't be unpacked from its copy ({s}), so it's fetched with git.", .{ short, repo.name, @errorName(err) });
+            std.Io.Dir.cwd().deleteTree(ctx.io, dir) catch {};
+            return false;
+        },
+    };
+    return true;
+}
+
+/// Fetches `part.commit` of `repo` with git into `dir` (`sources\<name>`).
+fn downloadSource(ctx: Context, repo: hosts.Repo, dir: []const u8, name: []const u8, part: catalog.Part) !void {
+    const io = ctx.io;
+    const short = part.commit[0..@min(12, part.commit.len)];
+    ctx.events.say(.info, "Downloading the {s} source ({s}, commit {s})...", .{ repo.name, part.branch, short });
+    var unwritten: []const u8 = "";
+    ctx.net.fetchGit(ctx.allocator, io, .{
+        .repo_url = try hosts.gitUrl(ctx.allocator, repo),
+        .commit = part.commit,
+        .dest = dir,
+        .events = ctx.events,
+        .label = name,
+        .unwritten = &unwritten,
+    }) catch |err| switch (err) {
+        error.SourceFileNotWritten => {
+            ctx.events.say(.failure, "Couldn't write the {s} source into sources\\{s}: {s} couldn't be created. Antivirus software may have blocked it. Check its quarantine or protection history, then try again.", .{ repo.name, name, unwritten });
+            return error.Reported;
+        },
+        else => |e| return e,
+    };
+}
+
 /// Builds the server and the patch into `builds/<folder>/`, replacing whatever an unfinished build left.
-fn buildBoth(ctx: Context, folder: []const u8, server_zig: []const u8, patch_zig: []const u8, server_dir: []const u8, patch_dir: []const u8) !void {
+fn buildBoth(ctx: Context, selection: catalog.Entry, folder: []const u8, server_zig: []const u8, patch_zig: []const u8, server_dir: []const u8, patch_dir: []const u8) !void {
     const io = ctx.io;
     const cwd = std.Io.Dir.cwd();
     const build_dir = try ctx.layout.path(ctx.allocator, &.{ "builds", folder });
+    // A prebuilt program in the patch's repo is checked against its own list before anything is built.
+    var prebuilt_path: ?[]const u8 = null;
+    if (sourcetable.of(selection.source).prebuilt) |spec| {
+        switch (try prebuilt.check(ctx.allocator, io, patch_dir, spec, selection.client_version)) {
+            .ok => |path| prebuilt_path = path,
+            .mismatch => |why| {
+                ctx.events.say(.failure, "The logger file in this {s} commit doesn't match its own list ({s}), so nothing was built or changed.", .{ selection.source.name(), prebuilt.reason(why) });
+                ctx.events.say(.info, "Pick another commit, or try again after the server's author fixes it.", .{});
+                return error.Reported;
+            },
+        }
+    }
     try cwd.deleteTree(io, build_dir);
     try cwd.createDirPath(io, build_dir);
     const log_path = try std.fs.path.join(ctx.allocator, &.{ build_dir, "build.log" });
@@ -1567,6 +1702,7 @@ fn buildBoth(ctx: Context, folder: []const u8, server_zig: []const u8, patch_zig
         var missing: []const u8 = "";
         builder.build(ctx.allocator, io, ctx.runner, .{
             .kind = job[0],
+            .step = try sourcetable.buildFor(ctx.allocator, selection.source, job[0], selection.client_version),
             .zig_exe = job[1],
             .zig_cache = zig_cache,
             .source_dir = job[2],
@@ -1580,15 +1716,26 @@ fn buildBoth(ctx: Context, folder: []const u8, server_zig: []const u8, patch_zig
             else => |e| return e,
         };
     }
+    if (prebuilt_path) |from| {
+        const file = try sourcetable.named(ctx.allocator, sourcetable.of(selection.source).prebuilt.?.file, selection.client_version);
+        cwd.copyFile(from, cwd, try std.fs.path.join(ctx.allocator, &.{ build_dir, "patch", file }), io, .{}) catch |err| {
+            cwd.deleteTree(io, build_dir) catch {};
+            return err;
+        };
+    }
 }
 
-/// Whether `build_dir` holds every program both builds make.
-pub fn buildComplete(ctx: Context, build_dir: []const u8) !bool {
+/// Whether `build_dir` holds every program both of `selection`'s builds make, and the prebuilt one the patch ships.
+pub fn buildComplete(ctx: Context, build_dir: []const u8, selection: catalog.Entry) !bool {
     for ([_]builder.Kind{ .server, .patch }) |kind| {
-        for (builder.outputs(kind)) |name| {
+        for ((try sourcetable.buildFor(ctx.allocator, selection.source, kind, selection.client_version)).outputs) |name| {
             const path = try std.fs.path.join(ctx.allocator, &.{ build_dir, @tagName(kind), name });
             _ = std.Io.Dir.cwd().statFile(ctx.io, path, .{}) catch return false;
         }
+    }
+    if (sourcetable.of(selection.source).prebuilt) |spec| {
+        const file = try sourcetable.named(ctx.allocator, spec.file, selection.client_version);
+        _ = std.Io.Dir.cwd().statFile(ctx.io, try std.fs.path.join(ctx.allocator, &.{ build_dir, "patch", file }), .{}) catch return false;
     }
     return true;
 }
@@ -1699,7 +1846,7 @@ pub const World = struct {
     free_space: *const fn (std.Io, []const u8) anyerror!?u64 = plentyOfSpace,
     now: i64 = 1790622917,
     /// Both servers, as Setup offers them once Upstream is back; `&catalog.offered` for what ships.
-    offered: []const catalog.Source = &hosts.sources,
+    offered: []const catalog.Source = &testing.two_servers,
 
     /// A ZZZPSTools folder with nothing installed, the pretend source repos and downloads,
     /// and room for game folders next to it. Also used by `update`'s and the other commands' tests.
@@ -1713,6 +1860,8 @@ pub const World = struct {
         try self.tmp.dir.createDirPath(io, "scratch");
         try testing.addRemote(allocator, &self.fake);
         try testing.addDownloads(allocator, io, &self.fake, try self.at("scratch"));
+        // The local git copies are kept in the ZZZPSTools folder.
+        self.fake.copies = try testing.copiesAt(allocator, self.root);
         return self;
     }
 
@@ -1777,6 +1926,45 @@ pub const World = struct {
         return true;
     }
 };
+
+test "a build folder is complete only with its own server's programs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const world = try World.init(arena.allocator());
+    defer world.deinit();
+    var recorder: Recorder = .init(arena.allocator(), &.{});
+    const ctx = world.context(&recorder);
+    const io = std.testing.io;
+    const dir = try world.at("build");
+    for ([_][]const u8{ "server", "patch" }) |part| try world.tmp.dir.createDirPath(io, try std.fmt.allocPrint(arena.allocator(), "build/{s}", .{part}));
+    for ([_][]const u8{ "server/remielle-dpsv.exe", "server/remielle-sdksv.exe", "server/remielle-gamesv.exe", "patch/remielle.exe" }) |file| {
+        try world.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena.allocator(), "build/{s}", .{file}), .data = "x" });
+    }
+    try std.testing.expect(!try buildComplete(ctx, dir, state_mod.sample_entry));
+    try world.tmp.dir.writeFile(io, .{ .sub_path = "build/patch/thaumiel.dll", .data = "x" });
+    try std.testing.expect(try buildComplete(ctx, dir, state_mod.sample_entry));
+}
+
+test "a finished build is checked with the names of its own version" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const world = try World.init(arena.allocator());
+    defer world.deinit();
+    var recorder: Recorder = .init(arena.allocator(), &.{});
+    const ctx = world.context(&recorder);
+    const io = std.testing.io;
+    const dir = try world.at("build");
+    for ([_][]const u8{ "server", "patch" }) |part| try world.tmp.dir.createDirPath(io, try std.fmt.allocPrint(arena.allocator(), "build/{s}", .{part}));
+    for ([_][]const u8{ "server/remielle-dpsv.exe", "server/remielle-sdksv.exe", "server/remielle-gamesv.exe", "patch/kaysan.exe", "patch/kaysan_base_352.dll", "patch/kaysan_ui_352.dll" }) |file| {
+        try world.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena.allocator(), "build/{s}", .{file}), .data = "x" });
+    }
+    var entry = state_mod.sample_entry;
+    entry.source = .kaysanrooms;
+    entry.client_version = "CNBetaWin3.5.2";
+    try std.testing.expect(try buildComplete(ctx, dir, entry));
+    try world.tmp.dir.rename("build/patch/kaysan_base_352.dll", world.tmp.dir, "build/patch/kaysan_base_351.dll", io);
+    try std.testing.expect(!try buildComplete(ctx, dir, entry));
+}
 
 test "setup installs battle-stats into a game folder that needs one .ziff" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -2371,7 +2559,7 @@ test "with only Battle-stats offered, setup doesn't ask Server and says why" {
     const allocator = arena.allocator();
     const world = try World.init(allocator);
     defer world.deinit();
-    world.offered = &catalog.offered;
+    world.offered = &.{.battlestats};
     try world.fake.failWith("https://git.xeondev.com/", .{ .status = 403 }, 1000);
     const game_path = try world.at("game");
     try testing.writeGame(allocator, std.testing.io, game_path, "CNBetaWin3.3.4");
@@ -2407,7 +2595,7 @@ test "an install on Upstream that sets up again moves to Battle-stats without be
     try world.setup(&upstream);
     try std.testing.expectEqual(catalog.Source.remielle, (try world.state()).active.?.selection.source);
 
-    world.offered = &catalog.offered;
+    world.offered = &.{.battlestats};
     // Version, keep the current game folder, no live audio, no combat logger.
     var again: Recorder = .init(allocator, &.{ .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = false }, .{ .yes_no = false } });
     try world.setup(&again);
@@ -2427,13 +2615,13 @@ test "the server notes follow the versions the list really has" {
         testEntry(.remielle, "CNBetaWin3.4.2", "0.1.x"),
         testEntry(.remielle, "OSWin3.4.0", "0.1.x-3.4.0"),
         testEntry(.remielle, "CNWin3.4.0", "prod"),
-    } }, &hosts.sources);
+    } }, &testing.two_servers);
     try std.testing.expectEqualStrings("Both run the game, and both let you change characters, gear and Shiyu Defense / Deadly Assault while you play. You can switch later in Setup.", mixed.question.?);
     try std.testing.expectEqual(@as(usize, 2), mixed.choices.len);
     try std.testing.expectEqualStrings(battlestats_base ++ " One version: the newest CN Beta.", mixed.choices[0].?);
     try std.testing.expectEqualStrings(upstream_base ++ " More versions to choose from, including Live (prod), which emulates the currently available live version of ZZZ.", mixed.choices[1].?);
 
-    const upstream_only = try serverNotes(allocator, .{ .entries = &.{testEntry(.remielle, "CNBetaWin3.4.2", "0.1.x")} }, &hosts.sources);
+    const upstream_only = try serverNotes(allocator, .{ .entries = &.{testEntry(.remielle, "CNBetaWin3.4.2", "0.1.x")} }, &testing.two_servers);
     try std.testing.expectEqualStrings(battlestats_base ++ " No version has a matching patch right now.", upstream_only.choices[0].?);
     try std.testing.expectEqualStrings(upstream_base ++ " One version: the newest CN Beta.", upstream_only.choices[1].?);
 
@@ -2441,11 +2629,11 @@ test "the server notes follow the versions the list really has" {
         testEntry(.battlestats, "CNWin3.4.0", "prod"),
         testEntry(.remielle, "OSWin3.4.0", "0.1.x"),
         testEntry(.remielle, "OSWin3.3.0", "0.1.x-3.3.0"),
-    } }, &hosts.sources);
+    } }, &testing.two_servers);
     try std.testing.expectEqualStrings(battlestats_base ++ " One version: Live (prod), which emulates the currently available live version of ZZZ.", others.choices[0].?);
     try std.testing.expectEqualStrings(upstream_base ++ " More versions to choose from.", others.choices[1].?);
 
-    const odd = try serverNotes(allocator, .{ .entries = &.{testEntry(.battlestats, "OSWin3.4.0", "0.1.x")} }, &hosts.sources);
+    const odd = try serverNotes(allocator, .{ .entries = &.{testEntry(.battlestats, "OSWin3.4.0", "0.1.x")} }, &testing.two_servers);
     try std.testing.expectEqualStrings(battlestats_base ++ " One version: OSWin3.4.0.", odd.choices[0].?);
 }
 
@@ -2763,7 +2951,7 @@ test "a source folder with a leftover .git isn't taken as finished" {
     try world.tmp.dir.writeFile(io, .{ .sub_path = "ZZZPSTools/sources/thaumiel-master-444444444444/build.zig", .data = "// cut short" });
     var archives: std.ArrayList(state_mod.FileHash) = .empty;
     var recorder: Recorder = .init(allocator, &.{});
-    _ = try fetchSource(world.context(&recorder), hosts.thaumiel, pretend_patch, &archives);
+    _ = try fetchSource(world.context(&recorder), hosts.thaumiel, "", pretend_patch, &archives);
     try std.testing.expect(recorder.saw("info: Downloading the thaumiel source (master, commit 444444444444)..."));
     try std.testing.expect(!world.exists("ZZZPSTools/sources/thaumiel-master-444444444444/.git"));
     try std.testing.expectEqualStrings("// build", try world.tmp.dir.readFileAlloc(io, "ZZZPSTools/sources/thaumiel-master-444444444444/build.zig", allocator, .limited(64)));
@@ -2811,7 +2999,7 @@ test "a kept source .zip is still used, with nothing fetched" {
     try archives.append(allocator, .{ .name = "thaumiel-master-444444444444", .sha256 = try allocator.dupe(u8, &try net_mod.sha256File(io, zip)) });
     var recorder: Recorder = .init(allocator, &.{});
     const before = world.fake.requests;
-    _ = try fetchSource(world.context(&recorder), hosts.thaumiel, pretend_patch, &archives);
+    _ = try fetchSource(world.context(&recorder), hosts.thaumiel, "", pretend_patch, &archives);
     try std.testing.expectEqual(before, world.fake.requests);
     try std.testing.expectEqualStrings("// kept", try world.tmp.dir.readFileAlloc(io, "ZZZPSTools/sources/thaumiel-master-444444444444/build.zig", allocator, .limited(64)));
     try std.testing.expectEqual(@as(usize, 1), archives.items.len);
@@ -2832,7 +3020,7 @@ test "a stale source .zip is dropped and the source is fetched with git" {
         var archives: std.ArrayList(state_mod.FileHash) = .empty;
         if (recorded) try archives.append(allocator, .{ .name = "thaumiel-master-444444444444", .sha256 = &@as([64]u8, @splat('0')) });
         var recorder: Recorder = .init(allocator, &.{});
-        _ = try fetchSource(world.context(&recorder), hosts.thaumiel, pretend_patch, &archives);
+        _ = try fetchSource(world.context(&recorder), hosts.thaumiel, "", pretend_patch, &archives);
         try std.testing.expect(recorder.saw("info: Downloading the thaumiel source (master, commit 444444444444)..."));
         try std.testing.expect(world.exists("ZZZPSTools/sources/thaumiel-master-444444444444/build.zig"));
         try std.testing.expect(!world.exists("ZZZPSTools/sources/thaumiel-master-444444444444.zip"));
@@ -2855,7 +3043,7 @@ test "a git fetch that fails leaves no source folder, and says why" {
         try world.fake.failWith(try hosts.gitUrl(allocator, hosts.thaumiel), .{ .err = case.outcome }, std.math.maxInt(usize));
         var recorder: Recorder = .init(allocator, &.{});
         var archives: std.ArrayList(state_mod.FileHash) = .empty;
-        try std.testing.expectError(case.err, fetchSource(world.context(&recorder), hosts.thaumiel, pretend_patch, &archives));
+        try std.testing.expectError(case.err, fetchSource(world.context(&recorder), hosts.thaumiel, "", pretend_patch, &archives));
         try std.testing.expect(!world.exists("ZZZPSTools/sources/thaumiel-master-444444444444"));
         words.explain(recorder.events(), case.err, world.fake.net().lastFailure());
         try std.testing.expect(recorder.saw(case.words));
@@ -2871,7 +3059,7 @@ test "a fetched source without build.zig is refused in plain words" {
     try world.fake.putRepo(try hosts.gitUrl(allocator, hosts.thaumiel), testing.patch_commit, &.{.{ .path = "README.md", .data = "# not a source" }});
     var recorder: Recorder = .init(allocator, &.{});
     var archives: std.ArrayList(state_mod.FileHash) = .empty;
-    try std.testing.expectError(error.Reported, fetchSource(world.context(&recorder), hosts.thaumiel, pretend_patch, &archives));
+    try std.testing.expectError(error.Reported, fetchSource(world.context(&recorder), hosts.thaumiel, "", pretend_patch, &archives));
     try std.testing.expect(recorder.saw("failure: The thaumiel source (master, commit 444444444444) has no build.zig, so ZZZPSTools can't build it. Pick another version or commit."));
     try std.testing.expect(!world.exists("ZZZPSTools/sources/thaumiel-master-444444444444"));
 }
@@ -2892,7 +3080,7 @@ test "a source file that can't be written is named" {
     var ctx = world.context(&recorder);
     ctx.net.gitFn = unwritable;
     var archives: std.ArrayList(state_mod.FileHash) = .empty;
-    try std.testing.expectError(error.Reported, fetchSource(ctx, hosts.thaumiel, pretend_patch, &archives));
+    try std.testing.expectError(error.Reported, fetchSource(ctx, hosts.thaumiel, "", pretend_patch, &archives));
     try std.testing.expect(recorder.saw("failure: Couldn't write the thaumiel source into sources\\thaumiel-master-444444444444: src/main.zig couldn't be created. Antivirus software may have blocked it. Check its quarantine or protection history, then try again."));
 }
 
@@ -3836,7 +4024,7 @@ test "setup switching to Upstream puts the normal thaumiel.dll in, and keeps a c
     try std.testing.expect(!saved.combat_logger);
     const dll = try std.fs.path.join(allocator, &.{ game_path, "thaumiel.dll" });
     try std.testing.expect(!std.mem.eql(u8, bytes, try std.Io.Dir.cwd().readFileAlloc(io, dll, allocator, .limited(1 << 20))));
-    try std.testing.expectEqual(@as(?game.PatchProblem, null), try game.checkPatch(allocator, io, game_path, saved.patch_files));
+    try std.testing.expectEqual(@as(?game.PatchProblem, null), try game.checkPatch(allocator, io, game_path, sourcetable.of(saved.active.?.selection.source).game_files, saved.patch_files));
     try std.testing.expectEqualSlices(u8, bytes, try std.Io.Dir.cwd().readFileAlloc(io, try world.at("ZZZPSTools/logger/thaumiel.dll"), allocator, .limited(1 << 20)));
 }
 
@@ -4191,6 +4379,144 @@ test "upstream Remielle isn't asked about the logger" {
     try world.setup(&recorder);
     try std.testing.expect(recorder.finished());
     try std.testing.expect(!recorder.asked("Do you have a combat logger"));
+}
+
+/// Kaysanrooms CNBetaWin3.5.2 at its pretend head, as the catalog would make it.
+fn kaysan352Entry() catalog.Entry {
+    const part: catalog.Part = .{ .branch = "kaysanroomswithparse", .commit = testing.kaysan_commit, .zig = "0.16.0" };
+    return .{ .source = .kaysanrooms, .client_version = "CNBetaWin3.5.2", .server = part, .patch = part, .exe_name = "ZenlessZoneZeroBeta.exe" };
+}
+
+/// A world that can build Kaysanrooms 3.5.2.
+fn kaysanWorld(allocator: std.mem.Allocator) !*World {
+    const world = try World.init(allocator);
+    try testing.addKaysanrooms(allocator, &world.fake);
+    world.builds.version = "CNBetaWin3.5.2";
+    return world;
+}
+
+test "a Kaysanrooms build ends with its checked logger DLL" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    var recorder: Recorder = .init(allocator, &.{});
+    const ctx = world.context(&recorder);
+    const built = try prepare(ctx, .{}, kaysan352Entry());
+    const dll = try std.fmt.allocPrint(allocator, "ZZZPSTools/builds/{s}/patch/kaysan_ui_352.dll", .{built.folder});
+    try std.testing.expect(world.exists(dll));
+    const text = try world.tmp.dir.readFileAlloc(std.testing.io, dll, allocator, .limited(1024));
+    try std.testing.expectEqualStrings("pretend logger 352", text);
+    try std.testing.expect(world.exists("ZZZPSTools/sources/kaysanrooms-kaysanroomswithparse-" ++ testing.kaysan_commit[0..12] ++ "/server/build.zig"));
+    try std.testing.expectEqual(@as(usize, 2), world.builds.runs);
+}
+
+/// `kaysan352Entry` at another commit of `kaysanroomswithparse`.
+fn kaysanEntryAt(commit: []const u8) catalog.Entry {
+    var entry = kaysan352Entry();
+    entry.server.commit = commit;
+    entry.patch.commit = commit;
+    return entry;
+}
+
+test "a logger DLL that doesn't match stops before anything is built" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.init(allocator);
+    defer world.deinit();
+    const ids = try testing.addKaysanHistory(allocator, &world.fake, &.{.{ .kind = .logger_mismatch }}, &.{});
+    world.builds.version = "CNBetaWin3.5.2";
+    var recorder: Recorder = .init(allocator, &.{});
+    const ctx = world.context(&recorder);
+    try std.testing.expectError(error.Reported, prepare(ctx, .{}, kaysanEntryAt(ids.with_parse[0])));
+    try std.testing.expectEqual(@as(usize, 0), world.builds.runs);
+    try std.testing.expect(recorder.saw("failure: The logger file in this Kaysanrooms commit doesn't match its own list (its SHA-256 differs), so nothing was built or changed.\n"));
+    try std.testing.expect(recorder.saw("info: Pick another commit, or try again after the server's author fixes it.\n"));
+}
+
+test "a Kaysanrooms source is unpacked from the copy, with no other git request" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    var recorder: Recorder = .init(allocator, &.{});
+    const ctx = world.context(&recorder);
+    const built = try prepare(ctx, .{}, kaysan352Entry());
+    try std.testing.expect(world.exists("ZZZPSTools/sources/kaysanrooms-kaysanroomswithparse-" ++ testing.kaysan_commit[0..12] ++ "/server/build.zig"));
+    try std.testing.expect(recorder.saw("info: Unpacking the kaysanrooms source (kaysanroomswithparse, commit " ++ testing.kaysan_commit[0..12] ++ ") from ZZZPSTools' copy of its repo...\n"));
+    try std.testing.expect(!recorder.saw("Downloading the kaysanrooms source"));
+    try std.testing.expectEqual(@as(usize, 0), world.fake.repo_fetches);
+    try std.testing.expect(world.exists(try std.fmt.allocPrint(allocator, "ZZZPSTools/builds/{s}/patch/kaysan_ui_352.dll", .{built.folder})));
+}
+
+test "a Kaysanrooms commit the copy doesn't have is fetched with git as before" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    // A commit only the git fetch has, with a 3.5.2 head's files.
+    const url = try hosts.gitUrl(allocator, hosts.kaysanrooms);
+    const unknown = "dddddddddddddddddddddddddddddddddddddddd";
+    try world.fake.putRepo(url, unknown, try testing.kaysanKindFiles(allocator, .installable_352));
+    var recorder: Recorder = .init(allocator, &.{});
+    const ctx = world.context(&recorder);
+    _ = try prepare(ctx, .{}, kaysanEntryAt(unknown));
+    try std.testing.expectEqual(@as(usize, 1), world.fake.repo_fetches);
+    try std.testing.expect(recorder.saw("info: Downloading the kaysanrooms source (kaysanroomswithparse, commit dddddddddddd)...\n"));
+    try std.testing.expect(!recorder.saw("from ZZZPSTools' copy of its repo"));
+    try std.testing.expect(world.exists("ZZZPSTools/sources/kaysanrooms-kaysanroomswithparse-dddddddddddd/server/build.zig"));
+}
+
+test "Setup says once that Kaysanrooms' newest commits may be missing when its copy can't be updated" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    world.offered = &catalog.offered;
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    var current: state_mod.State = .{};
+    // The copy is made, then a new command finds gitlab.com refusing.
+    var first: Recorder = .init(allocator, &.{});
+    _ = try refreshCatalog(world.context(&first), root, &current, null);
+    try std.testing.expect(!first.saw("newest commits may be missing"));
+    world.fake.copies = try testing.copiesAt(allocator, world.root);
+    try world.fake.failWith("https://gitlab.com/", .{ .status = 429 }, std.math.maxInt(usize));
+    var recorder: Recorder = .init(allocator, &.{});
+    const listing = try refreshCatalog(world.context(&recorder), root, &current, null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, recorder.log.written(), "warning: Can't reach gitlab.com to update ZZZPSTools' copy of Kaysanrooms, so its newest commits may be missing.\n"));
+    try std.testing.expect(recorder.saw("warning: gitlab.com is limiting downloads from this connection."));
+    try std.testing.expect(!recorder.saw("Can't download the list of versions"));
+    try std.testing.expect(hasPart(listing, .kaysanrooms) and hasPart(listing, .kaysanrooms_no_voices));
+    // For a Battle-stats install, only the log says so.
+    world.fake.copies = try testing.copiesAt(allocator, world.root);
+    var update: Recorder = .init(allocator, &.{});
+    _ = try refreshCatalog(world.context(&update), root, &current, .battlestats);
+    try std.testing.expect(!update.saw("newest commits may be missing"));
+    try std.testing.expect(update.noted("The list of versions for Kaysanrooms was read from ZZZPSTools' copy of its repo, which couldn't be updated (RateLimited)."));
+}
+
+test "a build without its logger DLL isn't finished" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    var recorder: Recorder = .init(allocator, &.{});
+    const ctx = world.context(&recorder);
+    const built = try prepare(ctx, .{}, kaysan352Entry());
+    const build_dir = try ctx.layout.path(allocator, &.{ "builds", built.folder });
+    try std.testing.expect(try buildComplete(ctx, build_dir, kaysan352Entry()));
+    try world.tmp.dir.deleteFile(std.testing.io, try std.fmt.allocPrint(allocator, "ZZZPSTools/builds/{s}/patch/kaysan_ui_352.dll", .{built.folder}));
+    try std.testing.expect(!try buildComplete(ctx, build_dir, kaysan352Entry()));
+    _ = try prepare(ctx, .{}, kaysan352Entry());
+    try std.testing.expectEqual(@as(usize, 4), world.builds.runs);
 }
 
 /// The Battle-stats entry for `version`, as the catalog would make it.
@@ -5232,4 +5558,664 @@ test "setup reads only the names, before the new-characters question, and never 
     const added = try whereSaid(said, "Added Zed Made");
     try std.testing.expect(names < added);
     try std.testing.expect(std.mem.endsWith(u8, said, "success: Setup complete. Run `ZZZPSTools run`.\n"));
+}
+
+test "Setup refuses Kaysanrooms without Python 3 before anything changes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    world.offered = &.{ .battlestats, .kaysanrooms };
+    var recorder: Recorder = .init(allocator, &.{.{ .choose = 1 }});
+    try std.testing.expectError(error.Reported, world.setup(&recorder));
+    try std.testing.expect(recorder.saw("failure: Kaysanrooms needs Python 3, and it isn't installed on this PC (the Microsoft Store's python shortcut doesn't count), so nothing was changed.\n"));
+    try std.testing.expect(recorder.saw("info: Install Python 3 from https://www.python.org/downloads/ and tick \"Add python.exe to PATH\" in its installer, then run Setup again.\n"));
+    try std.testing.expect(!world.exists("ZZZPSTools/sources"));
+    try std.testing.expect(!world.exists("ZZZPSTools/toolchain"));
+    try std.testing.expectEqual(@as(usize, 0), world.builds.runs);
+}
+
+/// A Kaysanrooms world with Python on PATH, offering Battle-stats and Kaysanrooms, and a game
+/// folder `game` of `version` whose GameAssembly.dll holds `game_assembly`. Returns the game's path.
+fn kaysanSetupWorld(world: *World, version: []const u8, game_assembly: []const u8) ![]const u8 {
+    world.offered = &.{ .battlestats, .kaysanrooms };
+    world.system.path_programs = &.{"C:\\Python312\\python.exe"};
+    const game_path = try world.at("game");
+    try testing.writeKaysanGame(world.allocator, std.testing.io, game_path, version, game_assembly);
+    return game_path;
+}
+
+test "Setup on Kaysanrooms refuses a game whose GameAssembly.dll isn't the pinned one, before any download" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    const game_path = try kaysanSetupWorld(world, "CNBetaWin3.5.2", testing.game_assembly_351);
+    const folder = try layout_mod.cleanPath(allocator, std.testing.io, game_path);
+    var recorder: Recorder = .init(allocator, &.{
+        .{ .choose = 1 }, // Server: Kaysanrooms
+        .{ .choose = 0 }, // Version: CNBetaWin3.5.2
+        .{ .choose = 0 }, // Game: a folder I already have
+        .{ .text = game_path },
+    });
+    try std.testing.expectError(error.Reported, world.setup(&recorder));
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.saw(try std.fmt.allocPrint(allocator, "failure: This Kaysanrooms commit works only with the CNBetaWin3.5.2 game whose GameAssembly.dll its author pinned, and the one in {s} is a different file, so nothing was changed.\n", .{folder})));
+    try std.testing.expect(recorder.saw("info: Use the game client this commit was made for, or run Setup again and pick an older commit under Version > \"An older commit...\" that fits your game.\n"));
+    // The one run is the Python check: nothing was built.
+    try std.testing.expectEqual(@as(usize, 1), world.builds.runs);
+    try std.testing.expect(!world.exists("ZZZPSTools/sources"));
+    try std.testing.expect(!world.exists("ZZZPSTools/builds"));
+}
+
+test "the pin is checked again after a client update, before the patch goes in" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    _ = try world.installed();
+    const before = try world.state();
+    var recorder: Recorder = .init(allocator, &.{});
+    const ctx = world.context(&recorder);
+    const built = try prepare(ctx, before, kaysan352Entry());
+    const kaysan_game = try world.at("kaysan game");
+    try testing.writeKaysanGame(allocator, io, kaysan_game, "CNBetaWin3.5.2", testing.game_assembly_351);
+    const folder = try layout_mod.cleanPath(allocator, io, kaysan_game);
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    var current = before;
+    try std.testing.expectError(error.Reported, finish(ctx, root, &current, kaysan352Entry(), built, folder, false));
+    try std.testing.expect(recorder.saw(try std.fmt.allocPrint(allocator, "failure: This Kaysanrooms commit works only with the CNBetaWin3.5.2 game whose GameAssembly.dll its author pinned, and the one in {s} is a different file, so nothing was changed.\n", .{folder})));
+    try std.testing.expect(recorder.saw("info: Use the game client this commit was made for, or run Setup again and pick an older commit under Version > \"An older commit...\" that fits your game.\n"));
+    try std.testing.expect(!recorder.saw("Installing the patch"));
+    try std.testing.expect(!world.exists("kaysan game/kaysan.exe"));
+    const after = try world.state();
+    try std.testing.expectEqualStrings(before.active.?.folder, after.active.?.folder);
+    try std.testing.expectEqual(catalog.Source.battlestats, after.active.?.selection.source);
+}
+
+test "Kaysanrooms doesn't offer installing for a newer game" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    const game_path = try kaysanSetupWorld(world, "CNBetaWin3.5.3", testing.game_assembly_352);
+    var recorder: Recorder = .init(allocator, &.{
+        .{ .choose = 1 }, // Server: Kaysanrooms
+        .{ .choose = 0 }, // Version: CNBetaWin3.5.2
+        .{ .choose = 0 }, // Game: a folder I already have
+        .{ .text = game_path },
+        .{ .choose = 2 }, // What now? Cancel setup
+    });
+    try std.testing.expectError(error.Aborted, world.setup(&recorder));
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.asked("What now? [Pick a game folder that has CNBetaWin3.5.2]"));
+    try std.testing.expect(recorder.asked("  - Pick another version"));
+    try std.testing.expect(recorder.asked("  - Cancel setup"));
+    try std.testing.expect(!recorder.asked("  - Install it anyway (the game most likely won't connect)"));
+    try std.testing.expect(!world.exists("ZZZPSTools/builds"));
+}
+
+test "Setup on Kaysanrooms asks nothing about the combat logger and leaves a kept one alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    world.offered = &.{ .battlestats, .kaysanrooms };
+    world.system.path_programs = &.{"C:\\Python312\\python.exe"};
+    const game_path = try world.at("game");
+    try testing.writeGame(allocator, io, game_path, "CNBetaWin3.3.4");
+    const file = try loggerFile(world, "logger.dll", "CNBetaWin3.3.4", "a");
+    world.builds.version = "CNBetaWin3.3.4";
+    var install: Recorder = .init(allocator, &(untilLogger(game_path) ++ [_]zift.ScriptedPrompter.Answer{ .{ .yes_no = true }, .{ .text = file } }));
+    try world.setup(&install);
+    try std.testing.expect((try world.state()).combat_logger);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, allocator, .limited(1 << 20));
+
+    try testing.writeKaysanGame(allocator, io, game_path, "CNBetaWin3.5.2", testing.game_assembly_352);
+    world.builds.version = "CNBetaWin3.5.2";
+    var recorder: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 } });
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(!recorder.asked("Combat logger"));
+    try std.testing.expect(!recorder.saw("Upstream remielle doesn't use one"));
+    try std.testing.expect(!recorder.saw("Upstream"));
+    try std.testing.expect(recorder.noted("thaumiel.dll is a combat logger; Kaysanrooms brings its own, so it's left in place and ZZZPSTools keeps a copy"));
+    const saved = try world.state();
+    try std.testing.expectEqual(catalog.Source.kaysanrooms, saved.active.?.selection.source);
+    try std.testing.expect(!saved.combat_logger);
+    try std.testing.expectEqual(@as(usize, 3), saved.patch_files.len);
+    const dll = try std.fs.path.join(allocator, &.{ game_path, "thaumiel.dll" });
+    try std.testing.expectEqualSlices(u8, bytes, try std.Io.Dir.cwd().readFileAlloc(io, dll, allocator, .limited(1 << 20)));
+    try std.testing.expectEqualSlices(u8, bytes, try std.Io.Dir.cwd().readFileAlloc(io, try world.at("ZZZPSTools/logger/thaumiel.dll"), allocator, .limited(1 << 20)));
+}
+
+/// Every file under `path`, as paths relative to it with `/`, sorted.
+fn filesUnder(allocator: std.mem.Allocator, path: []const u8) ![]const []const u8 {
+    const io = std.testing.io;
+    var found: std.ArrayList([]const u8) = .empty;
+    var pending: std.ArrayList([]const u8) = .empty;
+    try pending.append(allocator, "");
+    while (pending.pop()) |sub| {
+        var dir = try std.Io.Dir.cwd().openDir(io, try std.fs.path.join(allocator, &.{ path, sub }), .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            const name = if (sub.len == 0) try allocator.dupe(u8, entry.name) else try std.fmt.allocPrint(allocator, "{s}/{s}", .{ sub, entry.name });
+            if (entry.kind == .directory) try pending.append(allocator, name) else try found.append(allocator, name);
+        }
+    }
+    std.mem.sort([]const u8, found.items, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less);
+    return found.items;
+}
+
+/// A Kaysanrooms world on what ships (`catalog.offered`) with Python on PATH, whose game folder
+/// had Battle-stats installed and is now CNBetaWin3.5.2 with the pinned GameAssembly.dll.
+/// Returns the game's path.
+fn kaysanAfterBattlestats(world: *World) ![]const u8 {
+    world.builds.version = "CNBetaWin3.3.4";
+    const game_path = try world.installed();
+    try testing.writeKaysanGame(world.allocator, std.testing.io, game_path, "CNBetaWin3.5.2", testing.game_assembly_352);
+    world.builds.version = "CNBetaWin3.5.2";
+    world.offered = &catalog.offered;
+    world.system.path_programs = &.{"C:\\Python312\\python.exe"};
+    return game_path;
+}
+
+const kaysan_server_question = "Server [Battle-stats (adds combat logs)]\n  - Battle-stats (adds combat logs)\n  - Kaysanrooms\n  - Kaysanrooms (no voices)\n";
+
+test "Setup installs Kaysanrooms: three files, tracked, and nothing else touched" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    const game_path = try kaysanAfterBattlestats(world);
+    const remielle = try std.fs.path.join(allocator, &.{ game_path, "remielle.exe" });
+    const thaumiel = try std.fs.path.join(allocator, &.{ game_path, "thaumiel.dll" });
+    const remielle_before = try std.Io.Dir.cwd().readFileAlloc(io, remielle, allocator, .limited(1 << 20));
+    const thaumiel_before = try std.Io.Dir.cwd().readFileAlloc(io, thaumiel, allocator, .limited(1 << 20));
+    const before = try filesUnder(allocator, game_path);
+
+    var recorder: Recorder = .init(allocator, &.{
+        .{ .choose = 1 }, // Server: Kaysanrooms
+        .{ .choose = 0 }, // Version: CNBetaWin3.5.2
+        .{ .choose = 0 }, // Game: keep the game folder
+    });
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.asked(kaysan_server_question));
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.saw("Setup complete."));
+
+    const saved = try world.state();
+    const selection = saved.active.?.selection;
+    try std.testing.expectEqual(catalog.Source.kaysanrooms, selection.source);
+    try std.testing.expectEqualStrings("CNBetaWin3.5.2", selection.client_version);
+    try std.testing.expectEqualStrings(selection.server.commit, selection.patch.commit);
+    try std.testing.expectEqual(@as(usize, 3), saved.patch_files.len);
+    for ([_][]const u8{ "kaysan.exe", "kaysan_base_352.dll", "kaysan_ui_352.dll" }, saved.patch_files) |name, file| {
+        try std.testing.expectEqualStrings(name, file.name);
+    }
+    try std.testing.expect(try game.checkPatch(allocator, io, game_path, try sourcetable.gameFiles(allocator, .kaysanrooms, "CNBetaWin3.5.2"), saved.patch_files) == null);
+    try std.testing.expectEqualSlices(u8, remielle_before, try std.Io.Dir.cwd().readFileAlloc(io, remielle, allocator, .limited(1 << 20)));
+    try std.testing.expectEqualSlices(u8, thaumiel_before, try std.Io.Dir.cwd().readFileAlloc(io, thaumiel, allocator, .limited(1 << 20)));
+    // The game folder gained the three files and nothing else.
+    var expected: std.ArrayList([]const u8) = .empty;
+    try expected.appendSlice(allocator, before);
+    try expected.appendSlice(allocator, &.{ "kaysan.exe", "kaysan_base_352.dll", "kaysan_ui_352.dll" });
+    std.mem.sort([]const u8, expected.items, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less);
+    const after = try filesUnder(allocator, game_path);
+    try std.testing.expectEqual(expected.items.len, after.len);
+    for (expected.items, after) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "Kaysanrooms (no voices) installs from main" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    _ = try kaysanAfterBattlestats(world);
+    var recorder: Recorder = .init(allocator, &.{
+        .{ .choose = 2 }, // Server: Kaysanrooms (no voices)
+        .{ .choose = 0 }, // Version: CNBetaWin3.5.2
+        .{ .choose = 0 }, // Game: keep the game folder
+        .{ .yes_no = false }, // No live audio
+    });
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.asked(kaysan_server_question));
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.saw("Setup complete."));
+    const active = (try world.state()).active.?;
+    try std.testing.expectEqual(catalog.Source.kaysanrooms_no_voices, active.selection.source);
+    try std.testing.expectEqualStrings("main", active.selection.server.branch);
+    try std.testing.expectEqualStrings(testing.kaysan_main_commit, active.selection.server.commit);
+    try std.testing.expect(std.mem.startsWith(u8, active.folder, "kaysanrooms_no_voices-CNBetaWin3.5.2-" ++ testing.kaysan_main_commit[0..8]));
+}
+
+test "moving between the two Kaysanrooms entries rebuilds from the other branch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    _ = try kaysanAfterBattlestats(world);
+    var first: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 } });
+    try world.setup(&first);
+    try std.testing.expect(first.finished());
+    const kaysan_build = (try world.state()).active.?;
+    try std.testing.expectEqualStrings("kaysanroomswithparse", kaysan_build.selection.server.branch);
+    const runs = world.builds.runs;
+
+    var again: Recorder = .init(allocator, &.{ .{ .choose = 2 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = false } });
+    try world.setup(&again);
+    try std.testing.expect(again.finished());
+    const saved = try world.state();
+    try std.testing.expectEqualStrings(testing.kaysan_main_commit, saved.active.?.selection.server.commit);
+    try std.testing.expectEqualStrings(kaysan_build.folder, saved.previous.?.folder);
+    try std.testing.expectEqualStrings("kaysanroomswithparse", saved.previous.?.selection.server.branch);
+    // Python is checked again, then the server and the patch are built.
+    try std.testing.expectEqual(runs + 3, world.builds.runs);
+}
+
+const voice_target = "game/ZenlessZoneZeroBeta_Data/Persistent/Audio/Windows/Full/SoundBank_SFX_0.pck";
+
+test "Setup offers the live voices on Kaysanrooms" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    const live = try liveGame(world);
+    _ = try kaysanAfterBattlestats(world);
+    var recorder: Recorder = .init(allocator, &.{
+        .{ .choose = 1 }, // Server: Kaysanrooms
+        .{ .choose = 0 }, // Version: CNBetaWin3.5.2
+        .{ .choose = 0 }, // Game: keep the game folder
+        .{ .yes_no = true }, // Use the live game in ...?
+        .{ .yes_no = true }, // Put in the live game's voices first?
+    });
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.asked(try std.fmt.allocPrint(allocator, "Use the live game in {s}? [yes]", .{live})));
+    try std.testing.expect(!recorder.asked("Use the live game's voices and sounds?"));
+    try std.testing.expect(recorder.asked(voiceimport.words.question ++ " [yes]"));
+    try std.testing.expect(recorder.saw("info: " ++ voiceimport.words.voices_note ++ "\n"));
+    try std.testing.expect(recorder.saw("info: The live game on this PC has 20 bytes of them, which can be put in first so only the rest is downloaded.\n"));
+    try std.testing.expect(recorder.saw("success: Put in 2 voice files (20 bytes) from the live game. The game downloads the rest at the login screen.\n"));
+    try std.testing.expect(recorder.saw("Setup complete."));
+    try std.testing.expect(world.exists(voice_target));
+    try std.testing.expect(world.exists("game/ZenlessZoneZeroBeta_Data/Persistent/Audio/Windows/Full/En/SoundBank_En_0.pck"));
+}
+
+test "Setup on Kaysanrooms without a live game only says the download" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    _ = try kaysanAfterBattlestats(world);
+    var recorder: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 } });
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.saw("info: " ++ voiceimport.words.voices_note ++ "\n"));
+    try std.testing.expect(!recorder.asked(voiceimport.words.question));
+    try std.testing.expect(!recorder.saw("The live game on this PC"));
+    try std.testing.expect(recorder.saw("Setup complete."));
+    try std.testing.expect(!world.exists(voice_target));
+}
+
+test "live audio on, then Kaysanrooms: beta audio back, then the import from the copy" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    const game_path = try kaysanAfterBattlestats(world);
+    const folder = (try world.state()).game.?.folder;
+    const p = try testing.leaveLiveAudioIn(allocator, io, folder);
+    try world.liveAudioOn(folder);
+
+    var recorder: Recorder = .init(allocator, &.{
+        .{ .choose = 1 }, // Server: Kaysanrooms
+        .{ .choose = 0 }, // Version: CNBetaWin3.5.2
+        .{ .choose = 0 }, // Game: keep the game folder
+        .{ .yes_no = true }, // Put in the live game's voices first?
+    });
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.saw("Setup complete."));
+    try std.testing.expect(!(try world.state()).live_audio.?.on);
+    try std.testing.expectEqualStrings("beta sfx", try testing.liveAudioSfx(allocator, io, p));
+    try std.testing.expect(!try liveaudio.sessionOpen(allocator, io, p));
+    // The kept copy is the source: its file is in the voices.
+    try std.testing.expectEqualStrings("live sfx", try liveaudio.readAt(allocator, io, try std.fs.path.join(allocator, &.{ p.persistent, "Windows" }), "Full\\SoundBank_SFX_0.pck"));
+    _ = game_path;
+}
+
+test "Setup on Kaysanrooms (no voices) asks about live audio as before" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    _ = try liveGame(world);
+    _ = try kaysanAfterBattlestats(world);
+    var recorder: Recorder = .init(allocator, &.{ .{ .choose = 2 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = false } });
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.asked("Use the live game's voices and sounds? [no]"));
+    try std.testing.expect(!recorder.saw(voiceimport.words.voices_note));
+    try std.testing.expect(!recorder.asked(voiceimport.words.question));
+}
+
+test "the voices command: refusals and the other servers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.init(allocator);
+    defer world.deinit();
+    // Not set up.
+    var unset: Recorder = .init(allocator, &.{});
+    try std.testing.expectError(error.Reported, voiceimport.command(world.context(&unset), null));
+    try std.testing.expect(unset.saw("failure: ZZZPSTools isn't set up yet. Run `ZZZPSTools setup` first.\n"));
+    // Battle-stats.
+    _ = try world.installed();
+    var battle: Recorder = .init(allocator, &.{});
+    try std.testing.expectError(error.Reported, voiceimport.command(world.context(&battle), null));
+    try std.testing.expectEqualStrings("failure: Only Kaysanrooms puts in the live game's voices; other servers use live audio (`ZZZPSTools live-audio`).\n", battle.log.written());
+    try std.testing.expectEqualStrings("", battle.questions.written());
+}
+
+test "the voices command puts the voices in on Kaysanrooms, asking unless told yes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    const live = try liveGame(world);
+    _ = try kaysanAfterBattlestats(world);
+    // No live game found at setup: pretend the registry knows none, then it appears.
+    const registry = world.system.registry;
+    world.system.registry = &.{};
+    var first: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 } });
+    try world.setup(&first);
+    try std.testing.expect(!world.exists(voice_target));
+    world.system.registry = registry;
+
+    // Said no: nothing is put in.
+    var no: Recorder = .init(allocator, &.{ .{ .yes_no = true }, .{ .yes_no = false } });
+    try voiceimport.command(world.context(&no), null);
+    try std.testing.expect(no.finished());
+    try std.testing.expect(!world.exists(voice_target));
+    _ = live;
+
+    // The live game running: refused, nothing changed, nothing failed.
+    world.system.others = &.{.{ .pid = 41, .name = "ZenlessZoneZero.exe" }};
+    var running: Recorder = .init(allocator, &.{ .{ .yes_no = true }, .{ .yes_no = true } });
+    try voiceimport.command(world.context(&running), null);
+    try std.testing.expect(running.saw("warning: " ++ voiceimport.words.live_running ++ "\n"));
+    try std.testing.expect(!world.exists(voice_target));
+
+    // The beta running: refused.
+    world.system.others = &.{.{ .pid = 42, .name = "ZenlessZoneZeroBeta.exe" }};
+    var beta: Recorder = .init(allocator, &.{ .{ .yes_no = true }, .{ .yes_no = true } });
+    try voiceimport.command(world.context(&beta), null);
+    try std.testing.expect(beta.saw("warning: " ++ voiceimport.words.beta_running ++ "\n"));
+    try std.testing.expect(!world.exists(voice_target));
+    world.system.others = &.{};
+
+    // Too little room: said, nothing put in.
+    world.free_space = littleSpace;
+    var tight: Recorder = .init(allocator, &.{ .{ .yes_no = true }, .{ .yes_no = true } });
+    try voiceimport.command(world.context(&tight), null);
+    try std.testing.expect(tight.saw("Nothing was put in.\n"));
+    try std.testing.expect(!world.exists(voice_target));
+    world.free_space = plentyOfSpace;
+
+    // `voices yes` asks nothing about putting them in (the folder isn't asked either).
+    var yes: Recorder = .init(allocator, &.{});
+    try voiceimport.command(world.context(&yes), "yes");
+    try std.testing.expect(yes.finished());
+    try std.testing.expectEqualStrings("", yes.questions.written());
+    try std.testing.expect(world.exists(voice_target));
+
+    // Again: they're already in.
+    var again: Recorder = .init(allocator, &.{});
+    try voiceimport.command(world.context(&again), "yes");
+    try std.testing.expect(again.saw("info: " ++ voiceimport.words.nothing ++ "\n"));
+
+    // Another word is refused.
+    var other: Recorder = .init(allocator, &.{});
+    try std.testing.expectError(error.Reported, voiceimport.command(world.context(&other), "maybe"));
+}
+
+test "Setup finishes when a voice file can't be put in" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    _ = try liveGame(world);
+    _ = try kaysanAfterBattlestats(world);
+    // A folder where the copy's temporary file goes: that copy fails, the earlier file stays.
+    try world.tmp.dir.createDirPath(std.testing.io, voice_target ++ ".zzzps-part");
+    var recorder: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = true }, .{ .yes_no = true } });
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.saw("warning: The live game's voices couldn't all be put in.\n"));
+    try std.testing.expect(recorder.saw("Setup complete."));
+    try std.testing.expect(world.exists("game/ZenlessZoneZeroBeta_Data/Persistent/Audio/Windows/Full/En/SoundBank_En_0.pck"));
+    try std.testing.expect(!world.exists(voice_target));
+}
+
+test "the voices command clears a leftover live-audio on" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    _ = try kaysanAfterBattlestats(world);
+    var first: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 } });
+    try world.setup(&first);
+    const folder = (try world.state()).game.?.folder;
+    _ = try testing.leaveLiveAudioIn(allocator, io, folder);
+    try world.liveAudioOn(folder);
+    try std.testing.expect((try world.state()).live_audio.?.on);
+    var yes: Recorder = .init(allocator, &.{});
+    try voiceimport.command(world.context(&yes), "yes");
+    try std.testing.expect(!(try world.state()).live_audio.?.on);
+}
+
+test "the server notes for three offered servers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const notes = try serverNotes(allocator, .{ .entries = &.{
+        testEntry(.battlestats, "CNBetaWin3.4.2", "0.1.x"),
+        testEntry(.kaysanrooms, "CNBetaWin3.5.2", "kaysanroomswithparse"),
+        testEntry(.kaysanrooms_no_voices, "CNBetaWin3.5.2", "main"),
+    } }, &catalog.offered);
+    try std.testing.expectEqualStrings("Each runs the game and lets you change characters, gear and Shiyu Defense / Deadly Assault while you play. You can switch later in Setup.", notes.question.?);
+    try std.testing.expectEqual(@as(usize, 3), notes.choices.len);
+    try std.testing.expect(std.mem.startsWith(u8, notes.choices[1].?, sourcetable.of(.kaysanrooms).notes));
+}
+
+test "a real Kaysanrooms build finishes with its prebuilt logger (only with ZZZPSTOOLS_KAYSAN_BUILD)" {
+    // Downloads Zig and the Kaysanrooms source into a temporary folder and builds them, for both
+    // Kaysanrooms entries. Nothing that's built is run, and no script is run.
+    if (!(std.testing.environ.containsUnempty(std.testing.allocator, "ZZZPSTOOLS_KAYSAN_BUILD") catch false)) return error.SkipZigTest;
+    try realKaysanCheck(.kaysanrooms);
+    try realKaysanCheck(.kaysanrooms_no_voices);
+}
+
+fn realKaysanCheck(which: sourcetable.Source) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try layout_mod.cleanPath(a, io, try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path }));
+    var http: net_mod.Http = .init(std.testing.allocator, io);
+    defer http.deinit();
+    var environ = try std.testing.environ.createMap(a);
+    http.client.initDefaultProxies(a, &environ) catch {};
+    var net = http.net();
+    net.copies = try testing.copiesAt(a, root);
+
+    const fetched = try hosts.fetchCatalog(a, io, net, .{ .entries = &.{} }, &.{which});
+    try std.testing.expectEqual(@as(usize, 0), fetched.missed.len);
+    var selection: ?catalog.Entry = null;
+    for (fetched.listing.entries) |entry| if (entry.source == which) {
+        selection = entry;
+        break;
+    };
+
+    var processes: builder.Processes = .{};
+    var system: testing.FakeSystem = .{};
+    var recorder: Recorder = .init(a, &.{});
+    const ctx: Context = .{
+        .allocator = a,
+        .io = io,
+        .layout = .{ .root = root },
+        .net = net,
+        .runner = processes.runner(),
+        .events = recorder.events(),
+        .system = system.system(),
+        .program = .{ .pid = 100, .path = "C:\\ZZZPSTools\\ZZZPSTools.exe" },
+        .now = 0,
+    };
+    const entry = selection.?;
+    const built = prepare(ctx, .{}, entry) catch |err| {
+        std.debug.print("{s}\n", .{recorder.log.written()});
+        return err;
+    };
+    const build_dir = try std.fs.path.join(a, &.{ root, "builds", built.folder });
+    try std.testing.expect(try buildComplete(ctx, build_dir, entry));
+
+    // The logger DLL in the build is the one the patch's manifest.json describes.
+    const spec = sourcetable.of(which).prebuilt.?;
+    const folder = try sourcetable.named(a, spec.folder, entry.client_version);
+    const file = try sourcetable.named(a, spec.file, entry.client_version);
+    var sources = try std.Io.Dir.cwd().openDir(io, try std.fs.path.join(a, &.{ root, "sources" }), .{ .iterate = true });
+    defer sources.close(io);
+    var manifest: ?[]const u8 = null;
+    var it = sources.iterate();
+    while (try it.next(io)) |source| {
+        if (source.kind != .directory) continue;
+        const path = try std.fs.path.join(a, &.{ root, "sources", source.name, sourcetable.of(which).patch_folder, folder, spec.manifest });
+        manifest = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024 * 1024)) catch continue;
+        break;
+    }
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, manifest.?, .{});
+    const expected = parsed.object.get("sha256").?.string;
+    const actual = try net_mod.sha256File(io, try std.fs.path.join(a, &.{ build_dir, "patch", file }));
+    try std.testing.expect(std.ascii.eqlIgnoreCase(&actual, expected));
+    std.debug.print("built {s} ({s} at {s}); {s} matches its manifest\n", .{ built.folder, entry.server.branch, entry.server.commit, file });
+
+    // The files Play needs are in the real source (only read; nothing is run).
+    const description = sourcetable.of(which);
+    const prep = description.prepare.?;
+    const source = try layout_mod.cleanPath(a, io, try ctx.layout.serverSource(a, io, entry));
+    try std.testing.expectEqual(@as(?[]const u8, null), try prestart.missingFile(a, io, source, prep, entry.client_version));
+    const starter = try sourcetable.fill(a, prep.starter_save, .{ .version = entry.client_version });
+    try std.Io.Dir.cwd().access(io, try std.fs.path.join(a, &.{ source, starter }), .{});
+    const server_folder = try ctx.layout.path(a, &.{ "builds", built.folder, "server" });
+    const values: sourcetable.Values = .{
+        .version = entry.client_version,
+        .source = source,
+        .game = "C:\\pretend game",
+        .data = try ctx.layout.path(a, &.{"data"}),
+        .resources = "C:\\pretend\\res_version",
+    };
+    var cdn_config = false;
+    for (description.helper) |program| {
+        const argv = try serve.argvFor(a, program, values, server_folder, "C:\\pretend\\python.exe");
+        if (program.from != .python) continue;
+        for (argv[3..], 3..) |arg, n| {
+            if (std.mem.eql(u8, arg, "--cdn-config")) cdn_config = true;
+            if (std.mem.startsWith(u8, arg, source) and arg.len > source.len) {
+                std.Io.Dir.cwd().access(io, arg, .{}) catch |err| {
+                    std.debug.print("argument {d} of {s} doesn't exist: {s}\n", .{ n, program.exe, arg });
+                    return err;
+                };
+            }
+        }
+    }
+    try std.testing.expectEqual(which == .kaysanrooms, cdn_config);
+    const found = try servers.portsFor(a, io, ctx.layout, entry);
+    try std.testing.expectEqual(@as(u16, 12401), found.dispatch);
+    try std.testing.expectEqual(@as(u16, 20100), found.login);
+    try std.testing.expectEqual(@as(u16, 20501), found.game);
+    try std.testing.expectEqual(@as(u16, 15810), found.control);
+    try std.testing.expectEqual(@as(?u16, 18080), found.files);
+
+    // ctl, the Change screens and Saves read the real tables, starter save and ctl files (only read).
+    const code = try layout_mod.cleanPath(a, io, try ctx.layout.serverCode(a, io, entry));
+    const lists = try items_mod.load(a, io, code, try @import("names.zig").parse(a, @import("names.zig").built_in));
+    try std.testing.expect(lists.characters.len >= 60);
+    try std.testing.expect(lists.w_engines.len >= 1);
+    try std.testing.expect(lists.disc_sets.len >= 1);
+    try std.testing.expect(lists.zones.len >= 1);
+    try std.testing.expectEqual(@as(usize, 13), lists.entrances.len);
+    var boss_four = false;
+    for (lists.entrances) |entrance| {
+        if (std.mem.eql(u8, entrance.name, "boss_challenge_adversity_4")) boss_four = true;
+    }
+    try std.testing.expect(boss_four);
+    const save = try savefile.parse(a, try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ source, starter }), a, .limited(16 * 1024 * 1024)));
+    try std.testing.expect(save.has_characters);
+    try std.testing.expectEqual(@as(?u32, null), save.unknown_character_field);
+    try std.testing.expectEqual(@as(usize, 67), save.characters.len);
+    const build_zig = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ code, "build.zig" }), a, .limited(4 * 1024 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "\"ctl\"") != null);
+    try std.Io.Dir.cwd().access(io, try std.fs.path.join(a, &.{ code, "rmctl", "src", "cli.zig" }), .{});
+}
+
+test "Setup says plainly when Kaysanrooms' newest commit can't be installed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.init(allocator);
+    defer world.deinit();
+    // `kaysanroomswithparse` is at a commit with its pin script but no logger, before the standard
+    // history; there is no `main`.
+    _ = try testing.addKaysanHistory(allocator, &world.fake, &([_]testing.KaysanStep{
+        .{ .kind = .no_logger, .message = "Try a client patch without its logger\n", .time = "2026-12-15T10:00:00.000-06:00" },
+    } ++ testing.kaysan_with_parse_steps), &.{});
+    world.builds.version = "CNBetaWin3.5.2";
+    const game_path = try kaysanSetupWorld(world, "CNBetaWin3.5.2", testing.game_assembly_352);
+    _ = game_path;
+    var recorder: Recorder = .init(allocator, &.{
+        .{ .choose = 1 }, // Server: Kaysanrooms
+        .{ .choose = 0 }, // Version: An older commit..., the only entry
+        .{ .choose = 3 }, // Commit: Type a commit id...
+    });
+    _ = world.setup(&recorder) catch {};
+    try std.testing.expect(recorder.saw("info: The newest commit of Kaysanrooms can't be installed by ZZZPSTools yet. An older commit may still work.\n"));
+    try std.testing.expect(!recorder.saw("matching patch"));
+    try std.testing.expect(recorder.asked("Version [An older commit...]"));
+    try std.testing.expect(recorder.asked("Commit [2026-12-14"));
+    try std.testing.expect(!recorder.asked("  - 2026-12-15"));
+    try std.testing.expect(!recorder.asked("  - 2026-11-28"));
+    try std.testing.expect(!recorder.asked("  - 2026-11-20"));
 }

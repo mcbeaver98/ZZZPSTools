@@ -11,8 +11,10 @@ const lock = @import("../lock.zig");
 const logger_mod = @import("../logger.zig");
 const loggersetup = @import("../loggersetup.zig");
 const servers = @import("../servers.zig");
+const sourcetable = @import("../sourcetable.zig");
 const setup = @import("../setup.zig");
 const state_mod = @import("../state.zig");
+const voiceimport = @import("../voiceimport.zig");
 const words = @import("../words.zig");
 const worker = @import("worker.zig");
 const updatescreen = @import("updatescreen.zig");
@@ -22,6 +24,7 @@ pub const logger_on_title = "Turning the combat logger on";
 pub const logger_off_title = "Switching to the normal .dll";
 pub const logger_file_title = "Using a newer combat logger file";
 pub const delete_live_copy_title = "Deleting the live audio copy";
+pub const voices_import_title = "Putting in the live game's voices";
 
 /// The combat logger's part: only on Battle-stats with a logger to show.
 const LoggerPart = struct {
@@ -33,12 +36,56 @@ const LoggerPart = struct {
     has_copy: bool,
 };
 
+/// The logger's part on Kaysanrooms, where it's part of the patch: no buttons, only this note.
+const BundledLoggerPart = struct {
+    state: []const u8 = "bundled",
+    note: []const u8 = bundled_logger_note,
+};
+
+pub const bundled_logger_note = "Part of Kaysanrooms: its patch brings its own combat logger, so there's nothing to switch here.";
+
+/// Either shape of the combat logger part; the plain one is exactly what Battle-stats gets.
+const LoggerFacts = union(enum) {
+    plain: LoggerPart,
+    bundled: BundledLoggerPart,
+
+    pub fn jsonStringify(self: LoggerFacts, jw: anytype) !void {
+        switch (self) {
+            inline else => |part| try jw.write(part),
+        }
+    }
+};
+
 /// The live audio part: only when there's a copy.
 const LivePart = struct {
     /// Its size, as words.size says it.
     copy: []const u8,
     /// Live audio is on, so Delete the copy is off.
     on: bool,
+};
+
+/// The live audio part on Kaysanrooms (with voices): shown with or without a kept copy.
+const VoicesPart = struct {
+    /// The kept copy's size as words, or null when there is none.
+    copy: ?[]const u8,
+    /// Live audio is never on here, so Delete the copy is never off for that.
+    on: bool,
+    imports: bool,
+    elsewhere: ?[]const u8,
+    /// What Kaysanrooms does about voices, for the page to show.
+    note: []const u8,
+};
+
+/// Either shape of the live audio part; the plain one is exactly what other servers get.
+const LiveFacts = union(enum) {
+    plain: LivePart,
+    voices: VoicesPart,
+
+    pub fn jsonStringify(self: LiveFacts, jw: anytype) !void {
+        switch (self) {
+            inline else => |part| try jw.write(part),
+        }
+    }
 };
 
 /// About's line when the window has heard of a newer ZZZPSTools, with its button, which runs
@@ -80,33 +127,43 @@ pub fn facts(look: worker.Look, _: std.json.Value) ![]const u8 {
     }, .{});
 }
 
-fn loggerPart(look: worker.Look, current: state_mod.State) !?LoggerPart {
-    if (current.active == null) return null;
+fn loggerPart(look: worker.Look, current: state_mod.State) !?LoggerFacts {
+    const active = current.active orelse return null;
     const game = current.game orelse return null;
+    if (sourcetable.of(active.selection.source).logger == .bundled) return .{ .bundled = .{} };
     // Upstream remielle never uses the logger (gui-design spec 10).
     if (!loggersetup.allowed(current)) return null;
     const version = try detectedVersion(look.allocator, look.io, game.folder);
     const report = try logger_mod.describe(look.allocator, look.io, look.system, look.layout, current, version);
     return switch (report.kind) {
         .none, .upstream => null,
-        else => |kind| .{ .state = @tagName(kind), .named = report.named, .fits = report.fits, .has_copy = report.has_copy },
+        // Handled above, before describe is asked.
+        .bundled => unreachable,
+        else => |kind| .{ .plain = .{ .state = @tagName(kind), .named = report.named, .fits = report.fits, .has_copy = report.has_copy } },
     };
 }
 
-fn livePart(look: worker.Look, current: state_mod.State) !?LivePart {
+fn livePart(look: worker.Look, current: state_mod.State) !?LiveFacts {
     const game = current.game orelse return null;
     if (!livesetup.isBeta(game.exe_name)) return null;
     // A copy that can't be read hides only this part; Theme and About still work.
     const size = livesetup.copySize(look.allocator, look.io, game) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return null,
+        else => if (livesetup.importsVoices(current)) 0 else return null,
     };
-    if (size == 0) return null;
     var buffer: [32]u8 = undefined;
-    return .{
+    if (livesetup.importsVoices(current)) return .{ .voices = .{
+        .copy = if (size == 0) null else try look.allocator.dupe(u8, words.size(&buffer, size)),
+        .on = false,
+        .imports = true,
+        .elsewhere = voiceimport.words.elsewhere,
+        .note = voiceimport.words.voices_note,
+    } };
+    if (size == 0) return null;
+    return .{ .plain = .{
         .copy = try look.allocator.dupe(u8, words.size(&buffer, size)),
         .on = if (current.live_audio) |live| live.on else false,
-    };
+    } };
 }
 
 /// The version Zift detects in the game `folder`, or "" when it can't be told (Play's game line too).
@@ -137,6 +194,22 @@ pub fn loggerFile(ctx: setup.Context, _: std.json.Value) !void {
 /// Delete the copy: asks, then deletes the live audio copy.
 pub fn deleteLiveCopy(ctx: setup.Context, _: std.json.Value) !void {
     return livesetup.deleteCopy(ctx);
+}
+
+/// Put in the live game's voices (Kaysanrooms): refuses in the window's words, takes `run.lock`
+/// as setup does, then offers as `ZZZPSTools voices` does; the question box asks.
+pub fn voicesImport(ctx: setup.Context, _: std.json.Value) !void {
+    const io = ctx.io;
+    var root = try std.Io.Dir.cwd().openDir(io, ctx.layout.root, .{});
+    defer root.close(io);
+    var current = try state_mod.load(ctx.allocator, io, root);
+    const game = current.game orelse return refuse(ctx, "ZZZPSTools isn't set up yet.");
+    if (!livesetup.importsVoices(current)) return refuse(ctx, "Only Kaysanrooms puts in the live game's voices.");
+    try servers.takeLock(setup.lockContext(ctx, current), root, .setup);
+    defer lock.release(ctx.allocator, io, root, ctx.program.pid);
+    if (current.live_audio != null) try livesetup.settle(ctx.allocator, io, ctx.events, ctx.system, current);
+    try voiceimport.clearLeftoverOn(ctx, root, &current);
+    try voiceimport.offer(ctx, root, &current, game, true);
 }
 
 const LoggerJob = enum { on, off, file };
@@ -665,4 +738,95 @@ test "Settings' tasks refuse in the window's words before anything changes" {
     try std.testing.expectEqualStrings(state_before, try read(world, "ZZZPSTools/state.zon"));
     try std.testing.expectEqualStrings(normal_dll, try read(world, "game/thaumiel.dll"));
     try std.testing.expect(!world.exists("ZZZPSTools/run.lock"));
+}
+
+/// Makes the installed world a Kaysanrooms one, as Setup leaves it.
+fn makeKaysanrooms(world: *World) !void {
+    var current = try world.state();
+    current.active.?.selection.source = .kaysanrooms;
+    try saveState(world, current);
+}
+
+test "Settings on Kaysanrooms offers the live voices" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(a);
+    defer world.deinit();
+    _ = try world.installed();
+    // Other servers with no copy: no section.
+    try expectContains(try idleFacts(world), "\"live_audio\":null");
+    try makeKaysanrooms(world);
+    // Even with no kept copy.
+    const empty = try idleFacts(world);
+    try expectContains(empty, "\"live_audio\":{\"copy\":null,\"on\":false,\"imports\":true,");
+    // With one, its size shows.
+    _ = try testing.writeLiveCopy(a, io, try gameFolder(world));
+    try expectContains(try idleFacts(world), "\"copy\":\"20 bytes\",\"on\":false,\"imports\":true");
+}
+
+test "Settings on Kaysanrooms shows the logger as part of it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const world = try World.init(a);
+    defer world.deinit();
+    _ = try world.installed();
+    try expectContains(try idleFacts(world), "\"logger\":null");
+    try makeKaysanrooms(world);
+    try expectContains(try idleFacts(world), "\"logger\":{\"state\":\"bundled\",\"note\":\"Part of Kaysanrooms: its patch brings its own combat logger, so there's nothing to switch here.\"}");
+    // The buttons refuse there too.
+    var recorder: Recorder = .init(a, &.{});
+    try std.testing.expectError(error.Reported, loggerOn(world.context(&recorder), .null));
+    try std.testing.expect(recorder.saw("failure: The combat logger works only with Battle-stats."));
+}
+
+test "voices.import clears a leftover live-audio on" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(a);
+    defer world.deinit();
+    _ = try world.installed();
+    try makeKaysanrooms(world);
+    _ = try testing.writeLiveCopy(a, io, try gameFolder(world));
+    var current = try world.state();
+    current.live_audio = .{ .on = true, .live_folder = "", .game_folder = try gameFolder(world) };
+    try saveState(world, current);
+    var recorder: Recorder = .init(a, &.{.{ .yes_no = true }});
+    try voicesImport(world.context(&recorder), .null);
+    try std.testing.expect(!(try world.state()).live_audio.?.on);
+}
+
+test "voices.import puts them in" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(a);
+    defer world.deinit();
+    _ = try world.installed();
+    var none: Recorder = .init(a, &.{});
+    try std.testing.expectError(error.Reported, voicesImport(world.context(&none), .null));
+    try std.testing.expectEqualStrings("failure: Only Kaysanrooms puts in the live game's voices.\n", none.log.written());
+
+    try makeKaysanrooms(world);
+    _ = try testing.writeLiveCopy(a, io, try gameFolder(world));
+    var recorder: Recorder = .init(a, &.{.{ .yes_no = true }});
+    try voicesImport(world.context(&recorder), .null);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.saw("info: " ++ voiceimport.words.voices_note ++ "\n"));
+    try std.testing.expect(recorder.asked(voiceimport.words.question));
+    try std.testing.expect(recorder.saw("success: Put in "));
+    try std.testing.expect(!world.exists("ZZZPSTools/run.lock"));
+
+    // While another command holds run.lock it refuses.
+    const held = ".{ .command = .update, .pid = 900, .program = \"ZZZPSTools.exe\" }";
+    try world.tmp.dir.writeFile(io, .{ .sub_path = "ZZZPSTools/run.lock", .data = held });
+    world.system.others = &.{.{ .pid = 900, .name = "ZZZPSTools.exe" }};
+    var busy: Recorder = .init(a, &.{});
+    try std.testing.expectError(error.Reported, voicesImport(world.context(&busy), .null));
+    try std.testing.expectEqualStrings("failure: `ZZZPSTools update` is running in another window. Wait for it to finish, then try again.\n", busy.log.written());
 }

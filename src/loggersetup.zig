@@ -8,6 +8,7 @@ const game_mod = @import("game.zig");
 const layout_mod = @import("layout.zig");
 const logger = @import("logger.zig");
 const net = @import("net.zig");
+const sourcetable = @import("sourcetable.zig");
 const state_mod = @import("state.zig");
 const words = @import("words.zig");
 const testing = @import("testing.zig");
@@ -68,11 +69,17 @@ pub fn askFile(ctx: Context) !?[]const u8 {
     }
 }
 
+/// The server that keeps a player's logger, for words that name it.
+fn keepsLogger() catalog.Source {
+    for (sourcetable.all) |source| if (sourcetable.of(source).logger.keepsPlayerDll()) return source;
+    unreachable;
+}
+
 /// Whether the active server may use the logger: Battle-stats only, since Upstream remielle writes
 /// no battle logs for it (the owner, 2026-11-11; gui-design spec 10).
 pub fn allowed(current: state_mod.State) bool {
     const active = current.active orelse return true;
-    return active.selection.source == .battlestats;
+    return sourcetable.of(active.selection.source).logger.keepsPlayerDll();
 }
 
 /// Before the normal `thaumiel.dll` replaces a logger in the game `folder` for Upstream remielle:
@@ -99,6 +106,20 @@ pub fn keepForUpstream(ctx: Context, current: state_mod.State, folder: []const u
     return true;
 }
 
+/// The logger question's other half, for `source` (its logger rule decides): whether a logger in `folder`
+/// must make way for the build's own `thaumiel.dll` (the caller then says so with `sayUpstream`).
+/// `.player_dll` keeps it (nothing is read). `.none` makes sure ZZZPSTools' copy holds it first.
+/// `.bundled` does the same for the copy, but leaves the file in place, as the build has no
+/// `thaumiel.dll` of its own.
+pub fn makeWay(ctx: Context, current: state_mod.State, folder: []const u8, source: sourcetable.Source) !bool {
+    const rule = sourcetable.of(source).logger;
+    if (rule == .player_dll) return false;
+    const there = try keepForUpstream(ctx, current, folder);
+    if (rule == .none) return there;
+    if (there) ctx.events.note("thaumiel.dll is a combat logger; {s} brings its own, so it's left in place and ZZZPSTools keeps a copy", .{source.name()});
+    return false;
+}
+
 /// Says a logger made way for the normal `thaumiel.dll` on Upstream remielle.
 pub fn sayUpstream(ctx: Context) void {
     ctx.events.say(.info, "thaumiel.dll in the game folder is a combat logger, and Upstream remielle doesn't use one, so the normal thaumiel.dll went back in.", .{});
@@ -121,8 +142,8 @@ pub fn leaveUpstream(ctx: Context, root: std.Io.Dir, current: *state_mod.State, 
 pub fn turnOn(ctx: Context, root: std.Io.Dir, current: *state_mod.State, where: Where) !void {
     const a = ctx.allocator;
     if (!allowed(current.*)) {
-        ctx.events.say(.failure, "The combat logger works only with {s}, and the installed server is {s}, so `--logger` can't turn it on.", .{ catalog.Source.battlestats.title(), catalog.Source.remielle.title() });
-        ctx.events.say(.info, "To use it, run `ZZZPSTools setup` and pick {s}.", .{catalog.Source.battlestats.title()});
+        ctx.events.say(.failure, "The combat logger works only with {s}, and the installed server is {s}, so `--logger` can't turn it on.", .{ keepsLogger().title(), current.active.?.selection.source.title() });
+        ctx.events.say(.info, "To use it, run `ZZZPSTools setup` and pick {s}.", .{keepsLogger().title()});
         return error.Reported;
     }
     if (current.combat_logger and try game_mod.checkFile(a, ctx.io, where.game.folder, current.patch_files, "thaumiel.dll") == null) return;
@@ -459,6 +480,9 @@ pub const StatusWatch = struct {
     /// Whether `beforeLaunch` already said Node.js is missing.
     node_warned: bool,
     done: bool = false,
+    /// The patch's own logger (Kaysanrooms): it has no question about an older logger, no Battle-stats
+    /// refusal to remember, and where its switch files sit isn't known here.
+    bundled: bool = false,
 
     /// Reads the file if it's there yet. A half-written one has no verdict, and is read again at
     /// the next look. `root` is the ZZZPSTools folder, whose `run.lock` the caller holds.
@@ -469,17 +493,17 @@ pub const StatusWatch = struct {
         const events = ctx.events;
         const why = "Combat Logs\\logger status.txt in the game folder says why.";
         if (status.on) {
-            if (self.refused.len != 0) rememberRefused(ctx, root, "");
+            if (!self.bundled and self.refused.len != 0) rememberRefused(ctx, root, "");
             if (!status.summaries_on and !self.node_warned) events.say(.warning, "The combat logger says it can't make its files. {s}", .{why});
             return;
         }
         switch (status.off_reason) {
             .wrong_version => {
-                rememberRefused(ctx, root, self.game_version);
+                if (!self.bundled) rememberRefused(ctx, root, self.game_version);
                 events.say(.warning, "The combat logger switched itself off: it wasn't made for this version of the game. The game plays normally without it.", .{});
                 if (!std.mem.eql(u8, self.answered, self.game_version)) events.say(.info, "The next `ZZZPSTools run` asks what to do.", .{});
             },
-            .disable_file => events.say(.info, "The combat logger is switched off by logger-disable.txt next to remielle.exe.", .{}),
+            .disable_file => if (!self.bundled) events.say(.info, "The combat logger is switched off by logger-disable.txt next to remielle.exe.", .{}),
             .none, .other => events.say(.warning, "The combat logger says it's off. {s}", .{why}),
         }
     }
@@ -531,11 +555,44 @@ test "a half-written status file is read again" {
     try std.testing.expectEqualStrings("CNBetaWin3.3.4", (try state_mod.load(a, io, tmp.dir)).logger_refused);
 }
 
+test "the bundled logger's status leaves the Battle-stats refusal alone and says nothing of logger-disable.txt" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try tmp.dir.createDirPath(io, "game/Combat Logs");
+    try state_mod.save(io, tmp.dir, .{ .logger_refused = "CNBetaWin3.3.3" });
+    var fake: testing.FakeSystem = .{};
+    var recorder: Recorder = .init(a, &.{});
+    const ctx: Context = .{ .allocator = a, .io = io, .layout = .{ .root = base }, .events = recorder.events(), .system = fake.system() };
+    const game = try std.fs.path.join(a, &.{ base, "game" });
+    for ([_][]const u8{
+        "Combat logger: OFF\r\nThis game version is not the one this logger was made for (x),\r\n",
+        "Combat logger: ON\r\nSummaries: ON\r\n",
+    }) |text| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "game/Combat Logs/logger status.txt", .data = text });
+        var watch: StatusWatch = .{ .since_unix = 0, .game_folder = game, .game_version = "CNBetaWin3.5.2", .answered = "CNBetaWin3.5.2", .refused = "", .node_warned = false, .bundled = true };
+        watch.look(ctx, tmp.dir);
+        try std.testing.expect(watch.done);
+        try std.testing.expectEqualStrings("CNBetaWin3.3.3", (try state_mod.load(a, io, tmp.dir)).logger_refused);
+    }
+    try std.testing.expect(!recorder.saw("The next `ZZZPSTools run` asks"));
+    try tmp.dir.writeFile(io, .{ .sub_path = "game/Combat Logs/logger status.txt", .data = "Combat logger: OFF\r\nlogger-disable.txt found\r\n" });
+    var disabled: StatusWatch = .{ .since_unix = 0, .game_folder = game, .game_version = "CNBetaWin3.5.2", .answered = "", .refused = "", .node_warned = false, .bundled = true };
+    disabled.look(ctx, tmp.dir);
+    try std.testing.expect(!recorder.saw("remielle.exe"));
+}
+
 /// Installs the build's patch over whatever is in the game folder, and the logger is no longer
 /// kept. The copy stays. Says nothing itself.
 pub fn switchToNormal(ctx: Context, root: std.Io.Dir, current: *state_mod.State, where: Where) !void {
-    const patch = game_mod.installPatch(ctx.allocator, ctx.io, where.patch_dir, where.game.folder, null) catch |err| switch (err) {
-        error.PatchFilesMissing => return game_mod.explainAntivirus(ctx.events, where.game.folder, ctx.layout.root, null),
+    // `where.patch_dir` is the active build's patch, so there is an active build.
+    const files = try sourcetable.gameFiles(ctx.allocator, current.active.?.selection.source, current.active.?.selection.client_version);
+    const patch = game_mod.installPatch(ctx.allocator, ctx.io, where.patch_dir, where.game.folder, files, null) catch |err| switch (err) {
+        error.PatchFilesMissing => return game_mod.explainAntivirusFor(ctx.allocator, ctx.events, where.game.folder, ctx.layout.root, current.active.?.selection.source, current.active.?.selection.client_version),
         else => |e| return e,
     };
     current.patch_files = patch.files;

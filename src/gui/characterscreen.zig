@@ -602,10 +602,15 @@ pub const saved_at: i64 = 1790622917 - 3600;
 /// onwards; none for a null), each save last written at `saved_at`. It and the helpers above are
 /// shared with characteractions.zig's tests.
 pub fn withCharacters(a: std.mem.Allocator, saves: []const ?[]const u8) !*World {
+    return withCharactersOn(a, saves, .battlestats);
+}
+
+/// `withCharacters` on `source`; on Kaysanrooms the tables are in `server\`.
+pub fn withCharactersOn(a: std.mem.Allocator, saves: []const ?[]const u8, source_kind: @import("../catalog.zig").Source) !*World {
     const io = testing.io;
-    const world = try unlock.withSaves(a, saves);
+    const world = try unlock.withSavesOn(a, saves, source_kind);
     const selection = (try world.state()).active.?.selection;
-    const source = try (layout_mod.Layout{ .root = world.root }).serverSource(a, io, selection);
+    const source = try (layout_mod.Layout{ .root = world.root }).serverCode(a, io, selection);
     const table = try std.fs.path.join(a, &.{ source, "assets", "filecfg", "AvatarBaseTemplateTb.zon" });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = table, .data = test_avatars });
     try world.tmp.dir.writeFile(io, .{ .sub_path = "ZZZPSTools/gameinfo.json", .data = test_gameinfo });

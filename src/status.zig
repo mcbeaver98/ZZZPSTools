@@ -9,9 +9,11 @@ const hosts = @import("hosts.zig");
 const layout_mod = @import("layout.zig");
 const logger_mod = @import("logger.zig");
 const liveaudio = @import("liveaudio.zig");
+const mirror = @import("mirror.zig");
 const net_mod = @import("net.zig");
 const players = @import("players.zig");
 const servers = @import("servers.zig");
+const sourcetable = @import("sourcetable.zig");
 const state_mod = @import("state.zig");
 const words = @import("words.zig");
 const Events = @import("events.zig").Events;
@@ -115,7 +117,10 @@ pub const Newer = struct { version: []const u8, installable: ?Installable };
 pub const Installable = struct { url: []const u8, size: u64, sha256: [64]u8 };
 
 /// A failed request: its error and the network's last failure, copied when it happened.
-pub const Problem = struct { err: anyerror, failure: ?net_mod.Failure };
+pub const Problem = struct { err: anyerror, failure: ?net_mod.Failure, copy: ?CopyNames = null };
+
+/// The site and title of a repo's copy, set when the problem is the copy's failed update.
+pub const CopyNames = struct { site: []const u8, title: []const u8 };
 
 /// Says `status`: reads and fetches everything, then prints it. Fetching takes seconds, so it
 /// first says it's checking; the window uses `gather` and `print` and has its own progress.
@@ -174,7 +179,12 @@ fn refreshCatalog(ctx: Context, root: std.Io.Dir, current: *state_mod.State, ins
     // Another server's site that can't be read doesn't matter here: only the log says so.
     for (fetched.missed) |missed| if (missed.source != installed)
         ctx.events.note("The list of versions for {s} couldn't be downloaded ({s}), so its saved part is kept.", .{ missed.source.title(), @errorName(missed.err) });
-    const own = fetched.missedFor(installed);
+    // A part read from a copy that couldn't be updated is used and saved; the installed server's
+    // is its problem, since its newest commits may be missing.
+    for (fetched.stale) |stale| if (stale.source != installed)
+        ctx.events.note("The list of versions for {s} was read from ZZZPSTools' copy of its repo, which couldn't be updated ({s}).", .{ stale.source.title(), @errorName(stale.err) });
+    const missed_own = fetched.missedFor(installed);
+    const own = missed_own orelse fetched.staleFor(installed);
     // The list's time is when the installed server's part was fetched.
     const catalog_time = if (own == null) ctx.now else current.catalog_time;
     if (!fetched.none()) {
@@ -199,8 +209,13 @@ fn refreshCatalog(ctx: Context, root: std.Io.Dir, current: *state_mod.State, ins
         .listing = fetched.listing,
         .fresh = own == null,
         .catalog_time = catalog_time,
-        .problem = if (own) |missed| .{ .err = missed.err, .failure = missed.failure } else null,
+        .problem = if (own) |missed| .{ .err = missed.err, .failure = missed.failure, .copy = if (missed_own == null) copyNames(installed) else null } else null,
     };
+}
+
+fn copyNames(installed: catalog.Source) CopyNames {
+    const repo = sourcetable.of(installed).server_repo;
+    return .{ .site = repo.site, .title = mirror.titleOf(repo) };
 }
 
 fn short(commit: []const u8) []const u8 {
@@ -288,7 +303,8 @@ fn gatherGame(ctx: Context, current: state_mod.State, known: state_mod.Game, fou
         .found = found,
         .stopped = stopped,
         .logger = try logger_mod.describe(ctx.allocator, ctx.io, ctx.system, ctx.layout, current, version),
-        .patch_problem = try game.checkPatch(ctx.allocator, ctx.io, known.folder, current.patch_files),
+        // Only asked with an active build (`gatherInstall`).
+        .patch_problem = try game.checkPatch(ctx.allocator, ctx.io, known.folder, try sourcetable.gameFiles(ctx.allocator, current.active.?.selection.source, current.active.?.selection.client_version), current.patch_files),
     };
 }
 
@@ -343,6 +359,7 @@ fn printLogger(events: Events, combat_logger: logger_mod.Report, game_version: [
         .gone => if (combat_logger.has_copy) {
             events.say(.warning, "Combat logger: missing from the game folder. `ZZZPSTools run` asks whether to put it back.", .{});
         } else events.say(.warning, "Combat logger: missing from the game folder. `ZZZPSTools run` puts the normal thaumiel.dll back.", .{}),
+        .bundled => events.say(.info, "Combat logger: part of Kaysanrooms", .{}),
         .upstream => events.say(.info, "Combat logger: thaumiel.dll in the game folder is one, and Upstream remielle doesn't use it. `ZZZPSTools run` puts the normal thaumiel.dll back.", .{}),
     }
 }
@@ -369,7 +386,7 @@ fn printLiveAudio(events: Events, live_audio: ?LiveAudio) void {
 }
 
 fn gatherPlayers(ctx: Context, active: catalog.Entry) !Players {
-    const source = try ctx.layout.serverSource(ctx.allocator, ctx.io, active);
+    const source = try ctx.layout.serverCode(ctx.allocator, ctx.io, active);
     const config_path = try std.fs.path.join(ctx.allocator, &.{ source, "gamesv", "config.zon" });
     const config = std.Io.Dir.cwd().readFileAlloc(ctx.io, config_path, ctx.allocator, .limited(1024 * 1024)) catch "";
     const base_uid = players.baseUid(ctx.allocator, config);
@@ -469,11 +486,20 @@ fn printRelease(events: Events, version: []const u8, release: Release) void {
     }
 }
 
+/// The warning for a failed version list: the copy's line when the copy couldn't be updated
+/// (chosen by network or local failure), else the saved-list line.
+pub fn problemLine(allocator: std.mem.Allocator, problem: Problem) ![]const u8 {
+    const copy = problem.copy orelse return "Can't check for updates right now, so the saved list of versions is used. It may be out of date.";
+    if (problem.failure != null) return std.fmt.allocPrint(allocator, mirror.stale_words, .{ copy.site, copy.title });
+    return std.fmt.allocPrint(allocator, mirror.stale_local_words, .{copy.title});
+}
+
 /// Says `facts` exactly as `status` always has.
 pub fn print(allocator: std.mem.Allocator, events: Events, facts: Facts) !void {
     if (facts.install) |install| {
         if (install.catalog_problem) |problem| {
-            events.say(.warning, "Can't check for updates right now, so the saved list of versions is used. It may be out of date.", .{});
+            const line = try problemLine(allocator, problem);
+            events.say(.warning, "{s}", .{line});
             words.reason(events, problem.err, if (problem.failure) |*failure| failure else null);
         }
         try printVersions(allocator, events, install);
@@ -814,7 +840,7 @@ test "status keeps what another window saved while it checked for updates" {
     var fake: net_mod.Fake = .{ .allocator = allocator };
     try testing.addRemote(allocator, &fake);
     var recorder: Recorder = .init(allocator, &.{});
-    const refreshed = try refreshCatalog(.{ .allocator = allocator, .io = io, .layout = .{ .root = root }, .net = fake.net(), .system = no_windows.system(), .events = recorder.events(), .now = 1790622917, .version = "0.1.0", .offered = &hosts.sources }, tmp.dir, &current, .battlestats);
+    const refreshed = try refreshCatalog(.{ .allocator = allocator, .io = io, .layout = .{ .root = root }, .net = fake.net(), .system = no_windows.system(), .events = recorder.events(), .now = 1790622917, .version = "0.1.0", .offered = &testing.two_servers }, tmp.dir, &current, .battlestats);
     try std.testing.expect(refreshed.fresh);
     const saved = try state_mod.load(allocator, io, tmp.dir);
     try std.testing.expectEqualStrings("c", saved.active.?.folder);
@@ -1165,6 +1191,8 @@ const LoggerScene = struct {
     unknown_game: bool = false,
     /// The installed server is Upstream remielle.
     upstream: bool = false,
+    /// The installed server is Kaysanrooms.
+    kaysanrooms: bool = false,
 };
 
 fn statusOf(allocator: std.mem.Allocator, scene: LoggerScene) !*Recorder {
@@ -1183,6 +1211,7 @@ fn statusOf(allocator: std.mem.Allocator, scene: LoggerScene) !*Recorder {
     try tmp.dir.writeFile(io, .{ .sub_path = "recorded", .data = scene.recorded orelse scene.dll orelse "patch" });
     var selection = state_mod.sample_entry;
     if (scene.upstream) selection.source = .remielle;
+    if (scene.kaysanrooms) selection.source = .kaysanrooms;
     const launcher = try net_mod.sha256File(io, try std.fs.path.join(allocator, &.{ game_path, "remielle.exe" }));
     const recorded = try net_mod.sha256File(io, try std.fs.path.join(allocator, &.{ root, "recorded" }));
     try state_mod.save(io, tmp.dir, .{
@@ -1198,6 +1227,18 @@ fn statusOf(allocator: std.mem.Allocator, scene: LoggerScene) !*Recorder {
     recorder.* = .init(allocator, &.{});
     try run(.{ .allocator = allocator, .io = io, .layout = .{ .root = root }, .net = fake.net(), .system = windows.system(), .events = recorder.events(), .now = 0, .version = "0.1.0" });
     return recorder;
+}
+
+test "status on Kaysanrooms names its logger" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const recorder = try statusOf(a, .{ .kaysanrooms = true });
+    try std.testing.expect(recorder.saw("info: Combat logger: part of Kaysanrooms\n"));
+    // Even with a logger dropped in the game folder: Kaysanrooms never uses it.
+    const dropped = try statusOf(a, .{ .kaysanrooms = true, .dll = try logger.fakeLogger(a, "CNBetaWin3.3.4", "a"), .recorded = "patch" });
+    try std.testing.expect(dropped.saw("info: Combat logger: part of Kaysanrooms\n"));
+    try std.testing.expect(!dropped.saw("asks whether to keep it"));
 }
 
 test "status says nothing about a logger nobody has" {
@@ -1632,7 +1673,7 @@ test "a failed check is a fact, said in its place" {
     var recorder: Recorder = .init(a, &.{});
     var ctx = world.context(a, &recorder);
     // Both servers read: one site fails, the other answers.
-    ctx.offered = &hosts.sources;
+    ctx.offered = &testing.two_servers;
     const facts = try gather(ctx);
     try std.testing.expectEqual(@as(usize, 0), recorder.log.written().len);
     const problem = facts.install.?.catalog_problem.?;
@@ -1653,4 +1694,89 @@ test "a failed check is a fact, said in its place" {
     try std.testing.expectEqual(@as(usize, 0), scene.recorder.log.written().len);
     try std.testing.expect(unreachable_facts.install == null);
     try std.testing.expectEqual(@as(u16, 500), unreachable_facts.release.unreachable_now.failure.?.status);
+}
+
+test "a blocked gitlab.com is only a note for a Battle-stats install" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const scene = try richScene(a);
+    defer scene.tmp.cleanup();
+    try scene.fake.failWith("https://gitlab.com/", .{ .status = 403 }, 100);
+    var ctx = scene.context(a);
+    ctx.offered = &catalog.offered;
+    const facts = try gather(ctx);
+    const install = facts.install.?;
+    try std.testing.expect(install.catalog_problem == null);
+    // Battle-stats' part was fetched just now (the scene's clock says 0).
+    try std.testing.expectEqual(@as(i64, 0), install.catalog_time);
+    try std.testing.expect(hasVersion(install.listing.entries, .battlestats, "CNBetaWin3.3.4"));
+    try std.testing.expect(scene.recorder.noted("The list of versions for Kaysanrooms couldn't be downloaded"));
+    try print(a, scene.recorder.events(), facts);
+    var lines = std.mem.splitScalar(u8, scene.recorder.log.written(), '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "warning:")) try std.testing.expect(std.mem.indexOf(u8, line, "Kaysanrooms") == null);
+    }
+}
+
+test "status on Kaysanrooms with a copy that can't be updated names gitlab.com and keeps the copy's list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const scene = try Scene.open(a);
+    defer scene.tmp.cleanup();
+    try state_mod.save(io, scene.tmp.dir, .{ .active = .{ .folder = "k", .selection = testing.kaysanEntry(.kaysanrooms) }, .catalog_time = 1790000000 });
+    try testing.addKaysanrooms(a, &scene.fake);
+    // The copy is made, then a new command finds gitlab.com refusing.
+    scene.fake.copies = try testing.copiesAt(a, scene.root);
+    var ctx = scene.context(a);
+    ctx.offered = &catalog.offered;
+    _ = try gather(ctx);
+    // The saved list is emptied, so only the copy can give the list.
+    var emptied = try state_mod.load(a, io, scene.tmp.dir);
+    emptied.catalog = &.{};
+    emptied.heads = &.{};
+    try state_mod.save(io, scene.tmp.dir, emptied);
+    scene.fake.copies = try testing.copiesAt(a, scene.root);
+    try scene.fake.failWith("https://gitlab.com/", .{ .status = 429 }, std.math.maxInt(usize));
+    ctx = scene.context(a);
+    ctx.offered = &catalog.offered;
+    const facts = try gather(ctx);
+    const install = facts.install.?;
+    try std.testing.expect(install.catalog_problem != null);
+    try std.testing.expectEqual(error.RateLimited, install.catalog_problem.?.err);
+    try std.testing.expect(hasVersion(install.listing.entries, .kaysanrooms, "CNBetaWin3.5.2"));
+    try std.testing.expect(hasVersion(install.listing.entries, .kaysanrooms_no_voices, "CNBetaWin3.5.2"));
+    // The copy's list is saved.
+    const saved = try state_mod.load(a, io, scene.tmp.dir);
+    try std.testing.expect(hasVersion(saved.catalog, .kaysanrooms_no_voices, "CNBetaWin3.5.2"));
+    try print(a, scene.recorder.events(), facts);
+    try std.testing.expect(scene.recorder.saw("warning: gitlab.com is limiting downloads from this connection."));
+}
+
+test "a stale Kaysanrooms copy is said as the copy, not the saved list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const scene = try Scene.open(a);
+    defer scene.tmp.cleanup();
+    try state_mod.save(io, scene.tmp.dir, .{ .active = .{ .folder = "k", .selection = testing.kaysanEntry(.kaysanrooms) }, .catalog_time = 1790000000 });
+    try testing.addKaysanrooms(a, &scene.fake);
+    scene.fake.copies = try testing.copiesAt(a, scene.root);
+    var ctx = scene.context(a);
+    ctx.offered = &catalog.offered;
+    _ = try gather(ctx);
+    scene.fake.copies = try testing.copiesAt(a, scene.root);
+    try scene.fake.failWith("https://gitlab.com/", .{ .status = 429 }, std.math.maxInt(usize));
+    ctx = scene.context(a);
+    ctx.offered = &catalog.offered;
+    const facts = try gather(ctx);
+    try std.testing.expectEqualStrings("Kaysanrooms", facts.install.?.catalog_problem.?.copy.?.title);
+    try print(a, scene.recorder.events(), facts);
+    const said = scene.recorder.log.written();
+    try std.testing.expect(std.mem.indexOf(u8, said, "warning: Can't reach gitlab.com to update ZZZPSTools' copy of Kaysanrooms, so its newest commits may be missing.\n") != null);
+    try std.testing.expect(scene.recorder.saw("warning: gitlab.com is limiting downloads from this connection."));
+    try std.testing.expect(std.mem.indexOf(u8, said, "saved list of versions") == null);
 }

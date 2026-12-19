@@ -359,7 +359,7 @@ fn createRun(ctx: changes.Context, args: std.json.Value) anyerror!void {
     const first: usize = if (shape.which == 0) 0 else shape.which - 1;
     const last: usize = if (shape.which == 0) 6 else shape.which;
 
-    const tables = try items_mod.load(a, ctx.io, try ctx.layout.serverSource(a, ctx.io, ctx.selection), names);
+    const tables = try items_mod.load(a, ctx.io, try ctx.layout.serverCode(a, ctx.io, ctx.selection), names);
     const listed = try discscreen.setIdsIn(a, tables);
     for (first..last) |i| {
         if (halfSet(six, i)) |set| if (std.mem.indexOfScalar(u32, listed, set) == null) return error.NotUnderstood;

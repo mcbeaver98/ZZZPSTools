@@ -6,6 +6,8 @@ const battlelogs = @import("battlelogs.zig");
 const battlereport = @import("battlereport.zig");
 const builder = @import("builder.zig");
 const catalog = @import("catalog.zig");
+const clientpin = @import("clientpin.zig");
+const sourcetable = @import("sourcetable.zig");
 const ctl = @import("ctl.zig");
 const game = @import("game.zig");
 const launch = @import("launch.zig");
@@ -21,6 +23,7 @@ const names_mod = @import("names.zig");
 const net_mod = @import("net.zig");
 const logger_mod = @import("logger.zig");
 const loggersetup = @import("loggersetup.zig");
+const prestart = @import("prestart.zig");
 const serve = @import("serve.zig");
 const servers = @import("servers.zig");
 const state_mod = @import("state.zig");
@@ -83,6 +86,21 @@ pub const Context = struct {
     flags: Flags = .{},
     /// Whether a filed battle's loose originals may go yet (battle-log folders spec 3.4).
     gate: battlelogs.Gate = .open,
+    /// The active server's entry, set by `run`: where it writes its battle files (`data\logs`
+    /// for Battle-stats and Upstream, `data\battlestats` for Kaysanrooms). Null: `data\logs`.
+    battle_entry: ?catalog.Entry = null,
+
+    /// The name of the active server's battle folder under `data`, for the words that name it.
+    fn battleName(self: Context) []const u8 {
+        if (self.battle_entry) |entry| return sourcetable.of(entry.source).battle_folder;
+        return "logs";
+    }
+
+    /// The folder the active server writes its battle files in.
+    fn battleRoot(self: Context, allocator: std.mem.Allocator) ![]u8 {
+        if (self.battle_entry) |entry| return self.layout.battleRoot(allocator, entry);
+        return self.layout.path(allocator, &.{ "data", "logs" });
+    }
 };
 
 pub fn run(given: Context) !void {
@@ -92,7 +110,9 @@ pub fn run(given: Context) !void {
     defer root.close(io);
     var current = try state_mod.load(ctx.allocator, io, root);
     const active = current.active orelse return notSetUp(ctx);
+    ctx.battle_entry = active.selection;
     const installed = current.game orelse return notSetUp(ctx);
+    if (!sourcetable.of(active.selection.source).playable) return notPlayable(ctx, active.selection.source);
     try game.refuseSmartAppControl(ctx.events, ctx.system.smartAppControl());
     const sctx: servers.Context = .{
         .allocator = ctx.allocator,
@@ -110,7 +130,7 @@ pub fn run(given: Context) !void {
     // Made below, by `prepareLive`; declared first because `shown`'s last send reads it.
     var live: Live = .{};
     // What run is doing, for a front end that shows it: nothing before the lock.
-    var shown: Shown = .{ .events = ctx.events };
+    var shown: Shown = .{ .events = ctx.events, .state = .{ .launcher = sourcetable.of(active.selection.source).launcher } };
     shown.send();
     defer shown.phase(.stopped);
     const where: loggersetup.Where = .{
@@ -126,13 +146,28 @@ pub fn run(given: Context) !void {
     live = try prepareLive(ctx, root, &current, installed);
     shown.live = &live;
     shown.send();
-    const ports = servers.ports(ctx.allocator, io, try ctx.layout.serverSource(ctx.allocator, io, active.selection));
+    const ports = try servers.portsFor(ctx.allocator, io, ctx.layout, active.selection);
     try servers.checkPorts(sctx, ports);
+    // What a server with a prepare step (Kaysanrooms) needs before its helper starts; null for
+    // the others. A failure here starts nothing.
+    const values = try prestart.run(.{
+        .allocator = ctx.allocator,
+        .io = io,
+        .layout = ctx.layout,
+        .system = ctx.system,
+        .runner = ctx.runner,
+        .events = ctx.events,
+    }, active.selection, try ctx.layout.path(ctx.allocator, &.{ "builds", active.folder }), installed.folder);
     const names = try names_mod.get(ctx.allocator, io, ctx.net, root, ctx.events);
-    const battle_logs = active.selection.source == .battlestats;
+    const battle_logs = sourcetable.of(active.selection.source).battle_logs;
     // A kept combat logger decides when a battle's loose originals may go (combat-logger spec 3.6).
-    var keeper: logger_mod.Logger = .{ .io = io, .game_folder = installed.folder, .system = ctx.system, .events = ctx.events };
-    if (logger_kept and battle_logs) ctx.gate = keeper.gate();
+    // Kaysanrooms' own logger is part of its patch, and waits for its copy in the same way.
+    const description = sourcetable.of(active.selection.source);
+    const has_logger = logger_kept or description.logger == .bundled;
+    // The bundled logger gates the filing, so Play says it is active too.
+    if (description.logger == .bundled and battle_logs) shown.state.logger = true;
+    var keeper: logger_mod.Logger = .{ .io = io, .game_folder = installed.folder, .system = ctx.system, .events = ctx.events, .battle_name = ctx.battleName() };
+    if (has_logger and battle_logs) ctx.gate = keeper.gate();
     if (battle_logs and !names.report().checked(active.selection.client_version)) {
         ctx.events.say(.info, "Battle scores haven't been checked for {s} yet. If a battle folder's score doesn't match the game's results screen, report it.", .{active.selection.client_version});
     }
@@ -149,18 +184,18 @@ pub fn run(given: Context) !void {
         try state_mod.save(io, root, current);
     }
 
-    var battles: Battles = .{ .fields = null, .show = shown_summary, .tracker = .{ .allocator = ctx.allocator }, .logger = if (logger_kept) &keeper else null };
+    var battles: Battles = .{ .fields = null, .show = shown_summary, .tracker = .{ .allocator = ctx.allocator }, .logger = if (has_logger) &keeper else null };
     try stopIfAsked(ctx);
     if (battle_logs) {
         shown.step(.filing);
         // The report description first: the tidy names battle folders with it.
-        battles.fields = battlereport.loadFields(ctx.allocator, io, try ctx.layout.serverSource(ctx.allocator, io, active.selection), names.report());
+        battles.fields = battlereport.loadFields(ctx.allocator, io, try ctx.layout.serverCode(ctx.allocator, io, active.selection), battlereport.fieldsPathFor(ctx.allocator, active.selection), names.report());
         try tidyBattleLogs(ctx, root, names, battles.fields);
         battles.tracker = try trackBattles(ctx);
     }
     try stopIfAsked(ctx);
     shown.step(.servers);
-    const helper = try servers.start(sctx, if (console) .new_console else .hidden, logs);
+    const helper = try servers.startFor(sctx, if (console) .new_console else .hidden, logs, values);
     // From here on, anything that fails stops the servers again. Once the game has been
     // started, everyone is saved first.
     var played = false;
@@ -181,9 +216,29 @@ pub fn run(given: Context) !void {
     shown.step(.game);
 
     var status_watch: ?loggersetup.StatusWatch = null;
-    if (logger_kept) {
+    // Where the game server writes its battle logs: data\logs for Battle-stats.
+    const battle_folder = try ctx.battleRoot(ctx.allocator);
+    if (description.logger == .bundled) {
+        // The patch's own logger is told where the game server writes, as the author's Play does,
+        // and its status file is read as a kept logger's is. Its question about an older logger
+        // never comes up here, so it counts as answered.
+        status_watch = .{
+            .since_unix = 0,
+            .game_folder = installed.folder,
+            .game_version = where.game_version,
+            .answered = where.game_version,
+            .refused = "",
+            .node_warned = false,
+            .bundled = true,
+        };
+        tellBundled(ctx, installed.folder, battle_folder) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            ctx.events.say(.warning, "The combat logger couldn't be told where the battle logs are, so it may not save this session's battles.", .{});
+            words.report(ctx.events, err);
+        };
+    } else if (logger_kept) {
         // Upstream remielle writes no battle logs for the logger to find.
-        if (battle_logs) logger_mod.tellServer(ctx.allocator, io, installed.folder, try ctx.layout.path(ctx.allocator, &.{ "data", "logs" })) catch |err| {
+        if (battle_logs) logger_mod.tellServer(ctx.allocator, io, installed.folder, battle_folder) catch |err| {
             if (err == error.OutOfMemory) return err;
             ctx.events.say(.warning, "The combat logger couldn't be told where the battle logs are, so it may not save this session's battles.", .{});
             words.report(ctx.events, err);
@@ -197,7 +252,7 @@ pub fn run(given: Context) !void {
             .node_warned = try loggersetup.beforeLaunch(loggerContext(ctx), current, where, battle_logs),
         };
     }
-    try launch.start(ctx.allocator, ctx.system, ctx.events, ctx.layout.root, installed);
+    try launch.start(ctx.allocator, ctx.system, ctx.events, ctx.layout.root, installed, try sourcetable.launcherFor(ctx.allocator, active.selection.source, active.selection.client_version));
     played = true;
     live.since_unix = ctx.system.unixNow() - 5;
     if (status_watch) |*watch| watch.since_unix = live.since_unix;
@@ -214,7 +269,7 @@ pub fn run(given: Context) !void {
         },
         .never_started => {
             played = false;
-            return launch.explainNeverStarted(ctx.events, ctx.layout.root, installed);
+            return launch.explainNeverStarted(ctx.allocator, ctx.events, ctx.layout.root, installed, active.selection.source, active.selection.client_version);
         },
         .servers_ended => |code| {
             shown.stopped(false);
@@ -233,8 +288,21 @@ pub fn run(given: Context) !void {
     }
 }
 
+/// Makes `battle_folder` and writes it into the bundled logger's `server-logs.txt` in the game folder.
+fn tellBundled(ctx: Context, game_folder: []const u8, battle_folder: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(ctx.io, battle_folder);
+    try logger_mod.tellServer(ctx.allocator, ctx.io, game_folder, battle_folder);
+}
+
 fn notSetUp(ctx: Context) error{Reported} {
     ctx.events.say(.failure, "ZZZPSTools isn't set up yet. Run `ZZZPSTools setup` first.", .{});
+    return error.Reported;
+}
+
+/// Before anything starts or changes: this server is installed and built, but playing it isn't ready yet.
+fn notPlayable(ctx: Context, source: sourcetable.Source) error{Reported} {
+    ctx.events.say(.failure, "Playing on {s} isn't ready in this version of ZZZPSTools yet, so nothing was started.", .{source.name()});
+    ctx.events.say(.info, "It's installed and built; playing it comes in a later update. Until then, run Setup and pick Battle-stats to play.", .{});
     return error.Reported;
 }
 
@@ -271,13 +339,13 @@ const Battles = struct {
         self.look(ctx, allocator, names, last) catch |err| {
             if (!last) return;
             self.unchecked = true;
-            ctx.events.say(.warning, "The battle logs in data\\logs couldn't be put into their folders, so some may still be there. ZZZPSTools tries again at the next run.", .{});
+            ctx.events.say(.warning, "The battle logs in data\\{s} couldn't be put into their folders, so some may still be there. ZZZPSTools tries again at the next run.", .{ctx.battleName()});
             words.report(ctx.events, err);
         };
     }
 
     fn look(self: *Battles, ctx: Context, allocator: std.mem.Allocator, names: names_mod.Names, last: bool) !void {
-        const folder = try ctx.layout.path(allocator, &.{ "data", "logs" });
+        const folder = try ctx.battleRoot(allocator);
         var logs = std.Io.Dir.cwd().openDir(ctx.io, folder, .{ .iterate = true }) catch |err| switch (err) {
             // No battle logs yet.
             error.FileNotFound => return,
@@ -359,7 +427,7 @@ const Battles = struct {
     fn unfiled(self: *Battles, ctx: Context, number: u32, why: Why) void {
         if (self.tracker.failed.contains(number)) return;
         self.tracker.failed.put(self.tracker.allocator, number, {}) catch {};
-        sayUnfiled(ctx.events, number, why);
+        sayUnfiled(ctx.events, ctx.battleName(), number, why);
     }
 
     /// The end of the session: where its battle logs are, and how many couldn't be filed. A
@@ -367,9 +435,9 @@ const Battles = struct {
     /// left loose, state.zon lets go of it.
     fn summarize(self: *Battles, ctx: Context, root: std.Io.Dir) void {
         const done = self.tracker.done.count();
-        if (done > 0) ctx.events.say(.info, "This session's {d} battle log{s} {s} in data\\logs\\{s}.", .{ done, if (done == 1) "" else "s", if (done == 1) "is" else "are", self.session });
+        if (done > 0) ctx.events.say(.info, "This session's {d} battle log{s} {s} in data\\{s}\\{s}.", .{ done, if (done == 1) "" else "s", if (done == 1) "is" else "are", ctx.battleName(), self.session });
         const failed = self.tracker.failed.count();
-        if (failed > 0) ctx.events.say(.info, "{d} couldn't be filed and {s} still in data\\logs; ZZZPSTools tries again at the next run.", .{ failed, if (failed == 1) "is" else "are" });
+        if (failed > 0) ctx.events.say(.info, "{d} couldn't be filed and {s} still in data\\{s}; ZZZPSTools tries again at the next run.", .{ failed, if (failed == 1) "is" else "are", ctx.battleName() });
         if (failed > 0 or self.unchecked) return;
         // A session left in state.zon does no harm: the next run finds nothing of it loose, and
         // replaces it when its servers start.
@@ -389,19 +457,19 @@ const Why = union(enum) {
 };
 
 /// Says that battle `number`'s logs couldn't be put into their folder, and why.
-fn sayUnfiled(events: Events, number: u32, why: Why) void {
-    events.say(.warning, "Battle {d}'s logs couldn't be put into their folder, so they're still in data\\logs. ZZZPSTools tries again at the next run.", .{number});
-    sayWhy(events, why);
+fn sayUnfiled(events: Events, folder: []const u8, number: u32, why: Why) void {
+    events.say(.warning, "Battle {d}'s logs couldn't be put into their folder, so they're still in data\\{s}. ZZZPSTools tries again at the next run.", .{ number, folder });
+    sayWhy(events, folder, why);
 }
 
 /// Says why a battle couldn't be filed, and for a different file in its battle folder, what to do.
-fn sayWhy(events: Events, why: Why) void {
+fn sayWhy(events: Events, folder: []const u8, why: Why) void {
     switch (why) {
         .failed => |err| words.report(events, err),
         .changed => events.say(.info, "One of its files kept changing while it was copied, so the copy didn't match it.", .{}),
         .clash => |clash| {
-            events.say(.info, "A different {s} is already in its battle folder, data\\logs\\{s}\\{s}, and ZZZPSTools never replaces a file there.", .{ clash.found.file, clash.session, clash.found.folder });
-            events.say(.info, "Compare the two files, then move the one directly in data\\logs somewhere else, or delete whichever is wrong.", .{});
+            events.say(.info, "A different {s} is already in its battle folder, data\\{s}\\{s}\\{s}, and ZZZPSTools never replaces a file there.", .{ clash.found.file, folder, clash.session, clash.found.folder });
+            events.say(.info, "Compare the two files, then move the one directly in data\\{s} somewhere else, or delete whichever is wrong.", .{folder});
         },
     }
 }
@@ -410,7 +478,7 @@ fn sayWhy(events: Events, why: Why) void {
 /// session's are told apart from them. When data\logs can't be looked in, that's said, and
 /// nothing is noted: run carries on.
 fn trackBattles(ctx: Context) !battlelogs.Tracker {
-    var logs = std.Io.Dir.cwd().openDir(ctx.io, try ctx.layout.path(ctx.allocator, &.{ "data", "logs" }), .{ .iterate = true }) catch |err| switch (err) {
+    var logs = std.Io.Dir.cwd().openDir(ctx.io, try ctx.battleRoot(ctx.allocator), .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return battlelogs.Tracker.init(ctx.allocator, ctx.io, null),
         else => |e| return untracked(ctx, e),
     };
@@ -423,7 +491,7 @@ fn trackBattles(ctx: Context) !battlelogs.Tracker {
 
 /// `trackBattles` couldn't look in data\logs: said, and nothing is noted.
 fn untracked(ctx: Context, err: anyerror) battlelogs.Tracker {
-    ctx.events.say(.warning, "ZZZPSTools couldn't look in data\\logs before the servers started, so a battle log left there from an earlier session may be shown and filed as one of this session's.", .{});
+    ctx.events.say(.warning, "ZZZPSTools couldn't look in data\\{s} before the servers started, so a battle log left there from an earlier session may be shown and filed as one of this session's.", .{ctx.battleName()});
     words.report(ctx.events, err);
     return .{ .allocator = ctx.allocator };
 }
@@ -433,7 +501,7 @@ fn untracked(ctx: Context, err: anyerror) battlelogs.Tracker {
 fn nameSession(ctx: Context, root: std.Io.Dir) ![]const u8 {
     var buffer: [19]u8 = undefined;
     const wanted = battlelogs.sessionName(&buffer, ctx.system.localTime(ctx.system.unixNow()));
-    const logs: ?std.Io.Dir = std.Io.Dir.cwd().openDir(ctx.io, try ctx.layout.path(ctx.allocator, &.{ "data", "logs" }), .{}) catch |err| switch (err) {
+    const logs: ?std.Io.Dir = std.Io.Dir.cwd().openDir(ctx.io, try ctx.battleRoot(ctx.allocator), .{}) catch |err| switch (err) {
         error.FileNotFound => null,
         else => |e| return e,
     };
@@ -463,8 +531,9 @@ fn checkClient(ctx: Context, installed: state_mod.Game, selection: catalog.Entry
         return error.Reported;
     };
     const version = if (identity) |found| found.version else "";
-    if (!std.mem.eql(u8, version, selection.client_version)) {
-        const again = "Run `ZZZPSTools setup` again: it can update the game with an update file (.ziff or hdiff package), or install a version for this game.";
+    const same = std.mem.eql(u8, version, selection.client_version);
+    const again = "Run `ZZZPSTools setup` again: it can update the game with an update file (.ziff or hdiff package), or install a version for this game.";
+    if (!same) {
         if (version.len == 0) {
             ctx.events.say(.failure, "Can't tell which version the game in {s} is.", .{installed.folder});
             ctx.events.say(.info, again, .{});
@@ -475,6 +544,10 @@ fn checkClient(ctx: Context, installed: state_mod.Game, selection: catalog.Entry
             game.sayStoppedUpdate(ctx.events, .failure, record, version);
             return error.Reported;
         }
+    }
+    // A pinned server's game is checked every time, and one that isn't its client is never started anyway.
+    try checkPinnedClient(ctx, installed, version, selection);
+    if (!same) {
         // A known version that differs can be started anyway (spec 3.8): a build installed on purpose
         // for another version, or a game the official launcher updated.
         ctx.events.say(.warning, "The game is {s}, but the installed server is for {s}.", .{ version, selection.client_version });
@@ -490,6 +563,18 @@ fn checkClient(ctx: Context, installed: state_mod.Game, selection: catalog.Entry
     return version;
 }
 
+/// For a server that pins the game's GameAssembly.dll (spec 7b): the game in `installed` against
+/// the pin in the installed source, for its version and its file. Any version that isn't the
+/// commit's, even one with the same numbers, is refused: "Start anyway?" is never offered there.
+/// Does nothing for a server with no pin.
+fn checkPinnedClient(ctx: Context, installed: state_mod.Game, version: []const u8, selection: catalog.Entry) !void {
+    const pattern = sourcetable.of(selection.source).client_pin orelse return;
+    try clientpin.checkGame(ctx.allocator, ctx.io, ctx.events, try ctx.layout.serverSource(ctx.allocator, ctx.io, selection), installed.folder, version, selection);
+    if (std.mem.eql(u8, version, selection.client_version)) return;
+    const pin_file = try sourcetable.named(ctx.allocator, pattern, selection.client_version);
+    return clientpin.refuse(ctx.events, selection.source, selection.client_version, installed.folder, selection.server.commit, pin_file, .{ .other_version = version });
+}
+
 fn loggerContext(ctx: Context) loggersetup.Context {
     return .{ .allocator = ctx.allocator, .io = ctx.io, .layout = ctx.layout, .events = ctx.events, .system = ctx.system };
 }
@@ -502,40 +587,50 @@ fn checkPatch(ctx: Context, root: std.Io.Dir, current: *state_mod.State, where: 
     const installed = where.game;
     const was = current.*;
     const swaps = loggerContext(ctx);
-    const allowed = loggersetup.allowed(current.*);
-    if (ctx.flags.logger) |on| {
-        // `--logger` is refused on Upstream; `--no-logger` has nothing to add to what follows there.
-        if (on) try loggersetup.turnOn(swaps, root, current, where) else if (allowed) try loggersetup.turnOff(swaps, root, current, where);
-    }
-    if (!allowed) {
-        try loggersetup.leaveUpstream(swaps, root, current, where);
-    } else if (try game.checkFile(ctx.allocator, ctx.io, installed.folder, current.patch_files, "thaumiel.dll")) |dll| {
-        if (dll.missing and current.combat_logger) {
-            _ = try loggersetup.offerBack(swaps, root, current, where);
-        } else {
-            const path = try std.fs.path.join(ctx.allocator, &.{ installed.folder, "thaumiel.dll" });
-            current.combat_logger = false;
-            if (!dll.missing and logger_mod.isLogger(ctx.allocator, ctx.io, path)) try loggersetup.askKeep(swaps, root, current, where);
+    const source = current.active.?.selection.source;
+    const logger = sourcetable.of(source).logger;
+    if (logger == .bundled) {
+        // Its logger is part of the patch: a player's own thaumiel.dll is left alone, and so is the stored choice.
+        if (ctx.flags.logger != null) ctx.events.say(.info, "On {s}, the combat logger is part of the patch, so `--logger` and `--no-logger` change nothing.", .{source.name()});
+    } else {
+        const allowed = loggersetup.allowed(current.*);
+        if (ctx.flags.logger) |on| {
+            // `--logger` is refused on Upstream; `--no-logger` has nothing to add to what follows there.
+            if (on) try loggersetup.turnOn(swaps, root, current, where) else if (allowed) try loggersetup.turnOff(swaps, root, current, where);
         }
-    } else if (ctx.flags.logger orelse true) {
-        // `--no-logger` has just tried, and said so if it couldn't.
-        try loggersetup.keepCopy(swaps, current.*, where);
+        if (logger.replacesPlayerDll()) {
+            try loggersetup.leaveUpstream(swaps, root, current, where);
+        } else if (try game.checkFile(ctx.allocator, ctx.io, installed.folder, current.patch_files, "thaumiel.dll")) |dll| {
+            if (dll.missing and current.combat_logger) {
+                _ = try loggersetup.offerBack(swaps, root, current, where);
+            } else {
+                const path = try std.fs.path.join(ctx.allocator, &.{ installed.folder, "thaumiel.dll" });
+                current.combat_logger = false;
+                if (!dll.missing and logger_mod.isLogger(ctx.allocator, ctx.io, path)) try loggersetup.askKeep(swaps, root, current, where);
+            }
+        } else if (ctx.flags.logger orelse true) {
+            // `--no-logger` has just tried, and said so if it couldn't.
+            try loggersetup.keepCopy(swaps, current.*, where);
+        }
     }
-    const problem = try game.checkPatch(ctx.allocator, ctx.io, installed.folder, current.patch_files) orelse {
+    // `run` has an active build, and `where.patch_dir` is its patch.
+    const files = try sourcetable.gameFiles(ctx.allocator, current.active.?.selection.source, current.active.?.selection.client_version);
+    const problem = try game.checkPatch(ctx.allocator, ctx.io, installed.folder, files, current.patch_files) orelse {
         if (current.combat_logger != was.combat_logger or current.patch_files.ptr != was.patch_files.ptr) try state_mod.save(ctx.io, root, current.*);
-        try loggersetup.checkVersion(swaps, root, current, where);
-        return current.combat_logger;
+        if (logger.keepsPlayerDll()) try loggersetup.checkVersion(swaps, root, current, where);
+        return logger != .bundled and current.combat_logger;
     };
     ctx.events.say(.info, "{s} in the game folder is {s}, so the patch is being reinstalled...", .{ problem.name, if (problem.missing) "missing" else "not the installed version" });
-    const patch = game.installPatch(ctx.allocator, ctx.io, where.patch_dir, installed.folder, state_mod.loggerHash(current.*)) catch |err| switch (err) {
-        error.PatchFilesMissing => return game.explainAntivirus(ctx.events, installed.folder, ctx.layout.root, null),
+    const patch = game.installPatch(ctx.allocator, ctx.io, where.patch_dir, installed.folder, files, if (logger == .bundled) null else state_mod.loggerHash(current.*)) catch |err| switch (err) {
+        error.PatchFilesMissing => return game.explainAntivirusFor(ctx.allocator, ctx.events, installed.folder, ctx.layout.root, current.active.?.selection.source, current.active.?.selection.client_version),
         else => |e| return e,
     };
     current.patch_files = patch.files;
-    current.combat_logger = patch.logger_kept;
+    // Battle-stats' choice stays as stored while a server with its own logger is in use.
+    if (logger != .bundled) current.combat_logger = patch.logger_kept;
     try state_mod.save(ctx.io, root, current.*);
-    try loggersetup.checkVersion(swaps, root, current, where);
-    return current.combat_logger;
+    if (logger.keepsPlayerDll()) try loggersetup.checkVersion(swaps, root, current, where);
+    return logger != .bundled and current.combat_logger;
 }
 
 /// The server numbers battle logs from 1 again each time it starts, so before the servers
@@ -548,7 +643,7 @@ fn checkPatch(ctx: Context, root: std.Io.Dir, current: *state_mod.State, where: 
 ///   here: the new session would overwrite it.
 /// A data\logs that's there but can't be looked in stops run too: what's in it can't be checked.
 fn tidyBattleLogs(ctx: Context, root: std.Io.Dir, names: names_mod.Names, fields: ?battlereport.Fields) !void {
-    const path = try ctx.layout.path(ctx.allocator, &.{ "data", "logs" });
+    const path = try ctx.battleRoot(ctx.allocator);
     var dir = std.Io.Dir.cwd().openDir(ctx.io, path, .{ .iterate = true }) catch |err| switch (err) {
         // The first run: nothing to tidy.
         error.FileNotFound => return,
@@ -566,7 +661,7 @@ fn tidyBattleLogs(ctx: Context, root: std.Io.Dir, names: names_mod.Names, fields
         error.OutOfMemory => return err,
         // Only a warning: the loose battles below are still checked.
         else => |e| {
-            ctx.events.say(.warning, "ZZZPSTools couldn't look through the older session folders in data\\logs, so their battle logs weren't put into battle folders. ZZZPSTools tries again at the next run.", .{});
+            ctx.events.say(.warning, "ZZZPSTools couldn't look through the older session folders in data\\{s}, so their battle logs weren't put into battle folders. ZZZPSTools tries again at the next run.", .{ctx.battleName()});
             words.report(ctx.events, e);
         },
     };
@@ -592,14 +687,14 @@ fn fileOlder(ctx: Context, filer: battlelogs.Filer, logs: battlelogs.Place) !voi
     const older = try battlelogs.fileOlderFolders(filer, logs);
     if (older.battles > 0) ctx.events.say(.info, "Your earlier battle logs ({d} in {d} session{s}) were put into battle folders, one per battle.", .{ older.battles, older.sessions, if (older.sessions == 1) "" else "s" });
     for (older.problems) |folder| {
-        ctx.events.say(.warning, "Some battle logs in data\\logs\\{s} couldn't be put into battle folders, so they're still there. Another program may have one open; ZZZPSTools tries again at the next run.", .{folder});
+        ctx.events.say(.warning, "Some battle logs in data\\{s}\\{s} couldn't be put into battle folders, so they're still there. Another program may have one open; ZZZPSTools tries again at the next run.", .{ ctx.battleName(), folder });
     }
 }
 
 /// data\logs is there but couldn't be opened or listed, so the battles left loose in it can't
 /// be checked. run stops before the servers start: the new session could overwrite them.
 fn stopUnchecked(ctx: Context, err: anyerror) error{Reported} {
-    ctx.events.say(.failure, "The battle logs in data\\logs couldn't be checked, so the servers weren't started: the new session could overwrite them.", .{});
+    ctx.events.say(.failure, "The battle logs in data\\{s} couldn't be checked, so the servers weren't started: the new session could overwrite them.", .{ctx.battleName()});
     words.report(ctx.events, err);
     ctx.events.say(.info, close_and_run_again, .{});
     return error.Reported;
@@ -612,10 +707,10 @@ const close_and_run_again = "Close anything that has it open, then run `ZZZPSToo
 /// copies are found, and the gate decides whether its loose files go. A loose file that isn't
 /// the copy stays. A problem is said and passed over: the copies are safe.
 fn fileFiled(ctx: Context, filer: battlelogs.Filer, logs: battlelogs.Place, session: []const u8, number: u32) void {
-    const outcome = fileInSession(filer, logs, session, number) catch |err| return sayUnfiled(ctx.events, number, .{ .failed = err });
+    const outcome = fileInSession(filer, logs, session, number) catch |err| return sayUnfiled(ctx.events, ctx.battleName(), number, .{ .failed = err });
     switch (outcome) {
-        .differs => sayUnfiled(ctx.events, number, .changed),
-        .clash => |found| sayUnfiled(ctx.events, number, .{ .clash = .{ .session = session, .found = found } }),
+        .differs => sayUnfiled(ctx.events, ctx.battleName(), number, .changed),
+        .clash => |found| sayUnfiled(ctx.events, ctx.battleName(), number, .{ .clash = .{ .session = session, .found = found } }),
         .filed, .nothing => {},
     }
 }
@@ -635,7 +730,9 @@ fn fileUnfiled(ctx: Context, root: std.Io.Dir, filer: battlelogs.Filer, logs: ba
     const first = numbers[0];
     // A name that isn't a session's (state.zon edited by hand) could lead out of data\logs.
     const recorded = (try state_mod.load(filer.allocator, ctx.io, root)).battle_session;
-    const session = if (recorded != null and battlelogs.isSessionName(recorded.?)) recorded.? else blk: {
+    // state.zon holds one session for every server: it counts only when its folder is in this server's battle root.
+    const usable = recorded != null and battlelogs.isSessionName(recorded.?) and (if (logs.dir.statFile(ctx.io, recorded.?, .{})) |_| true else |_| false);
+    const session = if (usable) recorded.? else blk: {
         const since = battlelogs.earliest(ctx.io, logs.dir, numbers) catch |err| return stopUnfiled(ctx, logs.dir, first, .{ .failed = err });
         var buffer: [19]u8 = undefined;
         const wanted = battlelogs.sessionName(&buffer, ctx.system.localTime(since));
@@ -658,7 +755,7 @@ fn fileUnfiled(ctx: Context, root: std.Io.Dir, filer: battlelogs.Filer, logs: ba
             .nothing => {},
         }
     }
-    if (filed > 0) ctx.events.say(.info, "The last session's {d} battle log{s}, left in data\\logs, {s} filed into data\\logs\\{s}.", .{ filed, if (filed == 1) "" else "s", if (filed == 1) "was" else "were", session });
+    if (filed > 0) ctx.events.say(.info, "The last session's {d} battle log{s}, left in data\\{s}, {s} filed into data\\{s}\\{s}.", .{ filed, if (filed == 1) "" else "s", ctx.battleName(), if (filed == 1) "was" else "were", ctx.battleName(), session });
 }
 
 /// Battle `number`, loose in `logs` with no copy anywhere, couldn't be filed, for `why`. run
@@ -667,8 +764,8 @@ fn stopUnfiled(ctx: Context, logs: std.Io.Dir, number: u32, why: Why) error{Repo
     var buffer: [48]u8 = undefined;
     const report = std.fmt.bufPrint(&buffer, "endbattle_{d}.pb", .{number}) catch unreachable;
     const lone = if (logs.statFile(ctx.io, report, .{})) |_| false else |_| true;
-    ctx.events.say(.failure, "Battle {d} of the last session (endbattle_{d}{s}) couldn't be put into its folder in data\\logs, so the servers weren't started: the new session would overwrite it.", .{ number, number, if (lone) "_loadout.json" else ".pb" });
-    sayWhy(ctx.events, why);
+    ctx.events.say(.failure, "Battle {d} of the last session (endbattle_{d}{s}) couldn't be put into its folder in data\\{s}, so the servers weren't started: the new session would overwrite it.", .{ number, number, if (lone) "_loadout.json" else ".pb", ctx.battleName() });
+    sayWhy(ctx.events, ctx.battleName(), why);
     if (why == .clash) {
         ctx.events.say(.info, "Then run `ZZZPSTools run` again.", .{});
     } else {
@@ -874,6 +971,8 @@ const Live = struct {
 fn prepareLive(ctx: Context, root: std.Io.Dir, current: *state_mod.State, installed: state_mod.Game) !Live {
     const set_up = current.live_audio orelse return .{};
     if (!livesetup.isBeta(installed.exe_name)) return .{};
+    // Kaysanrooms with voices gets the live game's voice files put in by Setup instead.
+    if (livesetup.importsVoices(current.*)) return .{};
     var live: Live = .{ .set_up = true, .on = set_up.on, .p = try liveaudio.paths(ctx.allocator, installed.folder, installed.exe_name) };
     if (!set_up.on) return live;
     live.planned = readyLive(ctx, root, current, live.p.?) catch |err| switch (err) {
@@ -1316,7 +1415,7 @@ const World = struct {
         try patch.writeFile(io, .{ .sub_path = "thaumiel.dll", .data = "patch" });
         patch.close(io);
         const layout: layout_mod.Layout = .{ .root = self.root };
-        const installed = (try game.installPatch(allocator, io, try layout.path(allocator, &.{ "builds", build, "patch" }), self.game, null)).files;
+        const installed = (try game.installPatch(allocator, io, try layout.path(allocator, &.{ "builds", build, "patch" }), self.game, try sourcetable.gameFiles(allocator, selection.source, selection.client_version), null)).files;
         try root.createDirPath(io, "data");
         var data = try root.openDir(io, "data", .{});
         try players.writeSample(io, data, accounts, &.{"tester"});
@@ -1327,6 +1426,54 @@ const World = struct {
             .patch_files = installed,
         });
         return self;
+    }
+
+    /// Kaysanrooms (`source`) installed for CNBetaWin3.5.2 over a game with its pinned
+    /// GameAssembly.dll, a downloaded source and a built, installed patch. `accounts` as in `init`.
+    fn initKaysan(allocator: std.mem.Allocator, accounts: []const u64, source: catalog.Source) !*World {
+        const io = std.testing.io;
+        const self = try allocator.create(World);
+        self.* = .{ .allocator = allocator, .tmp = std.testing.tmpDir(.{}), .root = undefined, .game = undefined, .ctl = .{ .allocator = allocator }, .net = .{ .allocator = allocator } };
+        const base = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &self.tmp.sub_path });
+        self.root = try std.fs.path.join(allocator, &.{ base, "ZZZPSTools" });
+        self.game = try std.fs.path.join(allocator, &.{ base, "game" });
+        const selection = testing.kaysanEntry(source);
+        const layout: layout_mod.Layout = .{ .root = self.root };
+        try testing.writeKaysanGame(allocator, io, self.game, selection.client_version, testing.game_assembly_352);
+        try testing.writeKaysanSource(allocator, io, try layout.serverSource(allocator, io, selection), selection.client_version, testing.game_assembly_352, source == .kaysanrooms);
+        const build = try layout_mod.buildFolder(allocator, selection);
+        var root = try self.tmp.dir.createDirPathOpen(io, "ZZZPSTools", .{});
+        defer root.close(io);
+        var server = try root.createDirPathOpen(io, try std.fs.path.join(allocator, &.{ "builds", build, "server" }), .{});
+        for ([_][]const u8{ "remielle-dpsv.exe", "remielle-sdksv.exe", "remielle-gamesv.exe" }) |exe| try server.writeFile(io, .{ .sub_path = exe, .data = exe });
+        server.close(io);
+        var patch = try root.createDirPathOpen(io, try std.fs.path.join(allocator, &.{ "builds", build, "patch" }), .{});
+        for ([_][]const u8{ "kaysan.exe", "kaysan_base_352.dll", "kaysan_ui_352.dll" }) |name| try patch.writeFile(io, .{ .sub_path = name, .data = name });
+        patch.close(io);
+        const installed = (try game.installPatch(allocator, io, try layout.path(allocator, &.{ "builds", build, "patch" }), self.game, try sourcetable.gameFiles(allocator, source, selection.client_version), null)).files;
+        try root.createDirPath(io, "data");
+        var data = try root.openDir(io, "data", .{});
+        try players.writeSample(io, data, accounts, &.{"tester"});
+        data.close(io);
+        self.system = .{ .path_programs = &.{"C:\\Python312\\python.exe"} };
+        try state_mod.save(io, root, .{
+            .game = .{ .folder = self.game, .exe_name = "ZenlessZoneZeroBeta.exe" },
+            .active = .{ .folder = build, .selection = selection },
+            .patch_files = installed,
+        });
+        return self;
+    }
+
+    /// Writes the pretend resource list the check of the game's files names, and returns the JSON
+    /// line for `ctl.prepared`, naming it by its full path as the real check does.
+    fn prepared(self: *World) ![]const u8 {
+        const io = std.testing.io;
+        const manifest = try layout_mod.cleanPath(self.allocator, io, try std.fs.path.join(self.allocator, &.{ self.root, "data", "resource-hotfix-352", "res_version" }));
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(manifest).?);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest, .data = "pretend resource list" });
+        const sha = try net_mod.sha256File(io, manifest);
+        const made: @import("prestart.zig").Prepared = .{ .path = manifest, .sha256 = &sha, .version = "CNBetaWin3.5.2", .audio_revision = "20949743", .resource_revision = "21262118" };
+        return std.fmt.allocPrint(self.allocator, "{s}\n", .{try std.json.Stringify.valueAlloc(self.allocator, made, .{})});
     }
 
     fn deinit(self: *World) void {
@@ -1354,13 +1501,34 @@ const World = struct {
 
     /// Writes (or replaces) `name` in data\logs, modified at `seconds` since 1970.
     fn writeLog(self: *World, name: []const u8, data: []const u8, seconds: i64) !void {
+        return self.writeIn("logs", name, data, seconds);
+    }
+
+    /// Writes (or replaces) `name` in data\`folder`, modified at `seconds` since 1970.
+    fn writeIn(self: *World, folder: []const u8, name: []const u8, data: []const u8, seconds: i64) !void {
         const io = std.testing.io;
-        var logs = try self.tmp.dir.createDirPathOpen(io, "ZZZPSTools/data/logs", .{});
+        var logs = try self.tmp.dir.createDirPathOpen(io, try std.fs.path.join(self.allocator, &.{ "ZZZPSTools", "data", folder }), .{});
         defer logs.close(io);
         try logs.writeFile(io, .{ .sub_path = name, .data = data });
         var written = try logs.openFile(io, name, .{ .mode = .read_write });
         defer written.close(io);
         try written.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(@as(i96, seconds) * std.time.ns_per_s) } });
+    }
+
+    /// The commit's own field list for 3.5.2 (the sample's), so Kaysanrooms' battle folders get a score and a team.
+    fn writeKaysanDesc(self: *World, source: catalog.Source) !void {
+        const io = std.testing.io;
+        const code = try (layout_mod.Layout{ .root = self.root }).serverCode(self.allocator, io, testing.kaysanEntry(source));
+        const path = try std.fs.path.join(self.allocator, &.{ code, "rmpb", "src", "pb.client352.desc.zig" });
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = battlereport.sample_desc });
+    }
+
+    /// Kaysanrooms' server saving a finished battle's report in data\battlestats, as `FakeSystem.on_launch` calls it.
+    fn kaysanBattle(context: *anyopaque) anyerror!void {
+        const self: *World = @ptrCast(@alignCast(context));
+        try self.writeIn("battlestats", "endbattle_1.pb", try battlereport.sampleReport(self.allocator), 1_792_680_100);
+        try self.writeIn("battlestats", "endbattle_1_loadout.json", "{}", 1_792_680_101);
     }
 
     /// The installed server's report description, so battle folders are named with a score and a team.
@@ -1612,6 +1780,27 @@ const World = struct {
         }
         return found.items;
     }
+
+    /// Every file under `path` with its bytes, sorted by name, to see that nothing in it changed.
+    fn snapshot(self: *World, path: []const u8) ![]const u8 {
+        const io = std.testing.io;
+        var dir = try self.tmp.dir.openDir(io, path, .{ .iterate = true });
+        defer dir.close(io);
+        var walker = try dir.walk(self.allocator);
+        defer walker.deinit();
+        var files: std.ArrayList([]const u8) = .empty;
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            const bytes = try entry.dir.readFileAlloc(io, entry.basename, self.allocator, .limited(1 << 20));
+            try files.append(self.allocator, try std.fmt.allocPrint(self.allocator, "{s}\n{s}\n", .{ entry.path, bytes }));
+        }
+        std.mem.sort([]const u8, files.items, {}, struct {
+            fn less(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.less);
+        return std.mem.concat(self.allocator, u8, files.items);
+    }
 };
 
 test "run starts the servers and the game, and stops safely when the game closes" {
@@ -1644,6 +1833,149 @@ test "run starts the servers and the game, and stops safely when the game closes
     try std.testing.expect(!world.exists("ZZZPSTools/run.lock"));
     const saved = try world.state();
     try std.testing.expect(saved.answers.show_console and !saved.answers.save_logs);
+}
+
+test "Kaysanrooms plays: prepared, four servers with run's values, the logger told, kaysan.exe as admin, all stopped when the game closes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for ([_]sourcetable.Source{ .kaysanrooms, .kaysanrooms_no_voices }) |source| {
+        const world = try World.initKaysan(allocator, &.{1}, source);
+        defer world.deinit();
+        world.ctl.prepared = .{ .ok = true, .output = try world.prepared() };
+        var recorder: Recorder = .init(allocator, &.{});
+        try world.run(&recorder, no_questions);
+        try std.testing.expect(recorder.saw("success: The servers are ready."));
+        // Python's own check, the check of the game's files and both profile checks ran before the helper started.
+        try std.testing.expectEqual(@as(usize, 4), world.ctl.others.items.len);
+        try std.testing.expectEqual(@as(usize, 8), world.system.helper_argv.len);
+        try std.testing.expectEqualStrings("serve", world.system.helper_argv[1]);
+        try std.testing.expectEqualStrings("--python", world.system.helper_argv[4]);
+        try std.testing.expectEqualStrings("C:\\Python312\\python.exe", world.system.helper_argv[5]);
+        try std.testing.expectEqualStrings("--resources", world.system.helper_argv[6]);
+        try std.testing.expect(std.mem.endsWith(u8, world.system.helper_argv[7], "\\data\\resource-hotfix-352\\res_version"));
+        try std.testing.expect(recorder.saw("Starting the game. Windows asks for permission first, because kaysan.exe needs administrator rights."));
+        try std.testing.expect(world.system.launched_at != null);
+        const told = try world.read("game/Combat Logs/.tools/server-logs.txt");
+        try std.testing.expect(std.fs.path.isAbsolute(told));
+        try std.testing.expect(std.mem.endsWith(u8, told, "\\ZZZPSTools\\data\\battlestats"));
+        try std.testing.expect(world.exists("ZZZPSTools/data/battlestats"));
+        try std.testing.expect(!recorder.saw("combat logger is on"));
+        try std.testing.expectEqualStrings("kick-player 666", world.ctl.commands.items[0]);
+        try std.testing.expect(std.mem.endsWith(u8, world.ctl.last_cwd, "\\server"));
+        try std.testing.expect(recorder.saw("success: The servers have stopped."));
+        try std.testing.expectEqual(@as(usize, 1), world.system.signals);
+        try std.testing.expectEqual(@as(usize, 0), world.system.terminated);
+        try std.testing.expect(!world.exists("ZZZPSTools/run.lock"));
+        try std.testing.expect(!recorder.saw("Upstream"));
+        try std.testing.expect(!recorder.saw("isn't ready in this version"));
+    }
+}
+
+test "Stop on Kaysanrooms kicks through server\\ before the servers stop" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for ([_]sourcetable.Source{ .kaysanrooms, .kaysanrooms_no_voices }) |source| {
+        const world = try World.initKaysan(allocator, &.{1}, source);
+        defer world.deinit();
+        world.ctl.prepared = .{ .ok = true, .output = try world.prepared() };
+        world.system.game_closes_after = null;
+        world.system.keys = &.{
+            .{ .at = 10_000, .key = 'k' },
+            .{ .at = 12_000, .key = 'q' },
+        };
+        var recorder: Recorder = .init(allocator, &.{.{ .yes_no = true }}); // The game is still running. Stop anyway? Yes.
+        try world.run(&recorder, no_questions);
+        try std.testing.expect(recorder.finished());
+        try std.testing.expect(recorder.saw("Kicked UID 666. Changes are saved; log in again to keep playing."));
+        // The kick from k, then the one before stopping, both through the commit's server folder.
+        try std.testing.expectEqual(@as(usize, 2), world.ctl.commands.items.len);
+        for (world.ctl.commands.items) |command| try std.testing.expectEqualStrings("kick-player 666", command);
+        try std.testing.expect(std.mem.endsWith(u8, world.ctl.last_cwd, "\\server"));
+        try std.testing.expectEqual(@as(usize, 1), world.system.signals);
+        try std.testing.expect(recorder.saw("success: The servers have stopped."));
+        try std.testing.expect(!world.exists("ZZZPSTools/run.lock"));
+    }
+}
+
+test "a failed check of the game's files on Kaysanrooms starts nothing and leaves nothing running" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+    defer world.deinit();
+    world.ctl.prepared = .{ .ok = false, .output = "Traceback (most recent call last):\nValueError: base descriptor mismatch\n" };
+    const before = try world.snapshot("game");
+    var recorder: Recorder = .init(allocator, &.{});
+    try std.testing.expectError(error.Reported, world.run(&recorder, no_questions));
+    try std.testing.expect(recorder.saw("failure: The check of the game's files for Kaysanrooms failed, so nothing was started.\n"));
+    try std.testing.expect(world.system.helper_window == null);
+    try std.testing.expect(world.system.helper_started_at == null);
+    try std.testing.expect(world.system.launched_at == null);
+    try std.testing.expectEqual(@as(usize, 0), world.system.signals);
+    try std.testing.expectEqual(@as(usize, 0), world.ctl.commands.items.len);
+    try std.testing.expect(!world.exists("ZZZPSTools/run.lock"));
+    try std.testing.expectEqualStrings(before, try world.snapshot("game"));
+}
+
+test "a file server that stops while Kaysanrooms starts stops the others and is named" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+    defer world.deinit();
+    world.ctl.prepared = .{ .ok = true, .output = try world.prepared() };
+    world.system.helper_ends = .{ .after = 300, .code = 13 };
+    try world.tmp.dir.createDirPath(std.testing.io, "ZZZPSTools/server-logs");
+    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ZZZPSTools/server-logs/file-server.log", .data = "Traceback (most recent call last):\nOSError: [WinError 10048] address in use\n" });
+    var recorder: Recorder = .init(allocator, &.{});
+    try std.testing.expectError(error.Reported, world.run(&recorder, .{ .console = false, .logs = true }));
+    try std.testing.expect(recorder.saw("failure: The file server stopped with an error, so the other servers were stopped too."));
+    try std.testing.expect(recorder.saw("file-server.log):\nTraceback (most recent call last):\nOSError: [WinError 10048] address in use"));
+    try std.testing.expectEqualStrings("--logs", world.system.helper_argv[4]);
+    try std.testing.expectEqualStrings("--python", world.system.helper_argv[5]);
+    try std.testing.expect(world.system.launched_at == null);
+    try std.testing.expect(!world.exists("game/Combat Logs/.tools/server-logs.txt"));
+    try std.testing.expectEqual(@as(usize, 0), world.ctl.commands.items.len);
+    try std.testing.expect(!world.exists("ZZZPSTools/run.lock"));
+}
+
+test "a declined UAC prompt on Kaysanrooms stops all four servers again" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms_no_voices);
+    defer world.deinit();
+    world.ctl.prepared = .{ .ok = true, .output = try world.prepared() };
+    world.system.elevation = .declined;
+    var recorder: Recorder = .init(allocator, &.{});
+    try std.testing.expectError(error.Reported, world.run(&recorder, no_questions));
+    try std.testing.expect(recorder.saw("failure: The permission prompt was declined, so the game wasn't started."));
+    try std.testing.expect(recorder.saw("info: kaysan.exe needs administrator rights to start the game with the patch. Run `ZZZPSTools run` again and choose Yes."));
+    try std.testing.expect(recorder.saw("success: The servers have stopped."));
+    try std.testing.expectEqual(@as(usize, 1), world.system.signals);
+    try std.testing.expectEqual(@as(usize, 0), world.system.terminated);
+    try std.testing.expect(world.system.helper_ended_at != null);
+    // Nobody could have played, so nobody was kicked.
+    try std.testing.expectEqual(@as(usize, 0), world.ctl.commands.items.len);
+    try std.testing.expect(!world.exists("ZZZPSTools/run.lock"));
+}
+
+test "Battle-stats runs no Python and its helper is told nothing new" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.init(allocator, &.{1});
+    defer world.deinit();
+    var recorder: Recorder = .init(allocator, &.{});
+    try world.run(&recorder, no_questions);
+    try std.testing.expectEqual(@as(usize, 0), world.ctl.others.items.len);
+    try std.testing.expectEqual(@as(usize, 4), world.system.helper_argv.len);
+    try std.testing.expect(!world.exists("game/Combat Logs/.tools/server-logs.txt"));
+    try std.testing.expect(!world.exists("ZZZPSTools/data/battlestats"));
+    try std.testing.expect(!recorder.saw("Python"));
+    try std.testing.expect(world.system.launched_at != null);
 }
 
 test "options skip the questions, and the answers are remembered" {
@@ -2877,6 +3209,135 @@ test "a game of the wrong version stops run before anything starts" {
     try std.testing.expect(!world.exists("ZZZPSTools/run.lock"));
 }
 
+/// What `checkClient` and `checkPatch` are given on Kaysanrooms: the state, the game and where
+/// the patch is.
+fn kaysanChecks(world: *World) !struct { current: state_mod.State, where: loggersetup.Where } {
+    const current = try world.state();
+    return .{ .current = current, .where = .{
+        .game = current.game.?,
+        .game_version = "CNBetaWin3.5.2",
+        .patch_dir = try std.fs.path.join(world.allocator, &.{ world.root, "builds", current.active.?.folder, "patch" }),
+    } };
+}
+
+test "on Kaysanrooms, a game that isn't the pinned client is refused, with no Start anyway?" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+    defer world.deinit();
+    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "game/GameAssembly.dll", .data = testing.game_assembly_351 });
+    var recorder: Recorder = .init(allocator, &.{});
+    const checks = try kaysanChecks(world);
+    try std.testing.expectError(error.Reported, checkClient(world.ctxFor(&recorder, .{}), checks.where.game, checks.current.active.?.selection, checks.current));
+    try std.testing.expect(recorder.saw("failure: This Kaysanrooms commit works only with the CNBetaWin3.5.2 game whose GameAssembly.dll its author pinned"));
+    try std.testing.expect(!recorder.saw("Start anyway?"));
+}
+
+test "on Kaysanrooms, a game of another version is refused, not offered Start anyway?" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms_no_voices);
+    defer world.deinit();
+    try testing.writeKaysanGame(allocator, std.testing.io, world.game, "CNBetaWin3.5.1", testing.game_assembly_352);
+    var recorder: Recorder = .init(allocator, &.{});
+    const checks = try kaysanChecks(world);
+    try std.testing.expectError(error.Reported, checkClient(world.ctxFor(&recorder, .{}), checks.where.game, checks.current.active.?.selection, checks.current));
+    try std.testing.expect(recorder.saw("failure: This Kaysanrooms (no voices) commit is for CNBetaWin3.5.2, but the game in "));
+    try std.testing.expect(recorder.saw(" is CNBetaWin3.5.1, so nothing was changed."));
+    try std.testing.expect(!recorder.saw("Start anyway?"));
+    try std.testing.expect(!recorder.asked("Start anyway?"));
+}
+
+test "on Kaysanrooms, a version that differs only in its prefix is refused, not offered Start anyway?" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+    defer world.deinit();
+    // The same numbers as the commit's CNBetaWin3.5.2, and the pinned GameAssembly.dll.
+    try testing.writeKaysanGame(allocator, std.testing.io, world.game, "OSBetaWin3.5.2", testing.game_assembly_352);
+    var recorder: Recorder = .init(allocator, &.{});
+    const checks = try kaysanChecks(world);
+    try std.testing.expectError(error.Reported, checkClient(world.ctxFor(&recorder, .{}), checks.where.game, checks.current.active.?.selection, checks.current));
+    try std.testing.expect(recorder.saw("failure: This Kaysanrooms commit is for CNBetaWin3.5.2, but the game in "));
+    try std.testing.expect(recorder.saw(" is OSBetaWin3.5.2, so nothing was changed."));
+    try std.testing.expect(!recorder.saw("Start anyway?"));
+    try std.testing.expect(!recorder.asked("Start anyway?"));
+    try std.testing.expect(!recorder.saw("most likely won't connect"));
+}
+
+test "on Kaysanrooms, the pinned client passes and gives the game's version" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+    defer world.deinit();
+    var recorder: Recorder = .init(allocator, &.{});
+    const checks = try kaysanChecks(world);
+    const version = try checkClient(world.ctxFor(&recorder, .{}), checks.where.game, checks.current.active.?.selection, checks.current);
+    try std.testing.expectEqualStrings("CNBetaWin3.5.2", version);
+    try std.testing.expectEqual(@as(usize, 0), recorder.log.written().len);
+}
+
+test "on Kaysanrooms, a player's own thaumiel.dll logger is left alone and not asked about" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+    defer world.deinit();
+    const sha = try world.dropLogger("a");
+    var checks = try kaysanChecks(world);
+    checks.current.combat_logger = true;
+    var recorder: Recorder = .init(allocator, &.{});
+    var root = try std.Io.Dir.cwd().openDir(std.testing.io, world.root, .{});
+    defer root.close(std.testing.io);
+    try std.testing.expect(!try checkPatch(world.ctxFor(&recorder, .{}), root, &checks.current, checks.where));
+    try std.testing.expect(checks.current.combat_logger);
+    const after = try net_mod.sha256File(std.testing.io, try std.fs.path.join(allocator, &.{ world.game, "thaumiel.dll" }));
+    try std.testing.expectEqualStrings(sha, &after);
+    try std.testing.expect(!recorder.saw("Upstream"));
+    try std.testing.expect(!recorder.saw("combat logger is on"));
+    try std.testing.expectEqual(@as(usize, 0), recorder.log.written().len);
+}
+
+test "--logger and --no-logger on Kaysanrooms change nothing and say so" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+    defer world.deinit();
+    const sha = try world.dropLogger("a");
+    for ([_]bool{ true, false }) |on| {
+        var checks = try kaysanChecks(world);
+        var recorder: Recorder = .init(allocator, &.{});
+        var root = try std.Io.Dir.cwd().openDir(std.testing.io, world.root, .{});
+        defer root.close(std.testing.io);
+        try std.testing.expect(!try checkPatch(world.ctxFor(&recorder, .{ .logger = on }), root, &checks.current, checks.where));
+        try std.testing.expect(recorder.saw("info: On Kaysanrooms, the combat logger is part of the patch, so `--logger` and `--no-logger` change nothing."));
+        const after = try net_mod.sha256File(std.testing.io, try std.fs.path.join(allocator, &.{ world.game, "thaumiel.dll" }));
+        try std.testing.expectEqualStrings(sha, &after);
+    }
+}
+
+test "on Kaysanrooms, a changed patch file is reinstalled before starting" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+    defer world.deinit();
+    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "game/kaysan_ui_352.dll", .data = "tampered" });
+    var checks = try kaysanChecks(world);
+    var recorder: Recorder = .init(allocator, &.{});
+    var root = try std.Io.Dir.cwd().openDir(std.testing.io, world.root, .{});
+    defer root.close(std.testing.io);
+    try std.testing.expect(!try checkPatch(world.ctxFor(&recorder, .{}), root, &checks.current, checks.where));
+    try std.testing.expect(recorder.saw("info: kaysan_ui_352.dll in the game folder is not the installed version, so the patch is being reinstalled..."));
+    const back = try world.tmp.dir.readFileAlloc(std.testing.io, "game/kaysan_ui_352.dll", allocator, .limited(1024));
+    try std.testing.expectEqualStrings("kaysan_ui_352.dll", back);
+}
+
 /// Records an update in steps from `from` to `to` on the way to `target` in state.zon.
 fn recordSteps(world: *World, target: []const u8, from: []const u8, to: []const u8) !void {
     const io = std.testing.io;
@@ -3037,6 +3498,210 @@ test "battles from servers started by hand get a session named after their time"
     // Before the servers started.
     const log = recorder.log.written();
     try std.testing.expect(std.mem.indexOf(u8, log, "The last session's").? < std.mem.indexOf(u8, log, "The servers are ready.").?);
+}
+
+test "Kaysanrooms files its battles in data\\battlestats" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for ([_]sourcetable.Source{ .kaysanrooms, .kaysanrooms_no_voices }) |source| {
+        const world = try World.initKaysan(allocator, &.{1}, source);
+        defer world.deinit();
+        world.ctl.prepared = .{ .ok = true, .output = try world.prepared() };
+        try world.writeKaysanDesc(source);
+        // A battle left loose by an earlier session, then one ending during this run.
+        try world.writeIn("battlestats", "endbattle_1.pb", try battlereport.sampleReport(allocator), 1_792_680_000);
+        try world.writeIn("battlestats", "endbattle_1_loadout.json", "{}", 1_792_680_003);
+        world.system.on_launch = .{ .context = world, .call = World.kaysanBattle };
+        var recorder: Recorder = .init(allocator, &.{});
+        try world.run(&recorder, no_questions);
+        const older = "ZZZPSTools/data/battlestats/2026-10-22_10-40-00/B01 2887 PHX-VEL-REM";
+        try std.testing.expect(world.exists(older ++ "/endbattle_1.pb"));
+        try std.testing.expect(world.exists(older ++ "/endbattle_1_loadout.json"));
+        try std.testing.expect(!world.exists("ZZZPSTools/data/battlestats/endbattle_1.pb"));
+        try std.testing.expect(!world.exists("ZZZPSTools/data/battlestats/endbattle_1_loadout.json"));
+        // This session's battle went into its own session folder.
+        const sessions = try world.folders("ZZZPSTools/data/battlestats");
+        try std.testing.expectEqual(@as(usize, 2), sessions.len);
+        for (sessions) |name| {
+            if (std.mem.eql(u8, name, "2026-10-22_10-40-00")) continue;
+            try std.testing.expect(world.exists(try std.fs.path.join(allocator, &.{ "ZZZPSTools/data/battlestats", name, "B01 2887 PHX-VEL-REM", "endbattle_1.pb" })));
+        }
+        // data\logs is neither made nor used.
+        try std.testing.expect(!world.exists("ZZZPSTools/data/logs"));
+        try std.testing.expect((try world.state()).battle_session == null);
+    }
+}
+
+test "a session remembered from another server's folder isn't used for Kaysanrooms' leftovers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+    defer world.deinit();
+    world.ctl.prepared = .{ .ok = true, .output = try world.prepared() };
+    try world.writeKaysanDesc(.kaysanrooms);
+    // A crashed Battle-stats session: its folder exists only under data\logs.
+    try world.tmp.dir.createDirPath(std.testing.io, "ZZZPSTools/data/logs/2026-01-01_00-00-00");
+    try world.recordSession("2026-01-01_00-00-00");
+    try world.writeIn("battlestats", "endbattle_1.pb", try battlereport.sampleReport(allocator), 1_792_680_000);
+    try world.writeIn("battlestats", "endbattle_1_loadout.json", "{}", 1_792_680_003);
+    var recorder: Recorder = .init(allocator, &.{});
+    try world.run(&recorder, no_questions);
+    try std.testing.expect(!world.exists("ZZZPSTools/data/battlestats/2026-01-01_00-00-00"));
+    try std.testing.expect(world.exists("ZZZPSTools/data/battlestats/2026-10-22_10-40-00/B01 2887 PHX-VEL-REM/endbattle_1.pb"));
+}
+
+test "Kaysanrooms reports its bundled logger as active" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+    defer world.deinit();
+    world.ctl.prepared = .{ .ok = true, .output = try world.prepared() };
+    var recorder: Recorder = .init(allocator, &.{});
+    try world.run(&recorder, no_questions);
+    try std.testing.expect(recorder.staged("stopped\n"));
+    for (recorder.states.items[1..]) |reported| try std.testing.expect(reported.logger);
+}
+
+test "Kaysanrooms never touches data\\logs\\battlestats" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const folder = "ZZZPSTools/data/logs/battlestats/1797587324955022900_1";
+    for ([_]bool{ true, false }) |kaysan| {
+        const world = if (kaysan) try World.initKaysan(allocator, &.{1}, .kaysanrooms) else try World.init(allocator, &.{1});
+        defer world.deinit();
+        if (kaysan) world.ctl.prepared = .{ .ok = true, .output = try world.prepared() };
+        try world.writeIn("logs/battlestats/1797587324955022900_1", "body.pb", "raw bytes", 1_790_000_000);
+        try world.writeIn("logs/battlestats/1797587324955022900_1", "event.json", "{\"raw capture\":true}", 1_790_000_001);
+        const before = try world.tmp.dir.statFile(io, folder ++ "/body.pb", .{});
+        var recorder: Recorder = .init(allocator, &.{});
+        try world.run(&recorder, if (kaysan) no_questions else .{ .console = false, .logs = false });
+        try std.testing.expectEqualStrings("raw bytes", try world.read(folder ++ "/body.pb"));
+        try std.testing.expectEqualStrings("{\"raw capture\":true}", try world.read(folder ++ "/event.json"));
+        const after = try world.tmp.dir.statFile(io, folder ++ "/body.pb", .{});
+        try std.testing.expect(before.mtime.nanoseconds == after.mtime.nanoseconds);
+        const event = try world.tmp.dir.statFile(io, folder ++ "/event.json", .{});
+        try std.testing.expectEqual(@as(i96, 1_790_000_001) * std.time.ns_per_s, event.mtime.nanoseconds);
+        // No battle was filed from them, on either server: Kaysanrooms' own folder has no
+        // session, and Battle-stats' data\logs holds only the diagnostics folder.
+        if (kaysan) {
+            try std.testing.expectEqual(@as(usize, 0), (try world.folders("ZZZPSTools/data/battlestats")).len);
+        } else {
+            const names = try world.folders("ZZZPSTools/data/logs");
+            try std.testing.expectEqual(@as(usize, 1), names.len);
+            try std.testing.expectEqualStrings("battlestats", names[0]);
+        }
+    }
+}
+
+test "Kaysanrooms filing waits for its logger" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+    defer world.deinit();
+    world.ctl.prepared = .{ .ok = true, .output = try world.prepared() };
+    try world.writeKaysanDesc(.kaysanrooms);
+    const report = try battlereport.sampleReport(allocator);
+    // Left loose before the run, as the server saved them at 1_792_680_000 s.
+    try world.writeIn("battlestats", "endbattle_1.pb", report, 1_792_680_000);
+    try world.writeIn("battlestats", "endbattle_1_loadout.json", "{}", 1_792_680_001);
+    // The logger is still working on battle 1: its raw folder says it covers the report's time.
+    try world.tmp.dir.createDirPath(io, "game/Combat Logs/.diagnostics/2026-12-18_10-00-00/battle 1");
+    try world.tmp.dir.writeFile(io, .{ .sub_path = "game/Combat Logs/.diagnostics/2026-12-18_10-00-00/battle 1/battle.txt", .data = "awake_unix_ms=1792679990000\ndestroy_unix_ms=1792680000000\n" });
+
+    var waiting: Recorder = .init(allocator, &.{});
+    try world.run(&waiting, no_questions);
+    // Filed, but the loose files stay until the logger has its copy.
+    const sessions = try world.folders("ZZZPSTools/data/battlestats");
+    var filed: usize = 0;
+    for (sessions) |name| {
+        if (world.exists(try std.fs.path.join(allocator, &.{ "ZZZPSTools/data/battlestats", name, "B01 2887 PHX-VEL-REM", "endbattle_1.pb" }))) filed += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), filed);
+    try std.testing.expect(world.exists("ZZZPSTools/data/battlestats/endbattle_1.pb"));
+    try std.testing.expect(world.exists("ZZZPSTools/data/battlestats/endbattle_1_loadout.json"));
+
+    // The logger has its copy now: the next run lets the loose files go, and brings its files.
+    try world.tmp.dir.createDirPath(io, "game/Combat Logs/2026-12-18/Battle 1");
+    try world.tmp.dir.writeFile(io, .{ .sub_path = "game/Combat Logs/2026-12-18/Battle 1/endbattle_1.pb", .data = report });
+    try world.tmp.dir.writeFile(io, .{ .sub_path = "game/Combat Logs/2026-12-18/Battle 1/combat-log.json", .data = "{}" });
+    world.system = .{ .path_programs = &.{"C:\\Python312\\python.exe"} };
+    var done: Recorder = .init(allocator, &.{});
+    try world.run(&done, no_questions);
+    try std.testing.expect(!world.exists("ZZZPSTools/data/battlestats/endbattle_1.pb"));
+    try std.testing.expect(!world.exists("ZZZPSTools/data/battlestats/endbattle_1_loadout.json"));
+    var with_log: usize = 0;
+    for (try world.folders("ZZZPSTools/data/battlestats")) |name| {
+        if (world.exists(try std.fs.path.join(allocator, &.{ "ZZZPSTools/data/battlestats", name, "B01 2887 PHX-VEL-REM", "combat-log.json" }))) with_log += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), with_log);
+}
+
+test "Kaysanrooms' filing words name data\\battlestats, and Battle-stats' stay data\\logs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+    defer world.deinit();
+    var recorder: Recorder = .init(allocator, &.{});
+    var ctx = world.ctxFor(&recorder, .{});
+    ctx.battle_entry = testing.kaysanEntry(.kaysanrooms);
+    try std.testing.expectEqual(error.Reported, stopUnchecked(ctx, error.AccessDenied));
+    try std.testing.expect(recorder.saw("failure: The battle logs in data\\battlestats couldn't be checked, so the servers weren't started: the new session could overwrite them.\n"));
+    sayUnfiled(ctx.events, ctx.battleName(), 3, .changed);
+    try std.testing.expect(recorder.saw("warning: Battle 3's logs couldn't be put into their folder, so they're still in data\\battlestats. ZZZPSTools tries again at the next run.\n"));
+    try std.testing.expect(!recorder.saw("data\\logs"));
+
+    ctx.battle_entry = null;
+    var plain: Recorder = .init(allocator, &.{});
+    ctx.events = plain.events();
+    try std.testing.expectEqual(error.Reported, stopUnchecked(ctx, error.AccessDenied));
+    try std.testing.expect(plain.saw("failure: The battle logs in data\\logs couldn't be checked, so the servers weren't started: the new session could overwrite them.\n"));
+}
+
+test "Kaysanrooms restart keeps the earlier B01" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+    defer world.deinit();
+    world.ctl.prepared = .{ .ok = true, .output = try world.prepared() };
+    try world.writeKaysanDesc(.kaysanrooms);
+    for (0..2) |_| {
+        world.system = .{ .path_programs = &.{"C:\\Python312\\python.exe"}, .on_launch = .{ .context = world, .call = World.kaysanBattle } };
+        var recorder: Recorder = .init(allocator, &.{});
+        try world.run(&recorder, no_questions);
+    }
+    // The server numbers from 1 again each time it starts; each run's B01 is in its own session.
+    const sessions = try world.folders("ZZZPSTools/data/battlestats");
+    try std.testing.expectEqual(@as(usize, 2), sessions.len);
+    for (sessions) |name| {
+        try std.testing.expect(world.exists(try std.fs.path.join(allocator, &.{ "ZZZPSTools/data/battlestats", name, "B01 2887 PHX-VEL-REM", "endbattle_1.pb" })));
+    }
+}
+
+test "Kaysanrooms with no client field list still files battles" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+    defer world.deinit();
+    world.ctl.prepared = .{ .ok = true, .output = try world.prepared() };
+    // No pb.client352.desc.zig in the server source.
+    try world.writeIn("battlestats", "endbattle_1.pb", try battlereport.sampleReport(allocator), 1_792_680_000);
+    try world.writeIn("battlestats", "endbattle_1_loadout.json", "{}", 1_792_680_003);
+    var recorder: Recorder = .init(allocator, &.{});
+    try world.run(&recorder, no_questions);
+    const battle = "ZZZPSTools/data/battlestats/2026-10-22_10-40-00/B01 ----";
+    try std.testing.expect(world.exists(battle ++ "/endbattle_1.pb"));
+    try std.testing.expect(world.exists(battle ++ "/endbattle_1_loadout.json"));
+    try std.testing.expect(!world.exists("ZZZPSTools/data/battlestats/endbattle_1.pb"));
 }
 
 test "a crashed session's leftovers go into its own folder" {
@@ -6124,4 +6789,33 @@ test "kickNow kicks the box's UID with the same words as k" {
     try std.testing.expect(recorder.saw("info: Kicking UID 667...\n"));
     try std.testing.expectEqualStrings("kick-player 667", world.ctl.commands.items[0]);
     try std.testing.expectEqual(@as(?u32, 667), (try world.state()).answers.last_uid);
+}
+
+test "Kaysanrooms runs without live audio's swap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    inline for (.{ .kaysanrooms, .kaysanrooms_no_voices }) |source| {
+        const world = try World.initKaysan(allocator, &.{1}, source);
+        defer world.deinit();
+        world.ctl.prepared = .{ .ok = true, .output = try world.prepared() };
+        const fx = try withLiveAudio(world);
+        try checkDone(world, fx.p);
+        var at_close: AtClose = .{ .allocator = allocator, .streaming = fx.p.streaming };
+        world.system.on_game_close = .{ .context = &at_close, .call = AtClose.call };
+        var recorder: Recorder = .init(allocator, &.{});
+        try world.run(&recorder, no_questions);
+        if (source == .kaysanrooms) {
+            // No swap: the beta's own audio stays, no session was made, and live audio isn't mentioned.
+            try std.testing.expectEqualStrings("beta sfx", at_close.seen.?);
+            try std.testing.expectEqualStrings("beta sfx", try readIn(allocator, fx.p.streaming, sfx_rel));
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, fx.p.session, .{}));
+            try std.testing.expect(!try liveaudio.sessionOpen(allocator, std.testing.io, fx.p));
+            try std.testing.expect(!recorder.saw("ive audio"));
+            try std.testing.expect(!recorder.saw("  a  Turn live audio off or on"));
+        } else {
+            try std.testing.expect(recorder.saw("  a  Turn live audio off or on (it's on now)."));
+            try std.testing.expectEqualStrings("live sfx", at_close.seen.?);
+        }
+    }
 }

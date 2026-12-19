@@ -7,45 +7,63 @@ const zig_git = @import("zig_git.zig");
 /// Where a fetched pack is saved: `<dest>\.git\pkg.pack`, removed once it's checked out.
 pub const pack_folder = ".git";
 pub const pack_name = "pkg.pack";
+const index_name = "pkg.idx";
 
 /// Checks `commit` (40 hex characters) out of the pack saved at `<dest>\.git\pkg.pack` into
 /// `dest`, then deletes `<dest>\.git`, as Zig's own fetch does. A file or link that couldn't be
 /// made is `error.SourceFileNotWritten`, with the first one's path (relative to `dest`) in
 /// `unwritten`.
 pub fn checkout(allocator: std.mem.Allocator, io: std.Io, dest: []const u8, commit: []const u8, unwritten: ?*[]const u8) !void {
-    const oid = try zig_git.Oid.parse(.sha1, commit);
-    var worktree = try std.Io.Dir.cwd().openDir(io, dest, .{});
-    defer worktree.close(io);
+    _ = try zig_git.Oid.parse(.sha1, commit);
+    const pack_path = try std.fs.path.join(allocator, &.{ dest, pack_folder, pack_name });
+    const index_path = try std.fs.path.join(allocator, &.{ dest, pack_folder, index_name });
     {
-        var pack_dir = try worktree.openDir(io, pack_folder, .{});
-        defer pack_dir.close(io);
-        var pack_file = try pack_dir.openFile(io, pack_name, .{});
+        const cwd = std.Io.Dir.cwd();
+        var pack_file = try cwd.openFile(io, pack_path, .{});
         defer pack_file.close(io);
         var pack_buffer: [4096]u8 = undefined;
         var pack_reader = pack_file.reader(io, &pack_buffer);
-        var index_file = try pack_dir.createFile(io, "pkg.idx", .{ .read = true });
+        var index_file = try cwd.createFile(io, index_path, .{});
         defer index_file.close(io);
         var index_buffer: [2000]u8 = undefined;
         var index_writer = index_file.writer(io, &index_buffer);
         zig_git.indexPack(allocator, .sha1, &pack_reader, &index_writer) catch |err|
             return reason(err, pack_reader.err, index_writer.err);
-
-        var index_reader = index_file.reader(io, &index_buffer);
-        var repository: zig_git.Repository = undefined;
-        repository.init(allocator, .sha1, &pack_reader, &index_reader) catch |err|
-            return reason(err, pack_reader.err orelse index_reader.err, null);
-        defer repository.deinit();
-        var diagnostics: zig_git.Diagnostics = .{ .allocator = allocator };
-        repository.checkout(io, worktree, oid, &diagnostics) catch |err|
-            return reason(err, pack_reader.err orelse index_reader.err, null);
-        if (diagnostics.errors.items.len != 0) {
-            if (unwritten) |slot| slot.* = switch (diagnostics.errors.items[0]) {
-                inline else => |problem| problem.file_name,
-            };
-            return error.SourceFileNotWritten;
-        }
     }
+    try checkoutFrom(allocator, io, pack_path, index_path, dest, commit, unwritten);
+    var worktree = try std.Io.Dir.cwd().openDir(io, dest, .{});
+    defer worktree.close(io);
     try worktree.deleteTree(io, pack_folder);
+}
+
+/// Checks `commit` (40 hex characters) out into `dest` from the pack at `pack_path` and its index
+/// at `index_path` (the files stay as they are). Errors are `checkout`'s.
+pub fn checkoutFrom(allocator: std.mem.Allocator, io: std.Io, pack_path: []const u8, index_path: []const u8, dest: []const u8, commit: []const u8, unwritten: ?*[]const u8) !void {
+    const oid = try zig_git.Oid.parse(.sha1, commit);
+    const cwd = std.Io.Dir.cwd();
+    var worktree = try cwd.openDir(io, dest, .{});
+    defer worktree.close(io);
+    var pack_file = try cwd.openFile(io, pack_path, .{});
+    defer pack_file.close(io);
+    var pack_buffer: [4096]u8 = undefined;
+    var pack_reader = pack_file.reader(io, &pack_buffer);
+    var index_file = try cwd.openFile(io, index_path, .{});
+    defer index_file.close(io);
+    var index_buffer: [2000]u8 = undefined;
+    var index_reader = index_file.reader(io, &index_buffer);
+    var repository: zig_git.Repository = undefined;
+    repository.init(allocator, .sha1, &pack_reader, &index_reader) catch |err|
+        return reason(err, pack_reader.err orelse index_reader.err, null);
+    defer repository.deinit();
+    var diagnostics: zig_git.Diagnostics = .{ .allocator = allocator };
+    repository.checkout(io, worktree, oid, &diagnostics) catch |err|
+        return reason(err, pack_reader.err orelse index_reader.err, null);
+    if (diagnostics.errors.items.len != 0) {
+        if (unwritten) |slot| slot.* = switch (diagnostics.errors.items[0]) {
+            inline else => |problem| problem.file_name,
+        };
+        return error.SourceFileNotWritten;
+    }
 }
 
 /// Zig's git code reports a failed read or write as `ReadFailed` or `WriteFailed`. The real

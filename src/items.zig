@@ -6,6 +6,9 @@
 const std = @import("std");
 const names_mod = @import("names.zig");
 const Names = names_mod.Names;
+const layout_mod = @import("layout.zig");
+const catalog = @import("catalog.zig");
+const testing_mod = @import("testing.zig");
 
 pub const Item = struct {
     id: u32,
@@ -353,6 +356,73 @@ pub const sample_cli =
     \\        zone_id: u32,
     \\    },
 ;
+/// rmctl's `Command` at Kaysanrooms `78fc4e1`, cut down to the commands the tests read.
+pub const kaysan_cli =
+    \\pub const Command = union(enum) {
+    \\    loadout: struct { mode: enum { preview, apply }, uid: u32, path: []const u8 },
+    \\    @"kick-player": struct {
+    \\        uid: u32,
+    \\        reason: u31 = 3,
+    \\    },
+    \\    @"set-avatar-potential": struct {
+    \\        uid: u32,
+    \\        id: avatar_base.Id,
+    \\        level: u32,
+    \\    },
+    \\    @"unlock-avatar": struct {
+    \\        uid: u32,
+    \\        id: avatar_base.Id,
+    \\    },
+    \\    @"mod-avatar-meta": struct {
+    \\        field: rmnet.Operation.ModAvatarMeta.Field,
+    \\        uid: u32,
+    \\        id: avatar_base.Id,
+    \\        value: u32,
+    \\        value_extra: u32 = 0,
+    \\    },
+    \\    @"create-weapon": struct {
+    \\        player_uid: u32,
+    \\        item_id: u16,
+    \\        level: u6,
+    \\        star: u3,
+    \\        refine: u3,
+    \\    },
+    \\    @"create-equip": struct {
+    \\        player_uid: u32,
+    \\        item_id: u16,
+    \\        level: u4,
+    \\        star: u3,
+    \\        property_key_0: u16,
+    \\        property_base_value_0: u12,
+    \\        property_add_value_0: u4,
+    \\    },
+    \\    @"random-equip": struct {
+    \\        player_uid: u32,
+    \\        amount: u12,
+    \\    },
+    \\    @"mod-hadal-entrance": struct {
+    \\        entrance: enum(u32) {
+    \\            free_training = 0,
+    \\            hadal_zone_scheduled_1 = 1,
+    \\            hadal_zone_stable = 2,
+    \\            hadal_zone_defensive = 3,
+    \\            hadal_zone_ambush = 4,
+    \\            boss_challenge_trial_1 = 9,
+    \\            boss_challenge_trial_2 = 10,
+    \\            boss_challenge_trial_3 = 11,
+    \\            // 12 is an empty spacer
+    \\            hadal_zone_scheduled_2 = 13,
+    \\            hadal_zone_scheduled_3 = 14,
+    \\            // 15 is an empty spacer
+    \\            boss_challenge_adversity_1 = 16,
+    \\            boss_challenge_adversity_2 = 17,
+    \\            boss_challenge_adversity_3 = 18,
+    \\            boss_challenge_adversity_4 = 19,
+    \\        },
+    \\        zone_id: u32,
+    \\    },
+    \\};
+;
 /// The same on upstream `prod` and `0.1.x-3.1.12` (2026-10-06).
 pub const prod_cli =
     \\    @"mod-hadal-entrance": struct {
@@ -416,6 +486,40 @@ test "the item lists come from the server's tables, with names where names.json 
     try std.testing.expectEqualSlices(u32, &.{ 3110310, 3110311 }, try lists.skinsOf(allocator, 1031));
     try std.testing.expectEqualSlices(u32, &.{ 199100, 199101 }, try lists.potentialOf(allocator, 1991));
     try std.testing.expectEqual(@as(usize, 0), (try lists.potentialOf(allocator, 1011)).len);
+}
+
+test "Kaysanrooms' lists come from server\\, with all 13 Shiyu Defense / Deadly Assault entries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const layout: layout_mod.Layout = .{ .root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ZZZPSTools" }) };
+    for ([_]catalog.Source{ .kaysanrooms, .kaysanrooms_no_voices }) |source| {
+        const selection = testing_mod.kaysanEntry(source);
+        const code = try layout.serverCode(allocator, io, selection);
+        try std.testing.expect(std.mem.endsWith(u8, code, "\\server"));
+        try writeSampleSource(io, std.Io.Dir.cwd(), code);
+        // The Kaysanrooms rmctl, with every entry its enum has.
+        var dir = try std.Io.Dir.cwd().openDir(io, code, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "rmctl/src/cli.zig", .data = kaysan_cli });
+        const names = try names_mod.parse(allocator, names_mod.built_in);
+        const lists = try load(allocator, io, code, names);
+        try std.testing.expect(lists.characters.len > 0);
+        try std.testing.expect(lists.w_engines.len > 0);
+        try std.testing.expect(lists.disc_sets.len > 0);
+        // free_training (0) is in the enum, but Free training isn't offered.
+        try std.testing.expectEqual(@as(usize, 13), lists.entrances.len);
+        var adversity_4: ?u32 = null;
+        for (lists.entrances) |entrance| {
+            try std.testing.expect(!std.mem.eql(u8, entrance.name, "free_training"));
+            if (std.mem.eql(u8, entrance.name, "boss_challenge_adversity_4")) adversity_4 = entrance.number;
+        }
+        try std.testing.expectEqual(@as(?u32, 19), adversity_4);
+        try std.testing.expect(std.mem.indexOf(u8, kaysan_cli, "free_training = 0,") != null);
+    }
 }
 
 test "zones are grouped by entry, with their layers and bosses" {

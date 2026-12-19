@@ -66,6 +66,8 @@
   function logger() {
     const l = facts.logger;
     if (!l) return "";
+    // Part of the patch (Kaysanrooms): the note, and nothing to press.
+    if (l.state === "bundled") return parts.section("Combat logger", parts.row("Combat logger", l.note, ""));
     const busy = facts.busy || null;
     const off = busy !== null;
     const note = l.named ? "Made for " + l.named + "." : "";
@@ -82,15 +84,24 @@
     const busy = facts.busy || null;
     // The reason it's on comes first: it's the one the player can fix from here.
     const why = live.on ? "Turn live audio off to delete it." : busy;
-    const button = parts.button("Delete the copy", "settings.task", { off: !!why, title: why, arg: "liveaudio.delete" });
+    const del = live.copy
+      ? parts.button("Delete the copy", "settings.task", { off: !!why, title: why, arg: "liveaudio.delete" })
+      : "";
+    if (live.imports) {
+      const put = parts.button("Put in the live game's voices", "settings.task", { off: !!busy, title: busy, arg: "voices.import" });
+      const voices = parts.row("The live game's voices", live.note, put);
+      const copy = live.copy ? parts.row("The live audio copy", "A " + live.copy + " copy in the game folder.", del) : "";
+      return parts.section("Voices", voices + copy);
+    }
     const note = "A " + live.copy + " copy in the game folder." + (live.on ? " Turn live audio off on Play to delete it." : "");
-    return parts.section("Live audio", parts.row("The live game's audio", note, button));
+    return parts.section("Live audio", parts.row("The live game's audio", note, del));
   }
 
   function about() {
     const thanks = [
-      "xeondev: Remielle, the original server.",
+      "xeondev: Remielle, the original server, and Thaumiel, its patch.",
       "analytics.moe: the Battle-stats server and patch.",
+      "Kayson: Kaysanrooms, the Remielle-based server and patch for the newest CN Beta clients, with its prebuilt combat logger.",
       "DynamiByte: Zift, which updates the game.",
       "Kodie and Chewwy: live audio follows the method of their LiveAudio script.",
       "kowa: the Battles screen.",

@@ -6,6 +6,7 @@ const std = @import("std");
 const layout_mod = @import("../layout.zig");
 const lock = @import("../lock.zig");
 const servers = @import("../servers.zig");
+const sourcetable = @import("../sourcetable.zig");
 const state_mod = @import("../state.zig");
 const system_mod = @import("../system.zig");
 const testing = @import("../testing.zig");
@@ -16,14 +17,14 @@ const System = system_mod.System;
 pub const Group = enum { top, change, manage, foot };
 
 /// What a screen needs before it works.
-pub const Needs = enum { always, servers, battlestats };
+pub const Needs = enum { always, servers, battle_logs };
 
 /// One row per screen. Adding a screen is its page file plus one row here.
 pub const Screen = struct { id: []const u8, label: []const u8, group: Group, needs: Needs = .always, script: ?[]const u8 = null };
 
 pub const screens = [_]Screen{
     .{ .id = "play", .label = "Play", .group = .top, .script = "screens/play.js" },
-    .{ .id = "battles", .label = "Battles", .group = .top, .needs = .battlestats, .script = "screens/battles.js" },
+    .{ .id = "battles", .label = "Battles", .group = .top, .needs = .battle_logs, .script = "screens/battles.js" },
     .{ .id = "character", .label = "Character", .group = .change, .needs = .servers, .script = "screens/character.js" },
     .{ .id = "wengine", .label = "W-Engine", .group = .change, .needs = .servers, .script = "screens/wengine.js" },
     .{ .id = "drivedisc", .label = "Drive disc", .group = .change, .needs = .servers, .script = "screens/drivedisc.js" },
@@ -80,7 +81,7 @@ pub fn busyReason(allocator: std.mem.Allocator, running: Servers, task_label: ?[
 pub fn entries(allocator: std.mem.Allocator, facts: Facts) ![]Entry {
     var list: std.ArrayList(Entry) = .empty;
     for (screens) |screen| {
-        if (screen.needs == .battlestats and facts.upstream) continue;
+        if (screen.needs == .battle_logs and facts.upstream) continue;
         const off = screen.needs == .servers and facts.servers == .stopped;
         try list.append(allocator, .{
             .id = screen.id,
@@ -104,7 +105,7 @@ pub fn gather(allocator: std.mem.Allocator, io: std.Io, layout: Layout, system: 
     if (state_mod.load(allocator, io, root)) |current| {
         if (current.active) |active| {
             facts.set_up = true;
-            facts.upstream = active.selection.source != .battlestats;
+            facts.upstream = !sourcetable.of(active.selection.source).battle_logs;
         }
         if (current.game) |game| exe_name = game.exe_name;
     } else |err| switch (err) {

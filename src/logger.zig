@@ -7,6 +7,7 @@ const std = @import("std");
 const battlelogs = @import("battlelogs.zig");
 const game_mod = @import("game.zig");
 const layout_mod = @import("layout.zig");
+const sourcetable = @import("sourcetable.zig");
 const state_mod = @import("state.zig");
 const system_mod = @import("system.zig");
 const win = @import("win.zig");
@@ -272,6 +273,8 @@ pub const Report = struct {
         /// (gui-design spec 10): `run` puts the normal `thaumiel.dll` back. On Upstream every
         /// other state is `none`.
         upstream,
+        /// Part of the server's own patch (Kaysanrooms): nothing for the player to keep or switch.
+        bundled,
     };
 };
 
@@ -282,7 +285,8 @@ pub fn describe(allocator: std.mem.Allocator, io: std.Io, system: system_mod.Sys
     const path = try std.fs.path.join(allocator, &.{ game.folder, "thaumiel.dll" });
     const copy = readCopy(allocator, io, layout);
     const has_copy = copy != null;
-    if (current.active) |active| if (active.selection.source != .battlestats) {
+    if (current.active) |active| if (sourcetable.of(active.selection.source).logger == .bundled) return .{ .kind = .bundled };
+    if (current.active) |active| if (sourcetable.of(active.selection.source).logger.replacesPlayerDll()) {
         if (isLogger(allocator, io, path)) return .{ .kind = .upstream, .named = versionOf(allocator, io, path), .has_copy = has_copy };
         return .{ .kind = .none, .has_copy = has_copy };
     };
@@ -342,6 +346,8 @@ pub const Logger = struct {
     /// Where to say that a battle's files couldn't be copied, once.
     events: ?Events = null,
     warned: bool = false,
+    /// The server's battle folder under `data`, for the words that name it.
+    battle_name: []const u8 = "logs",
 
     pub fn gate(self: *Logger) battlelogs.Gate {
         return .{ .context = self, .allowsFn = allowsFn };
@@ -397,7 +403,7 @@ pub const Logger = struct {
         if (self.warned) return;
         self.warned = true;
         const events = self.events orelse return;
-        events.say(.warning, "A battle's combat-log files couldn't be copied into its battle folder, so its loose files stay in data\\logs for now. It's tried again at the next look.", .{});
+        events.say(.warning, "A battle's combat-log files couldn't be copied into its battle folder, so its loose files stay in data\\{s} for now. It's tried again at the next look.", .{self.battle_name});
         words.report(events, err);
     }
 

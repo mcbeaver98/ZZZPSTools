@@ -9,6 +9,7 @@ const servers = @import("../servers.zig");
 const setup = @import("../setup.zig");
 const state_mod = @import("../state.zig");
 const words = @import("../words.zig");
+const net = @import("../net.zig");
 const menu = @import("menu.zig");
 const worker = @import("worker.zig");
 
@@ -70,7 +71,7 @@ pub fn facts(look: worker.Look, _: std.json.Value) ![]const u8 {
             if (rows.len == 0) empty = nobody_text;
         } else |err| switch (err) {
             error.OutOfMemory => return err,
-            else => problem = try problemOf(a, err),
+            else => problem = try problemOf(a, err, look.net.lastFailure()),
         }
     } else empty = not_set_up_text;
 
@@ -90,8 +91,8 @@ pub fn facts(look: worker.Look, _: std.json.Value) ![]const u8 {
 
 /// The list can't be read: the words, and the reason (the command line's own words for an error
 /// with no wording, naming it).
-fn problemOf(a: std.mem.Allocator, err: anyerror) !Problem {
-    const reason = try words.reasonText(a, err, null) orelse try std.fmt.allocPrint(a, "Something unexpected went wrong. If it keeps happening, report it with this code: {s}", .{@errorName(err)});
+fn problemOf(a: std.mem.Allocator, err: anyerror, failure: ?*const net.Failure) !Problem {
+    const reason = try words.reasonText(a, err, failure) orelse try std.fmt.allocPrint(a, "Something unexpected went wrong. If it keeps happening, report it with this code: {s}", .{@errorName(err)});
     return .{ .text = cant_read_text, .reason = reason };
 }
 
@@ -286,7 +287,7 @@ test "a list that can't be read for no worded reason gives the error's code" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const got = try problemOf(a, error.SomethingOdd);
+    const got = try problemOf(a, error.SomethingOdd, null);
     try std.testing.expectEqualStrings("Can't read the list of players.", got.text);
     try std.testing.expectEqualStrings("Something unexpected went wrong. If it keeps happening, report it with this code: SomethingOdd", got.reason);
 }

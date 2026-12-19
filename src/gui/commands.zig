@@ -61,6 +61,7 @@ pub const table = [_]Command{
     settingsTask("logger.off", settingsscreen.logger_off_title, &settingsscreen.loggerOff),
     settingsTask("logger.file", settingsscreen.logger_file_title, &settingsscreen.loggerFile),
     settingsTask("liveaudio.delete", settingsscreen.delete_live_copy_title, &settingsscreen.deleteLiveCopy),
+    settingsTask("voices.import", settingsscreen.voices_import_title, &settingsscreen.voicesImport),
     .{ .name = "setup.facts", .does = .{ .look = &setupscreen.facts } },
     .{ .name = "setup", .does = .{ .task = .{ .name = "setup", .label = "Setup", .title = setupscreen.setup_title, .screen = "setup", .run = &setupscreen.setupTask, .ends = setup_ends } } },
     .{ .name = "verify", .does = .{ .task = .{ .name = "verify", .label = "Verify", .title = setupscreen.verify_title, .screen = "setup", .run = &setupscreen.verifyTask, .ends = verify_ends } } },
@@ -676,6 +677,8 @@ test "the preview offers the same servers as Setup" {
         const name = switch (source) {
             .battlestats => "battlestats",
             .remielle => "upstream",
+            .kaysanrooms => "kaysanrooms",
+            .kaysanrooms_no_voices => "kaysanrooms-no-voices",
         };
         expected = expected ++ (if (i > 0) ", " else "") ++ "\"" ++ name ++ "\"";
     }

@@ -219,7 +219,7 @@ pub const Build = struct {
         const active = current.active orelse return error.NotSetUp;
         const names = try names_mod.saved(a, look.io, root);
         const info = try gameinfo.load(a, look.io, root);
-        const tables = try items.load(a, look.io, try look.layout.serverSource(a, look.io, active.selection), names);
+        const tables = try items.load(a, look.io, try look.layout.serverCode(a, look.io, active.selection), names);
         const cache = try a.create(battlesscreen.PictureCache);
         cache.* = .{ .allocator = a, .io = look.io, .root = root };
         return .{

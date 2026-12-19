@@ -8,7 +8,7 @@ Answers to problems players have run into. If yours isn't here, see "Reporting a
 
 That's Microsoft Defender SmartScreen. ZZZPSTools isn't signed and is new to Microsoft, so SmartScreen calls it "an unrecognized app" (it hasn't found anything wrong with it). Click **More info**, then **Run anyway**. It asks once for each copy you download.
 
-Windows then asks each time the game starts whether `remielle.exe`, "an app from an unknown publisher", may make changes to your device: click **Yes**. The patch needs administrator rights to start the game.
+Windows then asks each time the game starts whether the patch's launcher (`remielle.exe`, or `kaysan.exe` on Kaysanrooms), "an app from an unknown publisher", may make changes to your device: click **Yes**. The patch needs administrator rights to start the game.
 
 These two boxes are all a fresh Windows 11 PC showed in a test (Microsoft Defender on, Smart App Control in its usual evaluation mode), and Defender found nothing.
 
@@ -22,6 +22,33 @@ The version you have keeps working whatever the message says, and nothing else i
 - **"can't be installed from inside ZZZPSTools":** that release has no zip ZZZPSTools can check. Download it from the release page instead.
 - **"ZZZPSTools.exe couldn't be unpacked from the download":** the download was fine, but antivirus software most likely stopped the new `ZZZPSTools.exe` as it was unpacked. Check the quarantine or protection history as above, then try again.
 - **The window didn't come back after updating, or `ZZZPSTools.exe` is gone:** antivirus software may have stopped the new program the first time it started. The window puts the version you had back by itself when it can, and says so. Otherwise, check the quarantine or protection history as above. Your previous version is still in the folder as `ZZZPSTools.exe.old` until ZZZPSTools next starts: rename it back to `ZZZPSTools.exe` to keep using it.
+
+## Kaysanrooms says it needs Python 3
+
+```
+Kaysanrooms needs Python 3, and it isn't installed on this PC (the Microsoft Store's python shortcut doesn't count), so nothing was changed.
+Install Python 3 from https://www.python.org/downloads/ and tick "Add python.exe to PATH" in its installer, then run Setup again.
+```
+
+`run` says the same with "to run" and "so nothing was started", and its second line ends "then run `ZZZPSTools run` again." The message names the server you picked, so with Kaysanrooms (no voices) it starts "Kaysanrooms (no voices) needs Python 3…". Kaysanrooms' file server is a Python program. The `python` shortcut the Microsoft Store puts on a PC isn't Python, so it doesn't count. Install Python 3 from python.org, tick "Add python.exe to PATH" in its installer, then run Setup (or `run`) again.
+
+## Play says port 18080 is in use
+
+```
+Port 18080, needed by the file server, is already in use by python.exe (process 1234).
+Close that program, then run `ZZZPSTools run` again. If it's remielle-dpsv.exe, remielle-sdksv.exe, remielle-gamesv.exe or python.exe, servers started some other way are still running.
+```
+
+Another program is already using a port Kaysanrooms needs; 18080 is its file server's. Close the program the first line names (close the Kaysanrooms servers if you started them some other way), then start again. In the window the line ends "then use Start servers and game again."; in the terminal, `run` says "then run `ZZZPSTools run` again."
+
+## Setup says to use the game client this commit was made for
+
+```
+This Kaysanrooms commit works only with the CNBetaWin3.5.2 game whose GameAssembly.dll its author pinned, and the one in <your folder> is a different file, so nothing was changed.
+Use the game client this commit was made for, or run Setup again and pick an older commit under Version > "An older commit..." that fits your game.
+```
+
+Some Kaysanrooms commits work with one exact game file, and yours is different (an older or newer client, or a changed file). Either use the game client that commit was made for, or run Setup again and, under Version, pick "An older commit..." and choose one that fits your game.
 
 ## Setup, Update or Play says "Smart App Control is on"
 
@@ -44,6 +71,7 @@ Your internet usually works fine when you see this. More often, something on you
 ZZZPSTools downloads from these sites:
 - **gitea.com:** the Battle-stats server and its patch;
 - **git.xeondev.com:** the upstream Remielle server and its Thaumiel patch (unavailable for now; only an install already on Upstream uses it);
+- **gitlab.com:** the Kaysanrooms server and its patch (ZZZPSTools keeps a local copy of that repo, because gitlab.com allows 60 web requests an hour);
 - **ziglang.org:** Zig, which builds the server and the patch on your PC;
 - **raw.githubusercontent.com and api.github.com:** the item names, and the check for a newer ZZZPSTools;
 - **zzz.nanoka.cc and zzz.gachabase.net:** names, rotations and pictures for the window. If they can't be reached, the window does without them; nothing else stops.
@@ -53,7 +81,7 @@ ZZZPSTools downloads from these sites:
 Paste this into PowerShell and press Enter:
 
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; foreach ($u in 'https://git.xeondev.com/api/v1/repos/remielle/thaumiel/branches?limit=50','https://gitea.com/api/v1/repos/analytics.moe/analytics-server/branches?limit=50','https://raw.githubusercontent.com/mcbeaver98/ZZZPSTools/main/data/names.json','https://ziglang.org/download/index.json') { try { "$((Invoke-WebRequest $u -UseBasicParsing).StatusCode)  $u" } catch { "FAILED  $u  $($_.Exception.Message)" } }
+[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; foreach ($u in 'https://git.xeondev.com/api/v1/repos/remielle/thaumiel/branches?limit=50','https://gitea.com/api/v1/repos/analytics.moe/analytics-server/branches?limit=50','https://raw.githubusercontent.com/mcbeaver98/ZZZPSTools/main/data/names.json','https://gitlab.com/na-group9403544/kaysanrooms','https://ziglang.org/download/index.json') { try { "$((Invoke-WebRequest $u -UseBasicParsing).StatusCode)  $u" } catch { "FAILED  $u  $($_.Exception.Message)" } }
 ```
 
 - **200:** that site works.

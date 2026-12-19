@@ -9,6 +9,7 @@ const servers = @import("servers.zig");
 const livesetup = @import("livesetup.zig");
 const logger_mod = @import("logger.zig");
 const setup = @import("setup.zig");
+const sourcetable = @import("sourcetable.zig");
 const state_mod = @import("state.zig");
 
 pub const Which = enum { clean, verify };
@@ -57,7 +58,9 @@ fn verify(ctx: setup.Context, current: state_mod.State) !void {
     const folder = current.game.?.folder;
     ctx.events.say(.info, "Checking every game file against the game's own file list (pkg_version). This reads the whole game folder, so it can take a while; Ctrl+C stops it.", .{});
     const problems = try zift.verify(ctx.allocator, ctx.io, .{ .directory = folder, .out = ctx.events.zift_out });
-    if (try game.checkPatch(ctx.allocator, ctx.io, folder, current.patch_files)) |patch| {
+    // Setup records the game folder and the active build together.
+    const files = try sourcetable.gameFiles(ctx.allocator, current.active.?.selection.source, current.active.?.selection.client_version);
+    if (try game.checkPatch(ctx.allocator, ctx.io, folder, files, current.patch_files)) |patch| {
         const combat_logger = try logger_mod.describe(ctx.allocator, ctx.io, ctx.system, ctx.layout, current, "");
         const about_logger = std.mem.eql(u8, patch.name, "thaumiel.dll");
         if (about_logger and combat_logger.kind == .unasked) {
@@ -147,6 +150,43 @@ test "verify doesn't call a logger not the installed version" {
     var no_copy: Recorder = .init(allocator, &.{});
     try run(world.context(&no_copy), .verify);
     try std.testing.expect(no_copy.saw("warning: The combat logger is missing from the game folder. `ZZZPSTools run` puts the normal thaumiel.dll back."));
+}
+
+test "verify on Kaysanrooms counts its logger as patch files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    const game_path = try world.installed();
+    try testing.addFileList(allocator, io, game_path);
+    var current = try world.state();
+    current.active.?.selection = testing.kaysanEntry(.kaysanrooms);
+    // The patch files of the build, its logger (kaysan_ui_352.dll) among them, recorded as installed.
+    const files = try sourcetable.gameFiles(allocator, .kaysanrooms, "CNBetaWin3.5.2");
+    var recorded: std.ArrayList(state_mod.FileHash) = .empty;
+    for (files) |name| {
+        try world.tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(allocator, &.{ "game", name }), .data = name });
+        const sha = try net.sha256File(io, try std.fs.path.join(allocator, &.{ game_path, name }));
+        try recorded.append(allocator, .{ .name = name, .sha256 = try allocator.dupe(u8, &sha) });
+    }
+    current.patch_files = recorded.items;
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    try state_mod.save(io, root, current);
+
+    var fine: Recorder = .init(allocator, &.{});
+    try run(world.context(&fine), .verify);
+    try std.testing.expect(fine.saw("success: Every game file is there and matches the game's file list."));
+    try std.testing.expect(!fine.saw("warning:"));
+
+    // A damaged logger file is a patch file that `run` reinstalls, and no logger is said.
+    try world.tmp.dir.deleteFile(io, "game/kaysan_ui_352.dll");
+    var damaged: Recorder = .init(allocator, &.{});
+    try run(world.context(&damaged), .verify);
+    try std.testing.expect(damaged.saw("warning: kaysan_ui_352.dll in the game folder is missing. `ZZZPSTools run` reinstalls it before starting."));
+    try std.testing.expect(!damaged.saw("ombat logger"));
 }
 
 test "verify on Upstream says a logger in the game folder goes at the next run" {

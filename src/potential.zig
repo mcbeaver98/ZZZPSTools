@@ -217,6 +217,19 @@ test "switchedOn changes only that character's entry" {
     try std.testing.expectError(error.NotInSave, switchedOn(a, before, 9999, 999901, 1));
 }
 
+test "switching Potential on keeps a picked form" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before = try savefile.sample(a, .{ .characters = &.{ 1011, 1501, 1121 }, .extra_in_character = &.{ 0x88, 0x01, 0xDE, 0x0B } });
+    const after = try switchedOn(a, before, 1501, 150101, 2);
+    const save = try savefile.parse(a, after);
+    try std.testing.expect(save.unknown_character_field == null);
+    try std.testing.expectEqual(@as(u32, 1502), save.character(1501).?.cur_form_id);
+    try std.testing.expect(save.character(1501).?.awake_enabled);
+    for ([_]u32{ 1011, 1121 }) |id| try std.testing.expectEqualSlices(u8, try entryOf(before, id), try entryOf(after, id));
+}
+
 test "switchedOn adds the fields an entry lacks, and its lengths grow when they have to" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

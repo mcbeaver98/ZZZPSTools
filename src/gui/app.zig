@@ -365,19 +365,13 @@ pub const App = struct {
             .now => |run| {
                 const data = run(self, scratch, args) catch |err| {
                     const own = if (err == error.RefusedWith) self.refusal else null;
-                    return self.refuse(scratch, id, own orelse failureText(scratch, err));
+                    return self.refuse(scratch, id, own orelse failureText(scratch, err, null));
                 };
                 self.reply(scratch, id, data);
             },
             .look => |run| switch (self.looks) {
-                .threads => LookRun.start(self, run, text) catch |err| self.refuse(scratch, id, failureText(scratch, err)),
-                .inline_for_tests => {
-                    var arena = std.heap.ArenaAllocator.init(self.gpa);
-                    defer arena.deinit();
-                    var failure: ?net_mod.Failure = null;
-                    const data = run(self.lookWith(arena.allocator(), &failure), args) catch |err| return self.refuse(scratch, id, failureText(scratch, err));
-                    self.reply(scratch, id, data);
-                },
+                .threads => LookRun.start(self, run, text) catch |err| self.refuse(scratch, id, failureText(scratch, err, null)),
+                .inline_for_tests => self.lookNow(scratch, id, run, args),
             },
             .task => |task| self.startTask(scratch, id, task, args),
         }
@@ -748,10 +742,10 @@ pub const App = struct {
     /// Starts a task row on the worker. Only one runs at a time, and the background check gives way
     /// to it. A task that ended since the last tick is noted first, before this one takes its place.
     fn startTask(self: *App, scratch: std.mem.Allocator, id: std.json.Value, task: worker.Task, args: std.json.Value) void {
-        const args_json = if (args == .null) "" else std.json.Stringify.valueAlloc(scratch, args, .{}) catch |err| return self.refuse(scratch, id, failureText(scratch, err));
+        const args_json = if (args == .null) "" else std.json.Stringify.valueAlloc(scratch, args, .{}) catch |err| return self.refuse(scratch, id, failureText(scratch, err, null));
         self.noteEndedTask();
         self.shared.worker.start(task, args_json) catch |err| {
-            if (err != error.Busy) return self.refuse(scratch, id, failureText(scratch, err));
+            if (err != error.Busy) return self.refuse(scratch, id, failureText(scratch, err, null));
             const text = self.busyRefusal(scratch, task.label) catch return;
             return self.refuse(scratch, id, text);
         };
@@ -855,12 +849,24 @@ pub const App = struct {
         return self.shared.checks.noticeNow(self.settings.show_updates, settingsfile.othersOn(self.settings), task_running);
     }
 
+    /// Runs a look here and now, as tests do, and replies.
+    fn lookNow(self: *App, scratch: std.mem.Allocator, id: std.json.Value, run: *const fn (worker.Look, std.json.Value) anyerror![]const u8, args: std.json.Value) void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        var failure: ?net_mod.Failure = null;
+        var copies: net_mod.Copies = .{ .root = self.base.layout.root, .allocator = arena.allocator() };
+        const data = run(self.lookWith(arena.allocator(), &failure, &copies), args) catch |err| return self.refuse(scratch, id, failureText(scratch, err, if (failure) |*f| f else null));
+        self.reply(scratch, id, data);
+    }
+
     /// What a look knows, with `allocator` as its memory.
-    /// `failure` is the look's own slot for its network's last failure.
-    fn lookWith(self: *App, allocator: std.mem.Allocator, failure: *?net_mod.Failure) worker.Look {
+    /// `failure` is the look's own slot for its network's last failure, and `copies` its own
+    /// record of the local git copies (each updated at most once per look).
+    fn lookWith(self: *App, allocator: std.mem.Allocator, failure: *?net_mod.Failure, copies: *net_mod.Copies) worker.Look {
         var look_net = self.base.net;
         look_net.notes = null;
         look_net.failure = failure;
+        look_net.copies = copies;
         return .{
             .allocator = allocator,
             .io = self.base.io,
@@ -1016,9 +1022,11 @@ fn loadSettings(arena: std.mem.Allocator, base: worker.Base) settingsfile.Loaded
 }
 
 /// The page's words for a command that failed: its refusal, or the program's own words, or a
-/// code to report. The window uses them for a job that failed too.
-pub fn failureText(scratch: std.mem.Allocator, err: anyerror) []const u8 {
+/// code to report. The window uses them for a job that failed too. `failure` is the look's own
+/// last network failure: when it caused `err`, the words name its site.
+pub fn failureText(scratch: std.mem.Allocator, err: anyerror, failure: ?*const net_mod.Failure) []const u8 {
     if (commands.refusal(err)) |text| return text;
+    if (words.reasonText(scratch, err, failure) catch null) |text| return text;
     if (words.text(err)) |text| return text;
     return std.fmt.allocPrint(scratch, "Something unexpected went wrong. If it keeps happening, report it with this code: {s}", .{@errorName(err)}) catch "Something unexpected went wrong.";
 }
@@ -1031,6 +1039,8 @@ const LookRun = struct {
     look: worker.Look = undefined,
     /// Where the look's network keeps its last failure.
     failure: ?net_mod.Failure = null,
+    /// The look's own record of the local git copies, in its arena.
+    copies: net_mod.Copies = undefined,
     id: std.json.Value = .null,
     args: std.json.Value = .null,
     thread: std.Thread = undefined,
@@ -1047,7 +1057,8 @@ const LookRun = struct {
         const message = try std.json.parseFromSliceLeaky(std.json.Value, a, try a.dupe(u8, text), .{});
         self.id = message.object.get("id") orelse .null;
         self.args = message.object.get("args") orelse .null;
-        self.look = app.lookWith(a, &self.failure);
+        self.copies = .{ .root = app.base.layout.root, .allocator = a };
+        self.look = app.lookWith(a, &self.failure, &self.copies);
         try app.running.ensureUnusedCapacity(app.gpa, 1);
         self.thread = try std.Thread.spawn(.{}, main, .{self});
         app.running.appendAssumeCapacity(self);
@@ -1058,7 +1069,7 @@ const LookRun = struct {
         const posted = if (self.run(self.look, self.args)) |data|
             std.json.Stringify.valueAlloc(a, .{ .reply = self.id, .ok = true, .data = commands.Raw{ .text = data } }, .{})
         else |err|
-            std.json.Stringify.valueAlloc(a, .{ .reply = self.id, .ok = false, .text = failureText(a, err) }, .{});
+            std.json.Stringify.valueAlloc(a, .{ .reply = self.id, .ok = false, .text = failureText(a, err, if (self.failure) |*f| f else null) }, .{});
         if (posted) |text| self.outbox.post(text) else |_| {}
         self.arena.deinit();
         self.done.store(true, .release);
@@ -1744,6 +1755,18 @@ test "Settings' tasks never tell the player to type a command" {
         for ([_][]const u8{ "logger.on", "logger.off", "logger.file", "liveaudio.delete" }) |name| {
             try std.testing.expectEqualStrings("failed", try f.runTask(name, &.{}));
         }
+    }
+    // Kaysanrooms (with voices): Put in the live game's voices refuses the same way.
+    {
+        var current = try world.state();
+        current.active.?.selection.source = .kaysanrooms;
+        var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+        defer root.close(io);
+        try state_mod.save(io, root, current);
+    }
+    for ([_][]const u8{ "update", "run" }) |holder| {
+        try f.writeRoot("run.lock", try std.fmt.allocPrint(a, ".{{ .command = .{s}, .pid = 900, .program = \"ZZZPSTools.exe\" }}", .{holder}));
+        try std.testing.expectEqualStrings("failed", try f.runTask("voices.import", &.{}));
     }
 
     // The window's own words were used...
@@ -2650,7 +2673,7 @@ test "a check that can't start says why" {
     defer f.app.shared.checks.gpa = gpa;
     // No memory for the check.
     f.app.shared.checks.gpa = std.testing.failing_allocator;
-    const why = failureText(f.arena.allocator(), error.OutOfMemory);
+    const why = failureText(f.arena.allocator(), error.OutOfMemory, null);
     try f.refused("update.check", null, why);
     try f.refused("update.facts", null, why);
     try std.testing.expect(!f.app.shared.checks.busy());
@@ -3681,4 +3704,55 @@ test "closing frees what was sent only after the looks that read it" {
     f.deinit();
     releaser.join();
     try std.testing.expectEqual(@as(u32, 50), look_read.load(.acquire));
+}
+
+test "a failed look names the site that refused it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const failure = net_mod.Failure.of(.rate_limited, "gitlab.com");
+    try std.testing.expectEqualStrings(
+        "gitlab.com is limiting downloads from this connection. Try again in a few minutes.",
+        failureText(a, error.RateLimited, &failure),
+    );
+    try std.testing.expectEqualStrings(
+        "GitHub is limiting downloads from this connection (60 an hour without an account). Try again in an hour.",
+        failureText(a, error.RateLimited, null),
+    );
+}
+
+/// What `seesCopiesLook` found in its look's network, for the tests.
+var look_copies: struct { set: bool = false, root: []const u8 = "", fresh: bool = false, said: bool = false } = .{};
+
+/// Notes what its network's copies are, then marks a repo as tried in them.
+fn seesCopiesLook(look: worker.Look, _: std.json.Value) anyerror![]const u8 {
+    const copies = look.net.copies orelse return "null";
+    look_copies = .{ .set = true, .root = copies.root, .fresh = copies.tried.count() == 0, .said = copies.events != null };
+    try copies.tried.put(copies.allocator, "b", .{});
+    return "null";
+}
+
+test "each look gets its own record of the repo copies, rooted at the ZZZPSTools folder" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // Inline, as tests run looks, twice: the second look's record is a new one.
+    for (0..2) |_| {
+        look_copies = .{};
+        var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer scratch.deinit();
+        f.app.lookNow(scratch.allocator(), .null, seesCopiesLook, .null);
+        try std.testing.expect(look_copies.set);
+        try std.testing.expectEqualStrings(f.world.root, look_copies.root);
+        try std.testing.expect(look_copies.fresh);
+    }
+    // On a thread of its own, as the window runs them.
+    look_copies = .{};
+    try LookRun.start(&f.app, seesCopiesLook, "{\"call\":\"character.view\",\"id\":1}");
+    f.app.joinLooks(.all);
+    try std.testing.expect(look_copies.set);
+    try std.testing.expectEqualStrings(f.world.root, look_copies.root);
+    try std.testing.expect(look_copies.fresh);
+    // A look fetches a copy without a word.
+    try std.testing.expect(!look_copies.said);
 }

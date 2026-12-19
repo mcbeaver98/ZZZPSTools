@@ -22,6 +22,8 @@ pub const Character = struct {
     awake_enabled: bool = false,
     awake_id: u32 = 0,
     show_weapon: u32 = 0,
+    /// Field 17, written by Kaysanrooms: the form the character is in; 0 when absent.
+    cur_form_id: u32 = 0,
     weapon_uid: u32 = 0,
     equipment_uids: []const u32 = &.{},
     awake_material_count: u32 = 0,
@@ -132,6 +134,7 @@ fn readCharacter(allocator: std.mem.Allocator, bytes: []const u8, unknown: *?u32
                     14 => who.awake_id = try small(raw),
                     15 => who.awake_material_count = try small(raw),
                     16 => who.show_weapon = try small(raw),
+                    17 => who.cur_form_id = try small(raw),
                     else => known = false,
                 }
             },
@@ -297,6 +300,8 @@ pub const Sample = struct {
     /// Whether the W-Engine section (field 3) and the disc section (field 4) are written.
     w_engines: bool = true,
     discs: bool = true,
+    /// Raw bytes added after the last top-level section.
+    extra_top: []const u8 = "",
 };
 
 /// Made-up save bytes for tests, written in the server's field order.
@@ -346,6 +351,7 @@ pub fn sample(allocator: std.mem.Allocator, options: Sample) ![]u8 {
     }
     try protobuf.appendMessage(&out, allocator, 5, &.{ 0x0A, 0x02, 0x08, 0x01 });
     try out.appendSlice(allocator, &.{ 0x9A, 0x06, 0x01, 0x7F }); // field 99, which no reader knows
+    try out.appendSlice(allocator, options.extra_top);
     return out.toOwnedSlice(allocator);
 }
 
@@ -427,6 +433,17 @@ test "no character section and an empty one are different" {
     try std.testing.expect(!none.has_characters);
     const empty = try parse(a, try sample(a, .{ .characters = &.{} }));
     try std.testing.expect(empty.has_characters and empty.characters.len == 0);
+}
+
+test "a character's picked form (field 17, Kaysanrooms) is known, not a format change" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // field 17 = 1502: tag 0x88 0x01, value 0xDE 0x0B
+    const save = try parse(a, try sample(a, .{ .characters = &.{ 1011, 1501 }, .extra_in_character = &.{ 0x88, 0x01, 0xDE, 0x0B } }));
+    try std.testing.expect(save.unknown_character_field == null);
+    try std.testing.expectEqual(@as(u32, 1502), save.character(1501).?.cur_form_id);
+    try std.testing.expectEqual(@as(u32, 0), (try parse(a, try sample(a, .{}))).character(1011).?.cur_form_id);
 }
 
 test "topFields names the sections a save holds" {

@@ -6,6 +6,7 @@ const std = @import("std");
 const zift = @import("zift");
 const events = @import("../events.zig");
 const log = @import("../log.zig");
+const sourcetable = @import("../sourcetable.zig");
 
 pub const Question = union(enum) {
     yes_no: struct { label: []const u8, default: bool },
@@ -499,7 +500,7 @@ pub fn runWords(allocator: std.mem.Allocator, state: events.RunState, steps: []c
                     .servers => .{ .text = "The servers are ready.", .done = done },
                     .game => .{
                         .text = "Starting the game.",
-                        .under = "Windows will ask for permission: remielle.exe needs administrator rights to start the game with the patch.",
+                        .under = try std.fmt.allocPrint(allocator, "Windows will ask for permission: {s} needs administrator rights to start the game with the patch.", .{state.launcher}),
                         .done = done,
                     },
                 };
@@ -1364,6 +1365,9 @@ test "the servers card says each phase in the mock-up's words" {
     const game = try runWords(a, .{ .phase = .starting, .step = .game }, &.{ .checking, .servers, .game }, null);
     try eql("Starting the game.", game.steps[2].text);
     try eql("Windows will ask for permission: remielle.exe needs administrator rights to start the game with the patch.", game.steps[2].under.?);
+    // Kaysanrooms starts the game with its own launcher.
+    const kaysan = try runWords(a, .{ .phase = .starting, .step = .game, .launcher = sourcetable.of(.kaysanrooms).launcher }, &.{ .checking, .servers, .game }, null);
+    try eql("Windows will ask for permission: kaysan.exe needs administrator rights to start the game with the patch.", kaysan.steps[2].under.?);
     try std.testing.expect(game.steps[0].under == null);
     try std.testing.expect(starting.live == null);
     // Kick and Live audio are off while it starts, in the words the engine refuses them with.

@@ -305,11 +305,15 @@ pub const Bench = struct {
 
     /// In place, since the page's outbox points back into it.
     pub fn init(self: *Bench, saves: []const ?[]const u8) !void {
+        return self.initOn(saves, .battlestats);
+    }
+
+    pub fn initOn(self: *Bench, saves: []const ?[]const u8, source: @import("../catalog.zig").Source) !void {
         const io = testing.io;
         self.arena = .init(testing.allocator);
         errdefer self.arena.deinit();
         const a = self.arena.allocator();
-        self.world = try characterscreen.withCharacters(a, saves);
+        self.world = try characterscreen.withCharactersOn(a, saves, source);
         self.ctl = .{ .allocator = a };
         self.system = .{};
         self.activity = .init(testing.allocator, io);
@@ -725,6 +729,26 @@ test "Unlock Seth kicks, backs up and adds them; Unlock all adds every locked on
     try testing.expectEqualStrings("kick-player 667 | kick-player 666", try b.commands());
     try testing.expectEqual(@as(usize, 2), try b.backups());
     try testing.expectEqualSlices(u8, before, try unlock.saveOf(b.world, 666));
+}
+
+test "the window's unlock on Kaysanrooms kicks through server\\, then edits the save" {
+    for ([_]@import("../catalog.zig").Source{ .kaysanrooms, .kaysanrooms_no_voices }) |source| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b: Bench = undefined;
+        try b.initOn(&.{try characterscreen.usualSave(a)}, source);
+        defer b.deinit();
+        try testing.expect((try b.save(666)).character(1121) == null);
+        try b.unlockWith("{\"uid\":\"666\",\"all\":true}");
+        try testing.expectEqualStrings("kick-player 666", try b.commands());
+        try testing.expect(std.mem.endsWith(u8, b.ctl.last_cwd, "\\server"));
+        try testing.expectEqualStrings("{\"screen\":\"character\",\"ok\":true}", try b.changed());
+        const full = try b.save(666);
+        try testing.expect(full.character(1121) != null and full.character(1271) != null);
+        try expectShown(try b.shown(), "Added Ben and Seth to UID 666's save.");
+        try testing.expectEqual(@as(usize, 1), try b.backups());
+    }
 }
 
 test "Unlock refuses before anyone is kicked, and the save is as it was" {

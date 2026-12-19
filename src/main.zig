@@ -9,6 +9,7 @@ const Console = @import("console.zig").Console;
 const gamefiles = @import("gamefiles.zig");
 const gui = @import("gui.zig");
 const livesetup = @import("livesetup.zig");
+const voiceimport = @import("voiceimport.zig");
 const importsave = @import("importsave.zig");
 const Layout = @import("layout.zig").Layout;
 const log_mod = @import("log.zig");
@@ -69,6 +70,8 @@ const usage =
     \\  status   Show what's installed, available updates, the game and its players
     \\  live-audio [on|off]
     \\           Play the beta with the live game's voices and sounds, or stop
+    \\  voices [yes]
+    \\           Kaysanrooms only: put the live game's voices into the beta
     \\  gui      Open the ZZZPSTools window
     \\  help     Show this text
     \\
@@ -81,7 +84,7 @@ const usage =
     \\
 ;
 
-pub const Command = enum { setup, status, run, ctl, update, rollback, @"import-save", logs, clean, verify, @"live-audio", @"update-tool", gui, help, serve };
+pub const Command = enum { setup, status, run, ctl, update, rollback, @"import-save", logs, clean, verify, @"live-audio", voices, @"update-tool", gui, help, serve };
 
 /// A command and the options typed after it.
 pub const Invocation = struct {
@@ -142,11 +145,11 @@ pub fn parseCommand(args: []const [:0]const u8) ?Invocation {
     const command = std.meta.stringToEnum(Command, name) orelse return null;
     const options = args[2..];
     const takes_options = switch (command) {
-        .run, .serve, .update, .@"import-save", .logs, .@"live-audio" => true,
+        .run, .serve, .update, .@"import-save", .logs, .@"live-audio", .voices => true,
         else => false,
     };
     if (options.len != 0 and !takes_options) return null;
-    if (command == .@"live-audio" and options.len > 1) return null;
+    if ((command == .@"live-audio" or command == .voices) and options.len > 1) return null;
     return .{ .command = command, .options = options };
 }
 
@@ -241,7 +244,14 @@ pub fn main(init: std.process.Init) !u8 {
     if (command == .serve) {
         const flags = serve.parseFlags(invocation.options) orelse return 1;
         const layout: Layout = .{ .root = try std.process.executableDirPathAlloc(io, arena) };
-        return serve.main(arena, io, layout, flags) catch serve.Ending.exitCode(.{ .crashed = 1 });
+        return serve.main(arena, io, layout, flags) catch |err| {
+            // The helper's console shows why it stopped (and server-logs, when saved, are the servers' own).
+            var buffer: [256]u8 = undefined;
+            var writer = std.Io.File.stdout().writer(io, &buffer);
+            writer.interface.print("The server helper stopped: {s}.\n", .{@errorName(err)}) catch {};
+            writer.interface.flush() catch {};
+            return serve.Ending.exitCode(.{ .crashed = 1 });
+        };
     }
     var http: net.Http = .init(init.gpa, io);
     defer http.deinit();
@@ -274,6 +284,9 @@ pub fn main(init: std.process.Init) !u8 {
     network.notes = events;
     // Ctrl+C ends a stalled download at once, and stops retries.
     network.stopped = zift.stopRequested;
+    // The command's record of the local git copies: each is updated at most once in it.
+    var copies: net.Copies = .{ .root = layout.root, .allocator = arena, .events = events };
+    network.copies = &copies;
     var proxy_buffer: [512]u8 = undefined;
     if (http.client.https_proxy) |proxy| events.note("{s}", .{net.describeProxy(&proxy_buffer, "https", proxy.*)});
     if (http.client.http_proxy) |proxy| events.note("{s}", .{net.describeProxy(&proxy_buffer, "http", proxy.*)});
@@ -301,6 +314,7 @@ pub fn main(init: std.process.Init) !u8 {
         }),
         .clean => gamefiles.run(install, .clean),
         .@"live-audio" => livesetup.command(install, if (invocation.options.len == 1) invocation.options[0] else null),
+        .voices => voiceimport.command(install, if (invocation.options.len == 1) invocation.options[0] else null),
         .verify => gamefiles.run(install, .verify),
         .@"update-tool" => updateTool(install),
         .status => status.run(.{ .allocator = arena, .io = io, .layout = layout, .net = network, .system = windows.system(), .events = events, .now = now, .version = version }),
@@ -417,7 +431,16 @@ test "gui is a command, and the usage says so" {
     try std.testing.expectEqual(Command.gui, parseCommand(&.{ "ZZZPSTools.exe", "gui" }).?.command);
     try std.testing.expectEqual(@as(usize, 0), parseCommand(&.{ "ZZZPSTools.exe", "gui" }).?.options.len);
     try std.testing.expect(parseCommand(&.{ "ZZZPSTools.exe", "gui", "now" }) == null);
-    try std.testing.expect(std.mem.indexOf(u8, usage, "  live-audio [on|off]\n           Play the beta with the live game's voices and sounds, or stop\n  gui      Open the ZZZPSTools window\n  help     Show this text\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "  voices [yes]\n           Kaysanrooms only: put the live game's voices into the beta\n  gui      Open the ZZZPSTools window\n  help     Show this text\n") != null);
+}
+
+test "voices takes yes or nothing, and the usage says so" {
+    const asks = parseCommand(&.{ "ZZZPSTools.exe", "voices" }).?;
+    try std.testing.expectEqual(Command.voices, asks.command);
+    try std.testing.expectEqual(@as(usize, 0), asks.options.len);
+    try std.testing.expectEqualStrings("yes", parseCommand(&.{ "ZZZPSTools.exe", "voices", "yes" }).?.options[0]);
+    try std.testing.expect(parseCommand(&.{ "ZZZPSTools.exe", "voices", "yes", "no" }) == null);
+    try std.testing.expectEqual(log_mod.Mode.fresh_at_lock, logMode(.voices));
 }
 
 test {
@@ -433,8 +456,13 @@ test {
     _ = @import("state.zig");
     _ = @import("layout.zig");
     _ = @import("net.zig");
+    _ = @import("mirror.zig");
+    _ = @import("testing.zig");
     _ = @import("log.zig");
     _ = @import("hosts.zig");
+    _ = @import("sourcetable.zig");
+    _ = @import("prebuilt.zig");
+    _ = @import("clientpin.zig");
     _ = @import("toolchain.zig");
     _ = @import("builder.zig");
     _ = @import("game.zig");
@@ -449,6 +477,8 @@ test {
     _ = @import("serve.zig");
     _ = @import("system.zig");
     _ = @import("ctl.zig");
+    _ = @import("python.zig");
+    _ = @import("prestart.zig");
     _ = @import("servers.zig");
     _ = @import("battlelogs.zig");
     _ = @import("launch.zig");
@@ -482,6 +512,7 @@ test {
     _ = @import("commits.zig");
     _ = @import("older.zig");
     _ = @import("liveaudio.zig");
+    _ = @import("voiceimport.zig");
     _ = @import("livecopy.zig");
     _ = @import("livesetup.zig");
     _ = @import("livewatch.zig");

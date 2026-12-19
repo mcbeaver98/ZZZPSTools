@@ -82,6 +82,8 @@ pub const Failure = struct {
     host_len: usize = 0,
     /// The HTTP status, when there was one.
     status: u16 = 0,
+    /// Seconds the site said to wait (`Retry-After` on a rate limit), 0 when it didn't say.
+    retry_after: u32 = 0,
     /// Zig's error name, when there was one.
     error_name: []const u8 = "",
     /// The first fake address the site was sent to, when `cause` is `.blocked`.
@@ -179,6 +181,8 @@ fn statusCause(status: u16, host: []const u8) Cause {
     // GitHub's answer for a commit id it doesn't know; another try can't help.
     if (status == 422 and std.mem.eql(u8, host, "api.github.com")) return .missing;
     if ((status == 403 or status == 429) and std.mem.eql(u8, host, "api.github.com")) return .rate_limited;
+    // GitLab answers 429 once a connection asks too much; its 403 is a real refusal.
+    if (status == 429 and std.mem.eql(u8, host, "gitlab.com")) return .rate_limited;
     if (status == 401 or status == 403) return .refused;
     if (status >= 500 and status <= 599) return .site_trouble;
     return .other;
@@ -203,6 +207,42 @@ pub const GitFetch = struct {
     unwritten: ?*[]const u8 = null,
     /// Beaten as the pack arrives, so `Net.fetchGit` can tell a stalled fetch (set by it).
     pulse: ?*Pulse = null,
+};
+
+/// One ref of a git repository (`Net.listRefs`): its full name, as `refs/heads/main`, and
+/// the 40-hex commit it points at.
+pub const GitRef = struct { name: []const u8, commit: []const u8 };
+
+/// A whole repository's history to fetch as one pack file (`Net.fetchPack`).
+pub const PackFetch = struct {
+    repo_url: []const u8,
+    /// The 40-hex commits wanted, each with all its history.
+    wants: []const []const u8,
+    /// The pack file written: deleted before each try, and on failure.
+    path: []const u8,
+    /// Progress (bytes received, total unknown) is shown as `label`.
+    events: ?Events = null,
+    label: []const u8 = "",
+    /// Beaten as the pack arrives, so `Net.fetchPack` can tell a stalled fetch (set by it).
+    pulse: ?*Pulse = null,
+};
+
+/// What one command, window look or window task knows about ZZZPSTools' local git copies
+/// (`mirror.zig`): where they live, and what this command's one update of each gave. One thread.
+pub const Copies = struct {
+    /// The ZZZPSTools folder: the copies are in its `mirrors` folder.
+    root: []const u8,
+    /// For `tried`'s keys and table: the command's, look's or task's arena.
+    allocator: std.mem.Allocator,
+    /// By repo name: the update this command made, or tried to make.
+    tried: std.StringHashMapUnmanaged(Tried) = .empty,
+    /// Where a fetch of a whole copy is said and its progress shown: the command's or task's
+    /// events. Null for window looks and background checks, which fetch without a word.
+    events: ?Events = null,
+
+    /// `err` and `failure`: why the update failed (null when it worked); `has_copy`: a copy
+    /// was there to use as it is; `said`: the player was told it may be missing commits.
+    pub const Tried = struct { err: ?anyerror = null, failure: ?Failure = null, has_copy: bool = true, said: bool = false };
 };
 
 /// When data last arrived for one try, so a try that has gone quiet can be given up on
@@ -270,13 +310,14 @@ fn Watched(comptime T: type) type {
 const Quiet = enum { stalled, stopped };
 
 /// Returns once `pulse` has been quiet for `stall_ms` (`.stalled`), or for one step while
-/// `stopped` says a stop was asked (`.stopped`), checking a few times a second.
-fn waitForQuiet(io: std.Io, pulse: *const Pulse, stall_ms: i64, stopped: ?*const fn () bool) std.Io.Cancelable!Quiet {
+/// `stopped` says a stop was asked (`.stopped`), checking a few times a second. With
+/// `stop_anytime`, a stop ends it while data still comes too, until `pulse` is done.
+fn waitForQuiet(io: std.Io, pulse: *const Pulse, stall_ms: i64, stopped: ?*const fn () bool, stop_anytime: bool) std.Io.Cancelable!Quiet {
     const step: i64 = @max(1, @min(1000, @divFloor(stall_ms, 4)));
     while (true) {
         const quiet = pulse.quietMs(io);
         if (quiet >= stall_ms) return .stalled;
-        if (quiet >= step) if (stopped) |asked| if (asked()) return .stopped;
+        if (quiet >= step or (stop_anytime and quiet >= 0)) if (stopped) |asked| if (asked()) return .stopped;
         try io.sleep(.fromMilliseconds(step), .awake);
     }
 }
@@ -300,6 +341,11 @@ pub const Net = struct {
     /// A network problem returns `error.NetworkFailed` with what was seen in `seen`; any other
     /// error (a file problem, `error.SourceFileNotWritten`) is returned as it is.
     gitFn: *const fn (context: ?*anyopaque, allocator: std.mem.Allocator, io: std.Io, fetch: GitFetch, seen: *Outcome) anyerror!u64,
+    /// Lists every ref of the repository at the URL. Errors as `gitFn`'s; null: `error.Unsupported`.
+    refsFn: ?*const fn (context: ?*anyopaque, allocator: std.mem.Allocator, io: std.Io, repo_url: []const u8, seen: *Outcome) anyerror![]GitRef = null,
+    /// Fetches a whole history into the file `fetch.path` and returns its size. Errors as
+    /// `gitFn`'s; null: `error.Unsupported`.
+    packFn: ?*const fn (context: ?*anyopaque, allocator: std.mem.Allocator, io: std.Io, fetch: PackFetch, seen: *Outcome) anyerror!u64 = null,
     /// Waits before each retry, in milliseconds: three retries, longer each time.
     retry_waits_ms: []const i64 = &.{ 1000, 3000, 9000 },
     /// Where each request's tries are written for the log (spec 4.4); null writes nothing.
@@ -307,6 +353,9 @@ pub const Net = struct {
     /// Where the last failure is kept (spec 3.4): the real or fake network's own
     /// `last_failure`. Null keeps none.
     failure: ?*?Failure = null,
+    /// Where the last answer's `Retry-After` seconds are kept (0 for none): the real or fake
+    /// network's own `retry_after`. Null reads none.
+    retry_after: ?*const u32 = null,
     /// Looks up a host's addresses for the DNS check (spec 3.2); null skips the check.
     lookupFn: ?*const fn (context: ?*anyopaque, io: std.Io, host: []const u8, out: []std.Io.net.IpAddress) anyerror!usize = null,
     /// A proxy is in use, so the proxy looks sites up, not this PC (spec 3.2).
@@ -320,6 +369,9 @@ pub const Net = struct {
     /// `error.Interrupted`, and no try is retried. One that keeps getting data finishes first.
     /// Null for background checks, which Stop isn't for.
     stopped: ?*const fn () bool = null,
+    /// The command's, look's or task's record of the local git copies (`mirror.get`); null
+    /// where nothing reads one.
+    copies: ?*Copies = null,
 
     /// The body of `url`. A failure returns its cause's error (spec 3.5) once retrying
     /// can't help (spec 3.3); `error.NotFound` for a 404.
@@ -418,6 +470,11 @@ pub const Net = struct {
     /// `error.Interrupted`. A cancel of the Io task itself cancels both and returns
     /// `error.Canceled`.
     fn watched(self: Net, io: std.Io, pulse: *const Pulse, comptime try_fn: anytype, args: anytype) Watched(@TypeOf(@call(.auto, try_fn, args))) {
+        return self.watchedStopping(io, pulse, false, try_fn, args);
+    }
+
+    /// `watched`, where with `stop_anytime` a stop ends the try while data still comes too.
+    fn watchedStopping(self: Net, io: std.Io, pulse: *const Pulse, stop_anytime: bool, comptime try_fn: anytype, args: anytype) Watched(@TypeOf(@call(.auto, try_fn, args))) {
         const Race = union(enum) {
             done: @TypeOf(@call(.auto, try_fn, args)),
             quiet: std.Io.Cancelable!Quiet,
@@ -426,7 +483,7 @@ pub const Net = struct {
         var select: std.Io.Select(Race) = .init(io, &buffer);
         // Without a second thread there's no watcher: the try alone, as `within` does.
         select.concurrent(.done, try_fn, args) catch return @call(.auto, try_fn, args);
-        select.concurrent(.quiet, waitForQuiet, .{ io, pulse, self.stall_ms, self.stopped }) catch {
+        select.concurrent(.quiet, waitForQuiet, .{ io, pulse, self.stall_ms, self.stopped, stop_anytime }) catch {
             const alone = select.await() catch |err| {
                 select.cancelDiscard();
                 return err;
@@ -446,7 +503,7 @@ pub const Net = struct {
                     return error.DownloadStalled;
                 },
                 .stopped => {
-                    self.note("  stopped while no data was coming", .{});
+                    if (stop_anytime) self.note("  stopped", .{}) else self.note("  stopped while no data was coming", .{});
                     return error.Interrupted;
                 },
             },
@@ -558,6 +615,62 @@ pub const Net = struct {
         }
     }
 
+    /// Every ref the repository's server sends (`refs/heads/` first asked for; filtering is
+    /// the caller's), with the same retries, DNS check, kept failure and stall watch as `fetchGit`.
+    pub fn listRefs(self: Net, allocator: std.mem.Allocator, io: std.Io, repo_url: []const u8) ![]GitRef {
+        if (self.refsFn == null) return error.Unsupported;
+        self.note("git ls-refs {s}", .{repo_url});
+        var tries: Tries = .{ .net = self, .io = io, .url = repo_url };
+        while (true) {
+            var seen: Outcome = undefined;
+            var pulse: Pulse = .init(io);
+            if (self.watched(io, &pulse, Net.refsOnce, .{ self, allocator, io, repo_url, &seen })) |refs| {
+                self.note("  try {d}: ok, {d} refs", .{ tries.count + 1, refs.len });
+                return refs;
+            } else |err| switch (err) {
+                error.NetworkFailed => try tries.failed(seen),
+                error.DownloadStalled => try tries.failed(.{ .err = err }),
+                else => |e| return e,
+            }
+        }
+    }
+
+    fn refsOnce(self: Net, allocator: std.mem.Allocator, io: std.Io, repo_url: []const u8, seen: *Outcome) anyerror![]GitRef {
+        return self.refsFn.?(self.context, allocator, io, repo_url, seen);
+    }
+
+    /// Fetches the whole history of `want.wants` into the file `want.path` and returns its
+    /// size, with the same tries and watch as `fetchGit`. The file is deleted before each try
+    /// and on failure; a file problem isn't retried.
+    pub fn fetchPack(self: Net, allocator: std.mem.Allocator, io: std.Io, want: PackFetch) !u64 {
+        if (self.packFn == null) return error.Unsupported;
+        self.note("git fetch {s} ({d} heads, whole history) -> {s}", .{ want.repo_url, want.wants.len, want.path });
+        const cwd = std.Io.Dir.cwd();
+        errdefer cwd.deleteFile(io, want.path) catch {};
+        var tries: Tries = .{ .net = self, .io = io, .url = want.repo_url };
+        while (true) {
+            cwd.deleteFile(io, want.path) catch |err| if (err != error.FileNotFound) return err;
+            var seen: Outcome = undefined;
+            var pulse: Pulse = .init(io);
+            var watched_fetch = want;
+            watched_fetch.pulse = &pulse;
+            // Unlike other downloads, a stop ends it while data still comes: what arrived is
+            // thrown away anyway, and a whole history is big enough to wait on for long.
+            if (self.watchedStopping(io, &pulse, true, Net.packOnce, .{ self, allocator, io, watched_fetch, &seen })) |bytes| {
+                self.note("  try {d}: ok, {d} bytes", .{ tries.count + 1, bytes });
+                return bytes;
+            } else |err| switch (err) {
+                error.NetworkFailed => try tries.failed(seen),
+                error.DownloadStalled => try tries.failed(.{ .err = err }),
+                else => |e| return e,
+            }
+        }
+    }
+
+    fn packOnce(self: Net, allocator: std.mem.Allocator, io: std.Io, want: PackFetch, seen: *Outcome) anyerror!u64 {
+        return self.packFn.?(self.context, allocator, io, want, seen);
+    }
+
     /// The last failed request's site and cause, if any request has failed (spec 3.4).
     pub fn lastFailure(self: Net) ?*const Failure {
         const kept = self.failure orelse return null;
@@ -618,6 +731,9 @@ const Tries = struct {
             .status => |status| blk: {
                 var f = Failure.of(statusCause(status, host), host);
                 f.status = status;
+                if (f.cause == .rate_limited) if (self.net.retry_after) |seconds| {
+                    f.retry_after = seconds.*;
+                };
                 self.net.note("  try {d}: HTTP {d}", .{ self.count + 1, status });
                 break :blk f;
             },
@@ -764,6 +880,8 @@ pub fn sha256File(io: std.Io, path: []const u8) ![64]u8 {
 pub const Http = struct {
     client: std.http.Client,
     last_failure: ?Failure = null,
+    /// The last 429 answer's `Retry-After`, in seconds; 0 when it had none, or the answer wasn't a 429.
+    retry_after: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) Http {
         // A big read buffer: gachabase's pages answer with about 12.5 KB of headers, more than the default 8 KB.
@@ -776,7 +894,7 @@ pub const Http = struct {
 
     /// Call after the proxies are set (`initDefaultProxies`).
     pub fn net(self: *Http) Net {
-        return .{ .context = self, .getFn = get, .gitFn = git, .lookupFn = lookup, .failure = &self.last_failure, .proxied = self.client.https_proxy != null or self.client.http_proxy != null };
+        return .{ .context = self, .getFn = get, .gitFn = git, .refsFn = refs, .packFn = pack, .lookupFn = lookup, .failure = &self.last_failure, .retry_after = &self.retry_after, .proxied = self.client.https_proxy != null or self.client.http_proxy != null };
     }
 
     /// One commit through Zig's own git client, as Zig's package fetch does it: the pack is
@@ -792,35 +910,78 @@ pub const Http = struct {
             return network(seen, if (err == error.EndOfStream) error.GitCommitMissing else err);
         defer stream.deinit();
 
-        const bytes = saved: {
-            const folder = try std.fs.path.join(allocator, &.{ fetch.dest, git_pack.pack_folder });
-            var pack_dir = try std.Io.Dir.cwd().createDirPathOpen(io, folder, .{});
-            defer pack_dir.close(io);
-            var file = try pack_dir.createFile(io, git_pack.pack_name, .{});
-            defer file.close(io);
-            var file_buffer: [64 * 1024]u8 = undefined;
-            var file_writer = file.writer(io, &file_buffer);
-            var hash_buffer: [64 * 1024]u8 = undefined;
-            var counted = file_writer.interface.hashed(Counter{ .events = fetch.events, .label = fetch.label, .total = 0 }, &hash_buffer);
-            // The pack goes through a `PulseWriter` when `fetchGit` watches for a stall.
-            var pulse_buffer: [pulse_buffer_len]u8 = undefined;
-            var pulsed: ?PulseWriter = if (fetch.pulse) |pulse| .init(pulse, io, &counted.writer, &pulse_buffer) else null;
-            const into = if (pulsed) |*p| &p.writer else &counted.writer;
-            const bytes = stream.reader.streamRemaining(into) catch |err| switch (err) {
-                error.ReadFailed => return network(seen, streamError(&stream)),
-                error.WriteFailed => return file_writer.err orelse error.WriteFailed,
-            };
-            if (pulsed) |*p| p.writer.flush() catch return file_writer.err orelse error.WriteFailed;
-            counted.writer.flush() catch return file_writer.err orelse error.WriteFailed;
-            file_writer.interface.flush() catch return file_writer.err orelse error.WriteFailed;
-            if (fetch.events) |shown| shown.progressDone();
-            // The checkout below is the PC's own work: no longer watched for a stall.
-            if (fetch.pulse) |pulse| pulse.done();
-            break :saved bytes;
-        };
+        const file_path = try std.fs.path.join(allocator, &.{ fetch.dest, git_pack.pack_folder, git_pack.pack_name });
+        const bytes = try savePack(io, &stream, file_path, fetch.events, fetch.label, fetch.pulse, seen);
         git_pack.checkout(allocator, io, fetch.dest, fetch.commit, fetch.unwritten) catch |err|
             return if (git_pack.damaged(err)) network(seen, err) else err;
         return bytes;
+    }
+
+    /// Saves the pack `stream` carries to the file `file_path` (its folder made first), showing
+    /// progress as `label` and beating `pulse` as data arrives, and returns its size. A network
+    /// problem returns `error.NetworkFailed`, with what was seen in `seen`.
+    fn savePack(io: std.Io, stream: *zig_git.Session.FetchStream, file_path: []const u8, events: ?Events, label: []const u8, pulse: ?*Pulse, seen: *Outcome) anyerror!u64 {
+        const cwd = std.Io.Dir.cwd();
+        if (std.fs.path.dirname(file_path)) |folder| try cwd.createDirPath(io, folder);
+        var file = try cwd.createFile(io, file_path, .{});
+        defer file.close(io);
+        var file_buffer: [64 * 1024]u8 = undefined;
+        var file_writer = file.writer(io, &file_buffer);
+        var hash_buffer: [64 * 1024]u8 = undefined;
+        var counted = file_writer.interface.hashed(Counter{ .events = events, .label = label, .total = 0 }, &hash_buffer);
+        // The pack goes through a `PulseWriter` when `fetchGit` or `fetchPack` watches for a stall.
+        var pulse_buffer: [pulse_buffer_len]u8 = undefined;
+        var pulsed: ?PulseWriter = if (pulse) |beating| .init(beating, io, &counted.writer, &pulse_buffer) else null;
+        const into = if (pulsed) |*p| &p.writer else &counted.writer;
+        const bytes = stream.reader.streamRemaining(into) catch |err| switch (err) {
+            error.ReadFailed => return network(seen, streamError(stream)),
+            error.WriteFailed => return file_writer.err orelse error.WriteFailed,
+        };
+        if (pulsed) |*p| p.writer.flush() catch return file_writer.err orelse error.WriteFailed;
+        counted.writer.flush() catch return file_writer.err orelse error.WriteFailed;
+        file_writer.interface.flush() catch return file_writer.err orelse error.WriteFailed;
+        if (events) |shown| shown.progressDone();
+        // What follows is the PC's own work (a checkout), no longer watched for a stall.
+        if (pulse) |beating| beating.done();
+        return bytes;
+    }
+
+    /// Every ref of the repository, through Zig's own git client (protocol v2's ls-refs).
+    fn refs(context: ?*anyopaque, allocator: std.mem.Allocator, _: std.Io, repo_url: []const u8, seen: *Outcome) anyerror![]GitRef {
+        const self: *Http = @ptrCast(@alignCast(context.?));
+        const buffer = try allocator.alloc(u8, zig_git.Packet.max_data_length);
+        defer allocator.free(buffer);
+        var session = zig_git.Session.init(allocator, &self.client, try std.Uri.parse(repo_url), buffer) catch |err|
+            return network(seen, err);
+        var it: zig_git.Session.RefIterator = undefined;
+        session.listRefs(&it, .{ .ref_prefixes = &.{"refs/heads/"}, .buffer = buffer }) catch |err|
+            return network(seen, err);
+        defer it.deinit();
+        var found: std.ArrayList(GitRef) = .empty;
+        errdefer found.deinit(allocator);
+        while (it.next() catch |err| return network(seen, err)) |ref| {
+            const name = try allocator.dupe(u8, ref.name);
+            errdefer allocator.free(name);
+            const commit = try std.fmt.allocPrint(allocator, "{f}", .{ref.oid});
+            errdefer allocator.free(commit);
+            try found.append(allocator, .{ .name = name, .commit = commit });
+        }
+        return found.toOwnedSlice(allocator);
+    }
+
+    /// The whole history of `fetch.wants`, saved as the pack file `fetch.path`, with no checkout.
+    fn pack(context: ?*anyopaque, allocator: std.mem.Allocator, io: std.Io, fetch: PackFetch, seen: *Outcome) anyerror!u64 {
+        const self: *Http = @ptrCast(@alignCast(context.?));
+        const buffer = try allocator.alloc(u8, zig_git.Packet.max_data_length);
+        var session = zig_git.Session.init(allocator, &self.client, try std.Uri.parse(fetch.repo_url), buffer) catch |err|
+            return network(seen, err);
+        session.full_history = true;
+        var stream: zig_git.Session.FetchStream = undefined;
+        session.fetch(&stream, fetch.wants, buffer) catch |err|
+            // What a git server sends for a commit it doesn't have: an error line, then the end.
+            return network(seen, if (err == error.EndOfStream) error.GitCommitMissing else err);
+        defer stream.deinit();
+        return savePack(io, &stream, fetch.path, fetch.events, fetch.label, fetch.pulse, seen);
     }
 
     /// Why reading the pack failed: the git client's own reason, or the connection's.
@@ -866,6 +1027,7 @@ pub const Http = struct {
     fn get(context: ?*anyopaque, url: []const u8, out: *std.Io.Writer) anyerror!u16 {
         const self: *Http = @ptrCast(@alignCast(context.?));
         const client = &self.client;
+        self.retry_after = 0;
         var request = try client.request(.GET, try std.Uri.parse(url), .{
             .redirect_behavior = .init(3),
             // GitHub's API refuses requests without a User-Agent.
@@ -879,6 +1041,12 @@ pub const Http = struct {
             else => |e| return e,
         };
         const status = response.head.status;
+        if (status == .too_many_requests) {
+            var headers = response.head.iterateHeaders();
+            while (headers.next()) |header| {
+                if (std.ascii.eqlIgnoreCase(header.name, "retry-after")) self.retry_after = std.fmt.parseInt(u32, header.value, 10) catch 0;
+            }
+        }
         const encoding = response.head.content_encoding;
         const decompress_buffer: []u8 = switch (encoding) {
             .identity => &.{},
@@ -935,9 +1103,16 @@ pub const Fake = struct {
     /// With `stalls`: only requests whose address starts with this wait.
     stalls_only: ?[]const u8 = null,
     requests: usize = 0,
+    /// How many git fetches were asked for (also counted in `requests`).
+    repo_fetches: usize = 0,
+    /// Set to keep each page request's address in `urls`.
+    record_urls: bool = false,
+    urls: std.ArrayList([]u8) = .empty,
     /// Requests whose address starts with `prefix` fail as `outcome`, `times` times.
     scripted: std.ArrayList(Scripted) = .empty,
     last_failure: ?Failure = null,
+    /// The `Retry-After` seconds every scripted status answer pretends to carry (0: none).
+    retry_after: u32 = 0,
     /// Pretend DNS answers; a host not listed fails the lookup.
     dns: std.StringHashMapUnmanaged([]const std.Io.net.IpAddress) = .empty,
     /// Pretend a proxy is set, as `HTTPS_PROXY` does.
@@ -948,7 +1123,19 @@ pub const Fake = struct {
     trickle: ?Trickle = null,
     /// How long a git fetch's checkout takes once its pack has arrived, as a slow PC's does.
     checkout_ms: i64 = 0,
+    /// Pretend whole repositories: `url` -> its refs and its pack (`putGitRepo`).
+    git_repos: std.StringHashMapUnmanaged(GitRepo) = .empty,
+    /// How many ref lists and pack fetches were asked for (also counted in `requests`).
+    ref_lists: usize = 0,
+    pack_fetches: usize = 0,
+    /// The commits the last pack fetch asked for.
+    last_wants: []const []const u8 = &.{},
+    /// How long after its pack is written a pack fetch goes on, as a slow line does.
+    pack_ms: i64 = 0,
+    /// Passed on as `Net.copies` (`testing.copiesAt`).
+    copies: ?*Copies = null,
 
+    pub const GitRepo = struct { refs: []const GitRef, pack: []const u8 };
     pub const Scripted = struct { prefix: []const u8, outcome: Outcome, times: usize };
     pub const Trickle = struct { io: std.Io, pieces: usize, gap_ms: i64 };
 
@@ -956,9 +1143,12 @@ pub const Fake = struct {
         var keys = self.repos.keyIterator();
         while (keys.next()) |key| self.allocator.free(key.*);
         self.repos.deinit(self.allocator);
+        self.git_repos.deinit(self.allocator);
         self.pages.deinit(self.allocator);
         self.scripted.deinit(self.allocator);
         self.dns.deinit(self.allocator);
+        for (self.urls.items) |url| self.allocator.free(url);
+        self.urls.deinit(self.allocator);
     }
 
     /// `body` must outlive the fake.
@@ -974,6 +1164,11 @@ pub const Fake = struct {
         slot.value_ptr.* = files;
     }
 
+    /// A whole git repository at `url`, with `refs` and its history as `pack`; they must outlive the fake.
+    pub fn putGitRepo(self: *Fake, url: []const u8, listed: []const GitRef, pack_bytes: []const u8) !void {
+        try self.git_repos.put(self.allocator, url, .{ .refs = listed, .pack = pack_bytes });
+    }
+
     /// `addresses` must outlive the fake.
     pub fn answer(self: *Fake, host: []const u8, addresses: []const std.Io.net.IpAddress) !void {
         try self.dns.put(self.allocator, host, addresses);
@@ -985,7 +1180,7 @@ pub const Fake = struct {
     }
 
     pub fn net(self: *Fake) Net {
-        return .{ .context = self, .getFn = get, .gitFn = git, .lookupFn = lookup, .retry_waits_ms = &.{ 0, 0, 0 }, .failure = &self.last_failure, .proxied = self.proxied };
+        return .{ .context = self, .getFn = get, .gitFn = git, .refsFn = refs, .packFn = pack, .lookupFn = lookup, .retry_waits_ms = &.{ 0, 0, 0 }, .failure = &self.last_failure, .retry_after = &self.retry_after, .proxied = self.proxied, .copies = self.copies };
     }
 
     /// Scripted failures come before the files are written; `failures` after, so a dropped
@@ -1000,6 +1195,7 @@ pub const Fake = struct {
     fn git(context: ?*anyopaque, allocator: std.mem.Allocator, io: std.Io, fetch: GitFetch, seen: *Outcome) anyerror!u64 {
         const self: *Fake = @ptrCast(@alignCast(context.?));
         self.requests += 1;
+        self.repo_fetches += 1;
         if (self.stalled(fetch.repo_url)) |waits| try waits.sleep(.fromSeconds(600), .awake);
         for (self.scripted.items) |*scripted| {
             if (scripted.times == 0 or !std.mem.startsWith(u8, fetch.repo_url, scripted.prefix)) continue;
@@ -1033,6 +1229,65 @@ pub const Fake = struct {
         return bytes;
     }
 
+    /// The scripted failure for `url`, if one is due: it is used up and returned as the outcome.
+    fn scriptedFor(self: *Fake, url: []const u8, seen: *Outcome) bool {
+        for (self.scripted.items) |*scripted| {
+            if (scripted.times == 0 or !std.mem.startsWith(u8, url, scripted.prefix)) continue;
+            scripted.times -= 1;
+            seen.* = scripted.outcome;
+            return true;
+        }
+        return false;
+    }
+
+    fn refs(context: ?*anyopaque, allocator: std.mem.Allocator, io: std.Io, repo_url: []const u8, seen: *Outcome) anyerror![]GitRef {
+        const self: *Fake = @ptrCast(@alignCast(context.?));
+        self.requests += 1;
+        self.ref_lists += 1;
+        if (self.stalled(repo_url)) |waits| try waits.sleep(.fromSeconds(600), .awake);
+        if (self.scriptedFor(repo_url, seen)) return error.NetworkFailed;
+        const repo = self.git_repos.get(repo_url) orelse {
+            seen.* = .{ .err = error.GitCommitMissing };
+            return error.NetworkFailed;
+        };
+        if (self.failures > 0) {
+            self.failures -= 1;
+            seen.* = .{ .err = error.ConnectionResetByPeer };
+            return error.NetworkFailed;
+        }
+        const found = try allocator.alloc(GitRef, repo.refs.len);
+        for (repo.refs, found) |ref, *copy| copy.* = .{ .name = try allocator.dupe(u8, ref.name), .commit = try allocator.dupe(u8, ref.commit) };
+        _ = io;
+        return found;
+    }
+
+    fn pack(context: ?*anyopaque, allocator: std.mem.Allocator, io: std.Io, fetch: PackFetch, seen: *Outcome) anyerror!u64 {
+        const self: *Fake = @ptrCast(@alignCast(context.?));
+        self.requests += 1;
+        self.pack_fetches += 1;
+        self.last_wants = fetch.wants;
+        if (self.stalled(fetch.repo_url)) |waits| try waits.sleep(.fromSeconds(600), .awake);
+        if (self.scriptedFor(fetch.repo_url, seen)) return error.NetworkFailed;
+        const repo = self.git_repos.get(fetch.repo_url) orelse {
+            seen.* = .{ .err = error.GitCommitMissing };
+            return error.NetworkFailed;
+        };
+        _ = allocator;
+        const cwd = std.Io.Dir.cwd();
+        if (std.fs.path.dirname(fetch.path)) |folder| try cwd.createDirPath(io, folder);
+        try cwd.writeFile(io, .{ .sub_path = fetch.path, .data = repo.pack });
+        // The pack has arrived, as the real one's end does.
+        if (fetch.events) |events| events.progress(fetch.label, repo.pack.len, 0);
+        if (fetch.pulse) |pulse| pulse.beat(io);
+        if (self.pack_ms > 0) try io.sleep(.fromMilliseconds(self.pack_ms), .awake);
+        if (self.failures > 0) {
+            self.failures -= 1;
+            seen.* = .{ .err = error.ConnectionResetByPeer };
+            return error.NetworkFailed;
+        }
+        return repo.pack.len;
+    }
+
     fn lookup(context: ?*anyopaque, _: std.Io, host: []const u8, out: []std.Io.net.IpAddress) anyerror!usize {
         const self: *Fake = @ptrCast(@alignCast(context.?));
         const addresses = self.dns.get(host) orelse return error.UnknownHostName;
@@ -1044,6 +1299,7 @@ pub const Fake = struct {
     fn get(context: ?*anyopaque, url: []const u8, out: *std.Io.Writer) anyerror!u16 {
         const self: *Fake = @ptrCast(@alignCast(context.?));
         self.requests += 1;
+        if (self.record_urls) try self.urls.append(self.allocator, try self.allocator.dupe(u8, url));
         if (self.stalled(url)) |io| try io.sleep(.fromSeconds(600), .awake);
         if (self.failures > 0) {
             self.failures -= 1;
@@ -1084,6 +1340,20 @@ pub const Fake = struct {
         out.writeAll(body) catch |err| if (err != error.WriteFailed or !Head.isCut(out)) return err;
     }
 };
+
+test "a rate limit keeps the site's Retry-After, and only a rate limit does" {
+    var fake: Fake = .{ .allocator = std.testing.allocator };
+    defer fake.deinit();
+    const network = fake.net();
+    const url = "https://gitlab.com/api/v4/projects/a%2Fb/repository/branches";
+    fake.retry_after = 3200;
+    try fake.failWith(url, .{ .status = 429 }, 1);
+    try std.testing.expectError(error.RateLimited, network.text(std.testing.allocator, std.testing.io, url));
+    try std.testing.expectEqual(@as(u32, 3200), network.lastFailure().?.retry_after);
+    try fake.failWith(url, .{ .status = 403 }, 1);
+    try std.testing.expectError(error.DownloadRefused, network.text(std.testing.allocator, std.testing.io, url));
+    try std.testing.expectEqual(@as(u32, 0), network.lastFailure().?.retry_after);
+}
 
 const Recorder = @import("events.zig").Recorder;
 const zift = @import("zift");
@@ -1635,8 +1905,9 @@ test "a connection cut off in the middle of a reply is a dropped connection, not
 /// Test helper: a pretend git server. It answers requests with `replies`, in order and across
 /// connections (when one ends, the next is accepted), then ends as `ending` says. It reads each
 /// request's head and, with a `Content-Length`, its body. Git's requests carry Zig's own
-/// User-Agent, so unlike `serve` it doesn't look for ZZZPSTools'.
-fn serveGit(io: std.Io, server: *std.Io.net.Server, replies: []const []const u8, ending: Ending) !void {
+/// User-Agent, so unlike `serve` it doesn't look for ZZZPSTools'. With `bodies`, each request's
+/// body is kept in it (in a page allocator's memory, as a test's own).
+fn serveGit(io: std.Io, server: *std.Io.net.Server, replies: []const []const u8, ending: Ending, bodies: ?*std.ArrayList([]const u8)) !void {
     var next: usize = 0;
     while (next < replies.len) {
         const stream = try server.accept(io);
@@ -1658,7 +1929,9 @@ fn serveGit(io: std.Io, server: *std.Io.net.Server, replies: []const []const u8,
                     if (std.ascii.startsWithIgnoreCase(line, "Content-Length: "))
                         body = try std.fmt.parseUnsigned(usize, std.mem.trimEnd(u8, line["Content-Length: ".len..], "\r\n"), 10);
                 }
-                try reader.interface.discardAll(body);
+                if (bodies) |kept| {
+                    try kept.append(std.heap.page_allocator, try reader.interface.readAllocAll(std.heap.page_allocator, body));
+                } else try reader.interface.discardAll(body);
             }
             try writer.interface.writeAll(replies[next]);
             try writer.interface.flush();
@@ -1696,7 +1969,7 @@ fn fetchFromPretendServer(allocator: std.mem.Allocator, io: std.Io, http: *Http,
     const any_port: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var server = try any_port.listen(io, .{});
     defer server.deinit(io);
-    var serving = try io.concurrent(serveGit, .{ io, &server, replies, ending });
+    var serving = try io.concurrent(serveGit, .{ io, &server, replies, ending, null });
     defer serving.cancel(io) catch {};
     var network = http.net();
     network.retry_waits_ms = &.{};
@@ -1757,6 +2030,118 @@ test "the real git fetch words a sign-in page, a missing commit and a cut-off pa
     }
 }
 
+test "the real git client lists a repo's refs and fetches its whole history" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pack = try @import("testing.zig").pretendPack(a);
+    const listing = try std.mem.concat(a, u8, &.{
+        try pkt(a, try std.fmt.allocPrint(a, "{s} refs/heads/main\n", .{&pack.commit})),
+        try pkt(a, try std.fmt.allocPrint(a, "{s} refs/merge-requests/1/head\n", .{&pack.commit})),
+        "0000",
+    });
+    // Capabilities (it offers shallow fetches), the refs; capabilities, the pack.
+    const replies = [_][]const u8{
+        try gitCapabilities(a),
+        try gitReply(a, "application/x-git-upload-pack-result", listing, 0),
+        try gitCapabilities(a),
+        try gitPack(a, pack.bytes, 0),
+    };
+    const any_port: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try any_port.listen(io, .{});
+    defer server.deinit(io);
+    var bodies: std.ArrayList([]const u8) = .empty;
+    var serving = try io.concurrent(serveGit, .{ io, &server, &replies, Ending.close, &bodies });
+    defer serving.cancel(io) catch {};
+    var http: Http = .init(std.testing.allocator, io);
+    defer http.deinit();
+    var network = http.net();
+    network.retry_waits_ms = &.{};
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/repo.git", .{server.socket.address.getPort()});
+
+    const refs = try network.listRefs(a, io, url);
+    try std.testing.expectEqual(@as(usize, 2), refs.len);
+    try std.testing.expectEqualStrings("refs/heads/main", refs[0].name);
+    try std.testing.expectEqualStrings(&pack.commit, refs[0].commit);
+    try std.testing.expectEqualStrings("refs/merge-requests/1/head", refs[1].name);
+
+    const pack_path = try tmpPath(a, &tmp, "copy.pack");
+    const bytes = try network.fetchPack(a, io, .{ .repo_url = url, .wants = &.{&pack.commit}, .path = pack_path });
+    try std.testing.expectEqual(@as(u64, pack.bytes.len), bytes);
+    try std.testing.expectEqualSlices(u8, pack.bytes, try tmp.dir.readFileAlloc(io, "copy.pack", a, .unlimited));
+    try serving.await(io);
+    // The fetch asked for the whole history, though the server offers shallow fetches.
+    try std.testing.expectEqual(@as(usize, 4), bodies.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, bodies.items[3], "want " ++ &pack.commit ++ "\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bodies.items[3], "deepen") == null);
+}
+
+test "listing refs and fetching a pack retry, keep the failure and write the log like a git fetch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const url = "https://gitlab.com/a/b.git";
+    const other = "2222222222222222222222222222222222222222";
+    var fake: Fake = .{ .allocator = a };
+    try fake.putGitRepo(url, &.{
+        .{ .name = "refs/heads/main", .commit = example_commit },
+        .{ .name = "refs/merge-requests/1/head", .commit = other },
+    }, "pretend pack");
+    var recorder: Recorder = .init(a, &.{});
+    var network = fake.net();
+    network.notes = recorder.events();
+    const pack_path = try tmpPath(a, &tmp, "copy.pack");
+    const fetch: PackFetch = .{ .repo_url = url, .wants = &.{example_commit}, .path = pack_path };
+
+    // listRefs: one dropped try, then success.
+    fake.failures = 1;
+    const refs = try network.listRefs(a, io, url);
+    try std.testing.expectEqual(@as(usize, 2), refs.len);
+    try std.testing.expectEqualStrings("refs/merge-requests/1/head", refs[1].name);
+    try std.testing.expectEqualStrings(other, refs[1].commit);
+    try std.testing.expectEqual(@as(usize, 2), fake.ref_lists);
+    try std.testing.expectEqual(@as(usize, 2), fake.requests);
+    try std.testing.expect(recorder.noted("git ls-refs https://gitlab.com/a/b.git"));
+    try std.testing.expect(recorder.noted("  try 2: ok, 2 refs"));
+
+    // fetchPack: one dropped try (it leaves a file behind), then the file holds the pack.
+    fake.failures = 1;
+    try std.testing.expectEqual(@as(u64, 12), try network.fetchPack(a, io, fetch));
+    try std.testing.expectEqual(@as(usize, 2), fake.pack_fetches);
+    try std.testing.expectEqual(@as(usize, 4), fake.requests);
+    try std.testing.expectEqualStrings("pretend pack", try tmp.dir.readFileAlloc(io, "copy.pack", a, .unlimited));
+    try std.testing.expectEqual(@as(usize, 1), fake.last_wants.len);
+    try std.testing.expectEqualStrings(example_commit, fake.last_wants[0]);
+    try std.testing.expect(recorder.noted(try std.fmt.allocPrint(a, "git fetch {s} (1 heads, whole history) -> {s}", .{ url, pack_path })));
+    try std.testing.expect(recorder.noted("  try 2: ok, 12 bytes"));
+
+    // A repo the server doesn't have: not retried.
+    try std.testing.expectError(error.NotFound, network.listRefs(a, io, "https://gitlab.com/none.git"));
+    try std.testing.expectEqual(@as(usize, 5), fake.requests);
+
+    // A Net without the requests can't do them.
+    var bare = network;
+    bare.refsFn = null;
+    bare.packFn = null;
+    try std.testing.expectError(error.Unsupported, bare.listRefs(a, io, url));
+    try std.testing.expectError(error.Unsupported, bare.fetchPack(a, io, fetch));
+
+    // gitlab.com refusing: RateLimited, the failure kept with its host; no pack file is left.
+    try fake.failWith("https://gitlab.com/", .{ .status = 429 }, 100);
+    const before = fake.pack_fetches;
+    try std.testing.expectError(error.RateLimited, network.fetchPack(a, io, fetch));
+    try std.testing.expectEqualStrings("gitlab.com", fake.last_failure.?.host());
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "copy.pack", .{}));
+    // A rate limit isn't retried: the refused fetch was tried once.
+    try std.testing.expectEqual(before + 1, fake.pack_fetches);
+}
+
 test "the real sites' sources are fetched with git (only with ZZZPSTOOLS_NETWORK_TESTS)" {
     if (!(std.testing.environ.containsUnempty(std.testing.allocator, "ZZZPSTOOLS_NETWORK_TESTS") catch false)) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1789,6 +2174,28 @@ test "the real sites' sources are fetched with git (only with ZZZPSTOOLS_NETWORK
         }
         try std.testing.expectEqual(source.files, files);
     }
+}
+
+test "a Kaysanrooms commit is fetched with git from gitlab.com (only with ZZZPSTOOLS_NETWORK_TESTS)" {
+    if (!(std.testing.environ.containsUnempty(std.testing.allocator, "ZZZPSTOOLS_NETWORK_TESTS") catch false)) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var http: Http = .init(std.testing.allocator, io);
+    defer http.deinit();
+    var environ = try std.testing.environ.createMap(allocator);
+    http.client.initDefaultProxies(allocator, &environ) catch {};
+    const dest = try tmpPath(allocator, &tmp, "kaysanrooms");
+    try http.net().fetchGit(allocator, io, .{ .repo_url = "https://gitlab.com/na-group9403544/kaysanrooms.git", .commit = "78fc4e1e1c369e54a9ba5ed0cffc8963d435ec64", .dest = dest });
+    var dir = try tmp.dir.openDir(io, "kaysanrooms", .{});
+    defer dir.close(io);
+    for ([_][]const u8{ "server/build.zig", "patch/build.zig", "scripts/Install-ClientPatch352.ps1" }) |file| _ = try dir.statFile(io, file, .{});
+    // The DLL matches its own list, so it isn't a Git LFS pointer either.
+    const checked = try @import("prebuilt.zig").check(allocator, io, try std.fs.path.join(allocator, &.{ dest, "patch" }), @import("sourcetable.zig").of(.kaysanrooms).prebuilt.?, "CNBetaWin3.5.2");
+    try std.testing.expect(checked == .ok);
 }
 
 test "a download is saved with its SHA-256, and a failed one leaves nothing" {
@@ -1951,6 +2358,8 @@ test "each failure is sorted into its cause, and only what can recover is retrie
         .{ .outcome = .{ .err = error.TlsCertificateNotVerified }, .cause = .secure_failed, .requests = 4, .err = error.SecureConnectionFailed },
         .{ .url = "https://api.github.com/repos/a/b/branches", .outcome = .{ .status = 403 }, .cause = .rate_limited, .requests = 1, .err = error.RateLimited },
         .{ .url = "https://api.github.com/repos/a/b/branches", .outcome = .{ .status = 429 }, .cause = .rate_limited, .requests = 1, .err = error.RateLimited },
+        .{ .url = "https://gitlab.com/api/v4/projects/a%2Fb/repository/branches", .outcome = .{ .status = 429 }, .cause = .rate_limited, .requests = 1, .err = error.RateLimited },
+        .{ .url = "https://gitlab.com/api/v4/projects/a%2Fb/repository/branches", .outcome = .{ .status = 403 }, .cause = .refused, .requests = 1, .err = error.DownloadRefused },
         .{ .outcome = .{ .status = 403 }, .cause = .refused, .requests = 1, .err = error.DownloadRefused },
         .{ .outcome = .{ .status = 401 }, .cause = .refused, .requests = 1, .err = error.DownloadRefused },
         .{ .outcome = .{ .status = 503 }, .cause = .site_trouble, .requests = 4, .err = error.SiteTrouble },

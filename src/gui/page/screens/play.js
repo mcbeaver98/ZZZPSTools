@@ -235,7 +235,7 @@
 
   function liveOff() {
     const t = speaking();
-    return (t ? t.run.words.live_off : facts.live_off) || null;
+    return (t ? t.run.words.live_off : facts.live_off) || facts.live_never || null;
   }
 
   // Player UID, the box, whose UID it is, Kick; Battle logs folder and ZZZ Combat Analytics ↗ (not

@@ -1,6 +1,7 @@
 //! Test fixtures: a pretend set of source repos and downloads, and pretend game folders.
 //! Only tests import this file. No real usernames or saves are used anywhere.
 
+const items = @import("items.zig");
 const std = @import("std");
 const zift = @import("zift");
 const catalog = @import("catalog.zig");
@@ -8,6 +9,7 @@ const commits = @import("commits.zig");
 const hosts = @import("hosts.zig");
 const net = @import("net.zig");
 const builder = @import("builder.zig");
+const sourcetable = @import("sourcetable.zig");
 const win = @import("win.zig");
 const liveaudio = @import("liveaudio.zig");
 const log = @import("log.zig");
@@ -191,6 +193,115 @@ fn writePackObject(w: *std.Io.Writer, kind: u3, data: []const u8) !void {
     try w.writeInt(u32, std.hash.Adler32.hash(data), .big);
 }
 
+/// A git object's id as 40 lowercase hex characters.
+pub fn objectIdHex(kind: []const u8, data: []const u8) [40]u8 {
+    return std.fmt.bytesToHex(objectId(kind, data), .lower);
+}
+
+/// One commit of a pretend repository: `files` is the whole snapshot, `parents` index earlier commits.
+pub const PretendCommit = struct { parents: []const usize = &.{}, time: i64, message: []const u8, files: []const net.RepoFile };
+
+pub const PretendRef = struct { name: []const u8, commit: usize };
+
+/// A pretend repository: each commit's id, the refs (naming those ids) and one pack of everything.
+pub const PretendRepo = struct { ids: []const [40]u8, refs: []const net.GitRef, pack: []u8 };
+
+const PackObject = struct { kind: u3, data: []const u8 };
+
+const PackBuilder = struct {
+    allocator: std.mem.Allocator,
+    objects: std.ArrayList(PackObject) = .empty,
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// Adds the object once and returns its id.
+    fn add(self: *PackBuilder, kind: u3, name: []const u8, data: []const u8) ![40]u8 {
+        const id = objectIdHex(name, data);
+        const key = try self.allocator.dupe(u8, &id);
+        const slot = try self.seen.getOrPut(self.allocator, key);
+        if (!slot.found_existing) try self.objects.append(self.allocator, .{ .kind = kind, .data = data });
+        return id;
+    }
+
+    /// The tree of `files` below `prefix` (which ends in `/` or is empty).
+    fn tree(self: *PackBuilder, files: []const net.RepoFile, prefix: []const u8) ![40]u8 {
+        const Entry = struct { name: []const u8, folder: bool, id: [20]u8 };
+        var entries: std.ArrayList(Entry) = .empty;
+        for (files) |file| {
+            if (!std.mem.startsWith(u8, file.path, prefix)) continue;
+            const rest = file.path[prefix.len..];
+            if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+                const name = rest[0..slash];
+                var done = false;
+                for (entries.items) |entry| done = done or (entry.folder and std.mem.eql(u8, entry.name, name));
+                if (done) continue;
+                const sub = try std.fmt.allocPrint(self.allocator, "{s}{s}/", .{ prefix, name });
+                const hex = try self.tree(files, sub);
+                var raw: [20]u8 = undefined;
+                _ = try std.fmt.hexToBytes(&raw, &hex);
+                try entries.append(self.allocator, .{ .name = name, .folder = true, .id = raw });
+            } else {
+                const hex = try self.add(3, "blob", file.data);
+                var raw: [20]u8 = undefined;
+                _ = try std.fmt.hexToBytes(&raw, &hex);
+                try entries.append(self.allocator, .{ .name = rest, .folder = false, .id = raw });
+            }
+        }
+        // Git sorts by name, a folder as if its name ended in `/`.
+        std.mem.sort(Entry, entries.items, {}, struct {
+            fn less(_: void, x: Entry, y: Entry) bool {
+                var xs: [256]u8 = undefined;
+                var ys: [256]u8 = undefined;
+                const xk = std.fmt.bufPrint(&xs, "{s}{s}", .{ x.name, if (x.folder) "/" else "" }) catch unreachable;
+                const yk = std.fmt.bufPrint(&ys, "{s}{s}", .{ y.name, if (y.folder) "/" else "" }) catch unreachable;
+                return std.mem.lessThan(u8, xk, yk);
+            }
+        }.less);
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        for (entries.items) |entry| {
+            try out.writer.print("{s} {s}\x00", .{ if (entry.folder) "40000" else "100644", entry.name });
+            try out.writer.writeAll(&entry.id);
+        }
+        return self.add(2, "tree", out.written());
+    }
+};
+
+/// A pretend git repository: real commits, trees and blobs in one pack, with real ids.
+pub fn pretendRepo(allocator: std.mem.Allocator, commits_in: []const PretendCommit, refs_in: []const PretendRef) !PretendRepo {
+    var builder_: PackBuilder = .{ .allocator = allocator };
+    const ids = try allocator.alloc([40]u8, commits_in.len);
+    for (commits_in, 0..) |commit, i| {
+        const root = try builder_.tree(commit.files, "");
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        try out.writer.print("tree {s}\n", .{&root});
+        for (commit.parents) |parent| try out.writer.print("parent {s}\n", .{&ids[parent]});
+        try out.writer.print("author Pretend <pretend@example.test> {d} +0000\ncommitter Pretend <pretend@example.test> {d} +0000\n\n{s}", .{ commit.time, commit.time, commit.message });
+        ids[i] = try builder_.add(1, "commit", out.written());
+    }
+    const refs = try allocator.alloc(net.GitRef, refs_in.len);
+    for (refs_in, refs) |ref, *slot| slot.* = .{ .name = ref.name, .commit = &ids[ref.commit] };
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    try out.writer.writeAll("PACK");
+    try out.writer.writeInt(u32, 2, .big);
+    try out.writer.writeInt(u32, @intCast(builder_.objects.items.len), .big);
+    for (builder_.objects.items) |object| try writePackObject(&out.writer, object.kind, object.data);
+    var trailer: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+    std.crypto.hash.Sha1.hash(out.written(), &trailer, .{});
+    try out.writer.writeAll(&trailer);
+    return .{ .ids = ids, .refs = refs, .pack = try out.toOwnedSlice() };
+}
+
+/// Serves the pretend repository at `url` (`net.Fake.putGitRepo`); it must outlive the fake.
+pub fn putPretendRepo(fake: *net.Fake, url: []const u8, repo: PretendRepo) !void {
+    try fake.putGitRepo(url, repo.refs, repo.pack);
+}
+
+/// A fresh record of the local git copies in `root`, as a new command starts with.
+pub fn copiesAt(allocator: std.mem.Allocator, root: []const u8) !*net.Copies {
+    const copies = try allocator.create(net.Copies);
+    copies.* = .{ .root = try allocator.dupe(u8, root), .allocator = allocator };
+    return copies;
+}
+
 /// A commit as a commit list or a lookup shows it. `date` is the committer's ISO 8601 time.
 pub const Listed = struct { id: []const u8, date: []const u8, message: []const u8 };
 
@@ -277,6 +388,250 @@ pub fn addServerHistory(allocator: std.mem.Allocator, fake: *net.Fake, repo: hos
     }
 }
 
+/// Kaysanrooms' heads and an older commit: `kaysanroomswithparse` at `kaysan_commit` (3.5.2),
+/// after `kaysan_351_commit` (3.5.1); `main` at `kaysan_main_commit` (3.5.2).
+pub const kaysan_commit = "c97c495596716bf2b8fb78b5ee56584a34d39a4a";
+pub const kaysan_main_commit = "eb9699f11d39f486c9f73298a3783636ac67329d";
+pub const kaysan_351_commit = "be9c6418144f266179cce237ac69861bbfa25713";
+/// An older 3.5.2 commit ZZZPSTools can install, listed right after `kaysan_commit`.
+pub const kaysan_old_352_commit = "5cdc4779190058e31b36d27b97381fe542c14594";
+/// A 3.5.2 commit with its pin script but no `patch/prebuilt-logger352/` (as at e4ca24e).
+pub const kaysan_no_logger_commit = "863d0967a461fd8ef42c6de8fd0d261029d6fd5e";
+/// A real 3.5.1 commit (as at d812d44): its `server/build.zig` picks its config with an `if`, so
+/// it names none ZZZPSTools can read; no pin script, and `prebuilt-logger-351/` at the root.
+pub const kaysan_real_351_commit = "b3671f37d495b7f5c0d944928c9df255a18ac735";
+/// What each version's pretend `GameAssembly.dll` holds; its pin script names its SHA-256.
+pub const game_assembly_352 = "pretend GameAssembly 3.5.2";
+pub const game_assembly_351 = "pretend GameAssembly 3.5.1";
+
+/// The three lines of the real `server/build.zig` that name its default config, for `digits`.
+pub fn kaysanBuildZig(allocator: std.mem.Allocator, digits: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator,
+        \\const std = @import("std");
+        \\
+        \\pub fn build(b: *std.Build) void {{
+        \\    const dispatch_config = b.option(
+        \\        []const u8,
+        \\        "dispatch-config",
+        \\        "Use a dispatch configuration relative to the server source directory",
+        \\    ) orelse "dpsv/config.{s}.zon";
+        \\    _ = dispatch_config;
+        \\}}
+        \\
+    , .{digits});
+}
+
+/// Kaysanrooms at 3.5.2: `kaysanroomswithparse` at `kaysan_commit`, or `main` at `kaysan_main_commit` for no voices.
+pub fn kaysanEntry(source: catalog.Source) catalog.Entry {
+    const commit = if (source == .kaysanrooms) kaysan_commit else kaysan_main_commit;
+    const part: catalog.Part = .{ .branch = if (source == .kaysanrooms) "kaysanroomswithparse" else "main", .commit = commit, .zig = "0.16.0" };
+    return .{ .source = source, .client_version = "CNBetaWin3.5.2", .server = part, .patch = part, .exe_name = "ZenlessZoneZeroBeta.exe" };
+}
+
+/// `scripts/Install-ClientPatch<digits>.ps1` as the real one is written: a UTF-8 BOM, Windows
+/// line endings, and the upper-case SHA-256 of `game_assembly` on line 6.
+fn kaysanPinScript(allocator: std.mem.Allocator, version: []const u8, game_assembly: []const u8) ![]u8 {
+    var digest: [net.Sha256.digest_length]u8 = undefined;
+    net.Sha256.hash(game_assembly, &digest, .{});
+    return std.fmt.allocPrint(allocator, "\xEF\xBB\xBF# Installs the client patch for {s}.\r\nparam(\r\n    [string]$GameDir\r\n)\r\n$ErrorActionPreference='Stop'\r\n$pin='{s}'\r\nWrite-Host 'pretend'\r\n", .{ version, &std.fmt.bytesToHex(digest, .upper) });
+}
+
+/// What a pretend Kaysanrooms commit holds (see `kaysanKindFiles`).
+pub const KaysanKind = enum { installable_352, installable_351, no_logger, real_351, no_files, blank_build, odd_build, blank_config, blank_pin, logger_mismatch };
+
+/// One commit of a pretend Kaysanrooms branch. `time` is the committer time in ISO 8601; `null`
+/// is 2026-12-14T00:00:00Z minus one hour per step from the newest.
+pub const KaysanStep = struct { kind: KaysanKind, message: []const u8 = "Commit\n", time: ?[]const u8 = null };
+
+/// The ids `addKaysanHistory` made, each branch newest first, in the order the steps were given.
+pub const KaysanIds = struct { with_parse: []const []const u8, main: []const []const u8 };
+
+pub const kaysan_with_parse_steps = [_]KaysanStep{
+    .{ .kind = .installable_352, .message = "Fix embedded 3.5.2 combat event classification\n", .time = "2026-12-14T16:54:11.000-06:00" },
+    .{ .kind = .installable_352, .message = "Add validated loadout preview\n", .time = "2026-12-10T10:00:00.000-06:00" },
+    .{ .kind = .installable_351, .message = "Support CNBetaWin3.5.1\n", .time = "2026-12-01T10:00:00.000-06:00" },
+    .{ .kind = .no_logger, .message = "Port the client patch to 3.5.2\n", .time = "2026-11-28T10:00:00.000-06:00" },
+    .{ .kind = .real_351, .message = "Support CNBetaWin3.5.1 with Play.ps1\n", .time = "2026-11-20T10:00:00.000-06:00" },
+};
+pub const kaysan_main_steps = [_]KaysanStep{
+    .{ .kind = .installable_352, .message = "Fix embedded 3.5.2 combat event classification\n", .time = "2026-12-13T09:00:00.000+01:00" },
+};
+
+/// The files of a commit of `kind`, as a whole snapshot.
+pub fn kaysanKindFiles(allocator: std.mem.Allocator, kind: KaysanKind) ![]const net.RepoFile {
+    var files: std.ArrayList(net.RepoFile) = .empty;
+    switch (kind) {
+        .installable_352, .blank_pin, .logger_mismatch => try kaysanInstallableFiles(allocator, &files, "CNBetaWin3.5.2", game_assembly_352, kind),
+        .installable_351 => try kaysanInstallableFiles(allocator, &files, "CNBetaWin3.5.1", game_assembly_351, kind),
+        .no_logger => try files.appendSlice(allocator, &.{
+            .{ .path = "server/build.zig", .data = try kaysanBuildZig(allocator, "352") },
+            .{ .path = "server/dpsv/config.352.zon", .data = try serverConfig(allocator, "CNBetaWin3.5.2") },
+            .{ .path = "server/build.zig.zon", .data = build_zon },
+            .{ .path = "patch/build.zig.zon", .data = build_zon },
+            .{ .path = "patch/src/launcher.zig", .data = "const exe_name = \"ZenlessZoneZeroBeta.exe\";\n" },
+            .{ .path = "scripts/Install-ClientPatch352.ps1", .data = try kaysanPinScript(allocator, "CNBetaWin3.5.2", game_assembly_352) },
+            .{ .path = "patch/prebuilt-logger-351/manifest.json", .data = "{\"client\":\"CNBetaWin3.5.1\"}" },
+        }),
+        .real_351 => try files.appendSlice(allocator, &.{
+            .{ .path = "server/build.zig", .data =
+            \\const std = @import("std");
+            \\
+            \\pub fn build(b: *std.Build) void {
+            \\    const use_client_351 = b.option(bool, "client-351", "Build for the 3.5.1 client") orelse false;
+            \\    const dispatch_config = b.option(
+            \\        []const u8,
+            \\        "dispatch-config",
+            \\        "Use a dispatch configuration relative to the server source directory",
+            \\    ) orelse if (use_client_351) "dpsv/config.351.zon" else "dpsv/config.zon";
+            \\    _ = dispatch_config;
+            \\}
+            \\
+            },
+            .{ .path = "server/dpsv/config.351.zon", .data = try serverConfig(allocator, "CNBetaWin3.5.1") },
+            .{ .path = "server/build.zig.zon", .data = build_zon },
+            .{ .path = "scripts/Play.ps1", .data = "# pretend 3.5.1 start\r\n" },
+            .{ .path = "prebuilt-logger-351/manifest.json", .data = "{\"client\":\"CNBetaWin3.5.1\"}" },
+        }),
+        .no_files => try files.append(allocator, .{ .path = "README.md", .data = "# Pretend Kaysanrooms\n" }),
+        .blank_build => try files.append(allocator, .{ .path = "server/build.zig", .data = " \r\n" }),
+        .odd_build => try files.appendSlice(allocator, &.{
+            .{ .path = "server/build.zig", .data = "const std = @import(\"std\");\n" },
+            .{ .path = "server/build.zig.zon", .data = build_zon },
+        }),
+        .blank_config => try files.appendSlice(allocator, &.{
+            .{ .path = "server/build.zig", .data = try kaysanBuildZig(allocator, "352") },
+            .{ .path = "server/dpsv/config.352.zon", .data = "" },
+        }),
+    }
+    return files.items;
+}
+
+/// The files of `putKaysanCommit`'s installable commit for `version`; `kind` may blank its pin
+/// script or change its logger.
+fn kaysanInstallableFiles(allocator: std.mem.Allocator, files: *std.ArrayList(net.RepoFile), version: []const u8, game_assembly: []const u8, kind: KaysanKind) !void {
+    const digits = try sourcetable.named(allocator, "{digits}", version);
+    const logger_name = try std.fmt.allocPrint(allocator, "kaysan_ui_{s}.dll", .{digits});
+    const logger = try std.fmt.allocPrint(allocator, "pretend logger {s}", .{digits});
+    var digest: [net.Sha256.digest_length]u8 = undefined;
+    net.Sha256.hash(logger, &digest, .{});
+    const manifest = try std.fmt.allocPrint(allocator,
+        \\{{"client":"{s}","name":"{s}","bytes":{d},"sha256":"{s}","configuration":"ReleaseFast, baseline x64"}}
+    , .{ version, logger_name, logger.len, &std.fmt.bytesToHex(digest, .lower) });
+    try files.appendSlice(allocator, &.{
+        .{ .path = "server/build.zig", .data = try kaysanBuildZig(allocator, digits) },
+        .{ .path = "server/build.zig.zon", .data = build_zon },
+        .{ .path = try std.fmt.allocPrint(allocator, "server/dpsv/config.{s}.zon", .{digits}), .data = try serverConfig(allocator, version) },
+        .{ .path = "patch/build.zig", .data = "// build" },
+        .{ .path = "patch/build.zig.zon", .data = build_zon },
+        .{ .path = "patch/src/launcher.zig", .data = "const exe_name = \"ZenlessZoneZeroBeta.exe\";\n" },
+        .{ .path = try std.fmt.allocPrint(allocator, "patch/prebuilt-logger{s}/{s}", .{ digits, logger_name }), .data = if (kind == .logger_mismatch) "a different logger" else logger },
+        .{ .path = try std.fmt.allocPrint(allocator, "patch/prebuilt-logger{s}/manifest.json", .{digits}), .data = manifest },
+        .{ .path = try std.fmt.allocPrint(allocator, "scripts/Install-ClientPatch{s}.ps1", .{digits}), .data = if (kind == .blank_pin) " \r\n" else try kaysanPinScript(allocator, version, game_assembly) },
+    });
+}
+
+/// The time of step `index` (0 is the newest) of a branch, in ISO 8601.
+fn kaysanStepTime(allocator: std.mem.Allocator, step: KaysanStep, index: usize) ![]const u8 {
+    if (step.time) |time| return time;
+    const secs: u64 = @intCast(catalog.parseTimestamp("2026-12-14T00:00:00Z").? - @as(i64, @intCast(index)) * 3600);
+    const epoch: std.time.epoch.EpochSeconds = .{ .secs = secs };
+    const day = epoch.getEpochDay().calculateYearDay();
+    const month = day.calculateMonthDay();
+    const clock = epoch.getDaySeconds();
+    return std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        day.year, month.month.numeric(), month.day_index + 1, clock.getHoursIntoDay(), clock.getMinutesIntoHour(), clock.getSecondsIntoMinute(),
+    });
+}
+
+/// A pretend Kaysanrooms: a real git repository with `with_parse` as `kaysanroomswithparse` and
+/// `main` as `main` (each newest first, one chain each), and with `extras` a branch `experiment`
+/// and `refs/merge-requests/1/head` at a commit on no branch. Git only: no web page is put.
+fn kaysanRepo(allocator: std.mem.Allocator, fake: *net.Fake, with_parse: []const KaysanStep, main: []const KaysanStep, extras: bool) !KaysanIds {
+    const repo = hosts.kaysanrooms;
+    var pretend: std.ArrayList(PretendCommit) = .empty;
+    var refs: std.ArrayList(PretendRef) = .empty;
+    const branches = [_]struct { []const u8, []const KaysanStep }{ .{ "kaysanroomswithparse", with_parse }, .{ "main", main } };
+    var firsts: [2]usize = undefined; // each branch's oldest commit's place in `pretend`
+    for (branches, 0..) |branch, b| {
+        firsts[b] = pretend.items.len;
+        var i = branch[1].len;
+        while (i > 0) {
+            i -= 1;
+            const step = branch[1][i];
+            const time = try kaysanStepTime(allocator, step, i);
+            const files = try kaysanKindFiles(allocator, step.kind);
+            const parents: []const usize = if (i + 1 == branch[1].len) &.{} else try allocator.dupe(usize, &.{pretend.items.len - 1});
+            try pretend.append(allocator, .{ .parents = parents, .time = catalog.parseTimestamp(time).?, .message = step.message, .files = files });
+        }
+        if (branch[1].len > 0) try refs.append(allocator, .{ .name = try std.fmt.allocPrint(allocator, "refs/heads/{s}", .{branch[0]}), .commit = pretend.items.len - 1 });
+    }
+    if (extras) {
+        for ([_]struct { []const u8, []const u8, []const u8 }{
+            .{ "refs/heads/experiment", "2026-12-01T09:00:00.000+01:00", "Commit\n" },
+            .{ "refs/merge-requests/1/head", "2026-11-30T09:00:00.000+01:00", "Merge request commit\n" },
+        }) |extra| {
+            const files = try kaysanKindFiles(allocator, .installable_352);
+            try pretend.append(allocator, .{ .time = catalog.parseTimestamp(extra[1]).?, .message = extra[2], .files = files });
+            try refs.append(allocator, .{ .name = extra[0], .commit = pretend.items.len - 1 });
+        }
+    }
+    const built = try pretendRepo(allocator, pretend.items, refs.items);
+    try putPretendRepo(fake, try hosts.gitUrl(allocator, repo), built);
+
+    const ids = [2][][]const u8{ try allocator.alloc([]const u8, with_parse.len), try allocator.alloc([]const u8, main.len) };
+    for (branches, 0..) |branch, b| {
+        const n = branch[1].len;
+        for (0..n) |i| ids[b][i] = &built.ids[firsts[b] + (n - 1 - i)];
+    }
+    return .{ .with_parse = ids[0], .main = ids[1] };
+}
+
+/// A pretend Kaysanrooms with the given histories (see `kaysanRepo`); the ids, in the order given.
+pub fn addKaysanHistory(allocator: std.mem.Allocator, fake: *net.Fake, with_parse: []const KaysanStep, main: []const KaysanStep) !KaysanIds {
+    return kaysanRepo(allocator, fake, with_parse, main, false);
+}
+
+/// Kaysanrooms on gitlab.com as a pretend git repository: the standard history, an unused branch
+/// `experiment` and a merge request's head. Not part of `addRemote`, so the fixtures that use it
+/// keep their counts.
+pub fn addKaysanrooms(allocator: std.mem.Allocator, fake: *net.Fake) !void {
+    _ = try kaysanRepo(allocator, fake, &kaysan_with_parse_steps, &kaysan_main_steps, true);
+}
+
+/// The lines of a 3.5.2 head's `scripts/Start-Services.ps1` that run the profile checks.
+pub const kaysan_start_services =
+    "& $gamePath --check-profile $version\r\n" ++
+    "& $dispatchPath --check-profile $version $effective.resource_revision $effective.audio_revision\r\n";
+
+/// A pretend installed Kaysanrooms source at `folder` for client `version`: the server's
+/// `build.zig` and configs, the pin script, the scripts the run needs (the voice list only with
+/// `voices`), a `Start-Services.ps1` that runs the profile checks as the 3.5.2 heads do, and the
+/// starter save.
+pub fn writeKaysanSource(allocator: std.mem.Allocator, io: std.Io, folder: []const u8, version: []const u8, game_assembly: []const u8, voices: bool) !void {
+    const digits = try sourcetable.named(allocator, "{digits}", version);
+    var dir = try std.Io.Dir.cwd().createDirPathOpen(io, folder, .{});
+    defer dir.close(io);
+    for ([_][]const u8{ "server/dpsv", "server/sdksv", "server/gamesv", "scripts", "defaults" }) |sub| try dir.createDirPath(io, sub);
+    const Written = struct { []const u8, []const u8 };
+    var files: std.ArrayList(Written) = .empty;
+    try files.appendSlice(allocator, &.{
+        .{ "server/build.zig", try kaysanBuildZig(allocator, digits) },
+        .{ try std.fmt.allocPrint(allocator, "server/dpsv/config.{s}.zon", .{digits}), try serverConfig(allocator, version) },
+        .{ "server/sdksv/config.zon", ".{ .listen_address = \"127.0.0.1:20100\" }" },
+        .{ "server/gamesv/config.zon", ".{ .game_bind_address = \"127.0.0.1:20501\", .ctl_bind_address = \"127.0.0.1:15810\", .base_player_uid = 666 }" },
+        .{ try std.fmt.allocPrint(allocator, "scripts/Install-ClientPatch{s}.ps1", .{digits}), try kaysanPinScript(allocator, version, game_assembly) },
+        .{ try std.fmt.allocPrint(allocator, "scripts/client{s}_assets.py", .{digits}), "# pretend script\n" },
+        .{ try std.fmt.allocPrint(allocator, "scripts/resource_hotfix_{s}.json", .{digits}), "{}" },
+        .{ "scripts/Start-Services.ps1", kaysan_start_services },
+        .{ "defaults/USD_666.bin", "pretend starter save" },
+    });
+    if (voices) try files.append(allocator, .{ try std.fmt.allocPrint(allocator, "scripts/audio_cdn_{s}.json", .{digits}), "{}" });
+    for (files.items) |file| try dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    // The server's tables and rmctl's commands, where `layout.serverCode` finds them.
+    try items.writeSampleSource(io, dir, "server");
+    try dir.writeFile(io, .{ .sub_path = "server/rmctl/src/cli.zig", .data = items.kaysan_cli });
+}
+
 /// Commit lists, files, repositories and lookups for the history above. Call after addRemote and addDownloads.
 pub fn addHistory(allocator: std.mem.Allocator, fake: *net.Fake) !void {
     const h = history;
@@ -349,13 +704,25 @@ pub fn addHistory(allocator: std.mem.Allocator, fake: *net.Fake) !void {
     }) |known| try fake.put(try commits.lookupUrl(allocator, known[0], known[1].id[0..7]), try commitObject(allocator, known[1]));
 }
 
+fn sameArgs(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
+
 /// A build runner that pretends `zig build` worked, creating the programs a real build makes.
 pub const FakeBuilds = struct {
     /// Set to make builds of that kind fail.
     fail: ?builder.Kind = null,
     /// Set to a program the builds leave out, as when antivirus removes it.
     lose: ?[]const u8 = null,
+    /// The client version `{digits}` in an output's name resolves from.
+    version: []const u8 = "CNBetaWin3.5.2",
     runs: usize = 0,
+    /// What python.exe or py.exe prints for `python.find`'s check; null makes it fail.
+    python: ?[]const u8 = "3\r\nC:\\Python312\\python.exe\r\n",
+    /// The arguments of the last run.
+    last_argv: []const []const u8 = &.{},
 
     pub fn runner(self: *FakeBuilds) builder.Runner {
         return .{ .context = self, .runFn = run };
@@ -364,14 +731,37 @@ pub const FakeBuilds = struct {
     fn run(context: ?*anyopaque, allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, cwd: []const u8) anyerror!builder.Ran {
         const self: *FakeBuilds = @ptrCast(@alignCast(context.?));
         self.runs += 1;
-        const kind: builder.Kind = if (std.mem.eql(u8, argv[2], builder.optimizeFlag(.patch))) .patch else .server;
-        if (self.fail == kind) return .{ .ok = false, .output = "build.zig:1:1: error: pretend failure\n" };
+        self.last_argv = argv;
+        const program = std.fs.path.basename(argv[0]);
+        if (std.ascii.eqlIgnoreCase(program, "python.exe") or std.ascii.eqlIgnoreCase(program, "py.exe")) {
+            return if (self.python) |output| .{ .ok = true, .output = output } else .{ .ok = false, .output = "" };
+        }
+        // A run is whichever Build in the table has these arguments: those between "build" and "--global-cache-dir".
+        var args_end: usize = 2;
+        while (args_end < argv.len and !std.mem.eql(u8, argv[args_end], "--global-cache-dir")) args_end += 1;
+        const args = argv[2..args_end];
+        var matched: [sourcetable.all.len * 2]sourcetable.Build = undefined;
+        var kinds: [sourcetable.all.len * 2]builder.Kind = undefined;
+        var count: usize = 0;
+        for (sourcetable.all) |source| {
+            for ([_]builder.Kind{ .server, .patch }) |kind| {
+                const step = sourcetable.of(source).buildOf(kind);
+                if (!sameArgs(step.args, args)) continue;
+                matched[count] = step;
+                kinds[count] = kind;
+                count += 1;
+            }
+        }
+        if (self.fail) |failing| for (kinds[0..count]) |kind| {
+            if (kind == failing) return .{ .ok = false, .output = "build.zig:1:1: error: pretend failure\n" };
+        };
         var bin = try std.Io.Dir.cwd().createDirPathOpen(io, try std.fs.path.join(allocator, &.{ cwd, "zig-out", "bin" }), .{});
         defer bin.close(io);
-        for (builder.outputs(kind)) |name| {
+        for (matched[0..count]) |step| for (step.outputs) |pattern| {
+            const name = try sourcetable.named(allocator, pattern, self.version);
             if (self.lose) |lost| if (std.mem.eql(u8, lost, name)) continue;
             try bin.writeFile(io, .{ .sub_path = name, .data = name });
-        }
+        };
         return .{ .ok = true, .output = "pretend build output\n" };
     }
 };
@@ -397,13 +787,47 @@ pub const FakeCtl = struct {
     slow: ?struct { system: *FakeSystem, ms: i64 } = null,
     /// Called while each command runs, e.g. to start other servers meanwhile.
     on_command: ?struct { context: *anyopaque, call: *const fn (context: *anyopaque) anyerror!void } = null,
+    /// What python.exe or py.exe prints for `python.find`'s check; null makes it fail.
+    python: ?[]const u8 = "3\r\nC:\\Python312\\python.exe\r\n",
+    /// What the check of the game's files (a Python run with `--prepare`) answers.
+    prepared: builder.Ran = .{ .ok = false, .output = "" },
+    /// The file name of a server program whose `--check-profile` says the game doesn't fit.
+    check_fails: ?[]const u8 = null,
+    /// A server program whose `--check-profile` Windows can't start, and the error it gives.
+    check_error: ?struct { exe: []const u8, err: anyerror } = null,
+    /// Every Python and `--check-profile` run, in order, and the folder each ran in. They aren't
+    /// ctl commands, so `commands` doesn't count them.
+    others: std.ArrayList([]const []const u8) = .empty,
+    others_cwd: std.ArrayList([]const u8) = .empty,
 
     pub fn runner(self: *FakeCtl) builder.Runner {
         return .{ .context = self, .runFn = run };
     }
 
-    fn run(context: ?*anyopaque, _: std.mem.Allocator, _: std.Io, argv: []const []const u8, cwd: []const u8) anyerror!builder.Ran {
+    fn remember(self: *FakeCtl, argv: []const []const u8, cwd: []const u8) !void {
+        try self.others.append(self.allocator, try self.allocator.dupe([]const u8, argv));
+        try self.others_cwd.append(self.allocator, try self.allocator.dupe(u8, cwd));
+    }
+
+    fn run(context: ?*anyopaque, _: std.mem.Allocator, io: std.Io, argv: []const []const u8, cwd: []const u8) anyerror!builder.Ran {
         const self: *FakeCtl = @ptrCast(@alignCast(context.?));
+        if (argv.len > 0) {
+            const program = std.fs.path.basename(argv[0]);
+            if (std.ascii.eqlIgnoreCase(program, "python.exe") or std.ascii.eqlIgnoreCase(program, "py.exe")) {
+                try self.remember(argv, cwd);
+                for (argv) |arg| if (std.mem.eql(u8, arg, "--prepare")) return self.prepared;
+                return if (self.python) |output| .{ .ok = true, .output = output } else .{ .ok = false, .output = "" };
+            }
+            if (argv.len > 1 and std.mem.eql(u8, argv[1], "--check-profile")) {
+                try self.remember(argv, cwd);
+                _ = std.Io.Dir.cwd().statFile(io, argv[0], .{}) catch return error.FileNotFound;
+                if (self.check_error) |blocked| if (std.ascii.eqlIgnoreCase(program, blocked.exe)) return blocked.err;
+                if (self.check_fails) |exe| if (std.ascii.eqlIgnoreCase(program, exe)) {
+                    return .{ .ok = false, .output = "pretend check\nerror: this build is for another client profile\n" };
+                };
+                return .{ .ok = true, .output = "" };
+            }
+        }
         if (self.broken or self.commands.items.len >= self.breaks_after) return error.SystemResources;
         const dashes = for (argv, 0..) |arg, index| {
             if (std.mem.eql(u8, arg, "--")) break index;
@@ -430,6 +854,8 @@ pub const FakeSystem = struct {
     processes_fail: bool = false,
     /// Ports in use.
     ports: []const PortUse = &.{},
+    /// A TCP port nothing ever accepts connections on.
+    refuses: ?u16 = null,
     /// How long after the helper starts the dispatch and login servers accept connections.
     ready_after: i64 = 600,
     /// Set to make the helper end by itself this long after it starts, with this exit code.
@@ -450,6 +876,8 @@ pub const FakeSystem = struct {
     drive_letters: []const u8 = "",
     /// Set to pretend Node.js isn't on PATH. Anything else is found.
     no_node: bool = false,
+    /// The full paths of programs in PATH folders, in PATH order, for `pathMatches`.
+    path_programs: []const []const u8 = &.{},
     smart_app_control: win.SmartAppControl = .off,
     /// What `fileVersion` says of any file; null: it has none (`error.NoVersion`).
     file_version: ?[]const u8 = null,
@@ -535,6 +963,7 @@ pub const FakeSystem = struct {
         .registryStrings = registryStrings,
         .drives = drives,
         .onPath = onPath,
+        .pathMatches = pathMatches,
         .smartAppControl = smartAppControl,
         .fileUsers = fileUsers,
         .fileVersion = fileVersion,
@@ -613,8 +1042,9 @@ pub const FakeSystem = struct {
         return null;
     }
 
-    fn accepts(context: ?*anyopaque, _: u16) bool {
+    fn accepts(context: ?*anyopaque, port: u16) bool {
         const self = from(context);
+        if (self.refuses == port) return false;
         return self.helperRunning() and self.clock >= self.helper_started_at.? + self.ready_after;
     }
 
@@ -731,6 +1161,14 @@ pub const FakeSystem = struct {
         return !(from(context).no_node and std.mem.eql(u8, name, "node.exe"));
     }
 
+    fn pathMatches(context: ?*anyopaque, allocator: std.mem.Allocator, name: []const u8) anyerror![]const []const u8 {
+        var found: std.ArrayList([]const u8) = .empty;
+        for (from(context).path_programs) |path| {
+            if (std.ascii.eqlIgnoreCase(std.fs.path.basename(path), name)) try found.append(allocator, path);
+        }
+        return found.items;
+    }
+
     fn smartAppControl(context: ?*anyopaque) win.SmartAppControl {
         return from(context).smart_app_control;
     }
@@ -821,6 +1259,15 @@ pub fn writeGame(allocator: std.mem.Allocator, io: std.Io, path: []const u8, ver
     try dir.writeFile(io, .{ .sub_path = "ZenlessZoneZeroBeta.exe", .data = "pretend game" });
     try dir.createDirPath(io, "ZenlessZoneZeroBeta_Data");
     try dir.writeFile(io, .{ .sub_path = "ZenlessZoneZeroBeta_Data/resources.assets", .data = try resources(allocator, version) });
+}
+
+/// A pretend CN Beta game folder at `path` (`writeGame`) whose `GameAssembly.dll` holds
+/// `game_assembly`, for the servers that pin it (`clientpin`).
+pub fn writeKaysanGame(allocator: std.mem.Allocator, io: std.Io, path: []const u8, version: []const u8, game_assembly: []const u8) !void {
+    try writeGame(allocator, io, path, version);
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = "GameAssembly.dll", .data = game_assembly });
 }
 
 /// Gives the pretend game at `path` some game data and the game's own file list,
@@ -1208,3 +1655,74 @@ pub const nanoka = struct {
     /// A WebP's first bytes, then anything.
     pub const webp = "RIFF\x00\x00\x00\x00WEBPmade up picture";
 };
+
+/// The servers the tests written before Kaysanrooms are about.
+pub const two_servers = [_]catalog.Source{ .battlestats, .remielle };
+
+const git = @import("git.zig");
+
+test "a pretend repo's commits check out with their own files, and its ids are git's" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    try std.testing.expectEqualStrings("ce013625030ba8dba906f756967f9e9ca394464a", &objectIdHex("blob", "hello\n"));
+    const same_commits = [_]PretendCommit{
+        .{ .time = 1_797_000_000, .message = "First\n", .files = &.{ .{ .path = "a.txt", .data = "one" }, .{ .path = "server/dpsv/config.zon", .data = ".{}" } } },
+        .{ .parents = &.{0}, .time = 1_797_100_000, .message = "Second\n", .files = &.{ .{ .path = "a.txt", .data = "two" }, .{ .path = "server/build.zig", .data = "// b" } } },
+    };
+    const same_refs = [_]PretendRef{.{ .name = "refs/heads/main", .commit = 1 }};
+    const repo = try pretendRepo(a, &same_commits, &same_refs);
+    try std.testing.expectEqualStrings("refs/heads/main", repo.refs[0].name);
+    try std.testing.expectEqualStrings(&repo.ids[1], repo.refs[0].commit);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (0..2) |i| {
+        const name = try std.fmt.allocPrint(a, "c{d}", .{i});
+        const dest = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, name });
+        var dir = try std.Io.Dir.cwd().createDirPathOpen(io, try std.fs.path.join(a, &.{ dest, git.pack_folder }), .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = git.pack_name, .data = repo.pack });
+        try git.checkout(a, io, dest, &repo.ids[i], null);
+    }
+    const a0 = try tmp.dir.readFileAlloc(io, "c0/a.txt", a, .limited(100));
+    try std.testing.expectEqualStrings("one", a0);
+    _ = try tmp.dir.readFileAlloc(io, "c0/server/dpsv/config.zon", a, .limited(100));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "c0/server/build.zig", .{}));
+    const a1 = try tmp.dir.readFileAlloc(io, "c1/a.txt", a, .limited(100));
+    try std.testing.expectEqualStrings("two", a1);
+    _ = try tmp.dir.readFileAlloc(io, "c1/server/build.zig", a, .limited(100));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "c1/server/dpsv", .{}));
+    // The same input gives the same ids.
+    const again = try pretendRepo(a, &same_commits, &same_refs);
+    try std.testing.expectEqualSlices(u8, &repo.ids[1], &again.ids[1]);
+    try std.testing.expectEqualSlices(u8, repo.pack, again.pack);
+}
+
+test "the standard pretend Kaysanrooms repo's ids are the fixture's" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fake: net.Fake = .{ .allocator = a };
+    const ids = try addKaysanHistory(a, &fake, &kaysan_with_parse_steps, &kaysan_main_steps);
+    try std.testing.expectEqualStrings(kaysan_commit, ids.with_parse[0]);
+    try std.testing.expectEqualStrings(kaysan_old_352_commit, ids.with_parse[1]);
+    try std.testing.expectEqualStrings(kaysan_351_commit, ids.with_parse[2]);
+    try std.testing.expectEqualStrings(kaysan_no_logger_commit, ids.with_parse[3]);
+    try std.testing.expectEqualStrings(kaysan_real_351_commit, ids.with_parse[4]);
+    try std.testing.expectEqualStrings(kaysan_main_commit, ids.main[0]);
+}
+
+test "the Kaysanrooms fixture serves git only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fake: net.Fake = .{ .allocator = a };
+    try addKaysanrooms(a, &fake);
+    _ = try addKaysanHistory(a, &fake, &.{ .{ .kind = .no_files }, .{ .kind = .blank_build } }, &kaysan_main_steps);
+    var keys = fake.pages.keyIterator();
+    while (keys.next()) |key| try std.testing.expect(std.mem.indexOf(u8, key.*, "gitlab.com") == null);
+    try std.testing.expectEqual(@as(u32, 0), fake.repos.count());
+    try std.testing.expect(fake.git_repos.count() > 0);
+}

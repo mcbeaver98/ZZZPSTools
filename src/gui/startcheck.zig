@@ -271,7 +271,7 @@ fn activeSource(allocator: std.mem.Allocator, base: worker.Base) !?[]const u8 {
     defer root.close(base.io);
     const current = try state_mod.load(allocator, base.io, root);
     const active = current.active orelse return null;
-    return try base.layout.serverSource(allocator, base.io, active.selection);
+    return try base.layout.serverCode(allocator, base.io, active.selection);
 }
 
 // ---------------------------------------------------------------------------------------------

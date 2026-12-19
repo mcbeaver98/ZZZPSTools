@@ -265,7 +265,8 @@ pub const Look = struct {
     task_label: ?[]const u8,
     /// ZZZPSTools' version.
     version: []const u8,
-    /// The base's network, with no notes, and the look's own slot for its last failure.
+    /// The base's network, with no notes, the look's own slot for its last failure and its own
+    /// record of the local git copies.
     net: net_mod.Net,
     /// Unix seconds when the look started.
     now: i64,
@@ -1159,6 +1160,9 @@ const Run = struct {
         // Every task shares the network's last failure; an earlier task's must never explain
         // this one's error.
         if (network.failure) |kept| kept.* = null;
+        // The task's own record of the local git copies: each is updated at most once in it.
+        var copies: net_mod.Copies = .{ .root = base.layout.root, .allocator = a, .events = said };
+        network.copies = &copies;
         const ctx: setup.Context = .{
             .allocator = a,
             .io = io,
@@ -1463,6 +1467,7 @@ const RunSystem = struct {
         .registryStrings = registryStrings,
         .drives = drives,
         .onPath = onPath,
+        .pathMatches = pathMatches,
         .smartAppControl = smartAppControl,
         .fileUsers = fileUsers,
         .fileVersion = fileVersion,
@@ -1554,6 +1559,10 @@ const RunSystem = struct {
 
     fn onPath(context: ?*anyopaque, allocator: std.mem.Allocator, name: []const u8) bool {
         return baseOf(context).onPath(allocator, name);
+    }
+
+    fn pathMatches(context: ?*anyopaque, allocator: std.mem.Allocator, name: []const u8) anyerror![]const []const u8 {
+        return baseOf(context).pathMatches(allocator, name);
     }
 
     fn smartAppControl(context: ?*anyopaque) win.SmartAppControl {
@@ -1823,6 +1832,7 @@ const Bench = struct {
         self.scratch = .init(std.testing.allocator);
         self.root = try std.fs.path.join(self.scratch.allocator(), &.{ ".zig-cache", "tmp", &self.tmp.sub_path });
         self.fake = .{ .allocator = std.testing.allocator };
+        self.fake.copies = try testing.copiesAt(self.scratch.allocator(), self.root);
         self.builds = .{};
         self.system = .{};
         self.activity = .init(std.testing.allocator, io);
@@ -3702,4 +3712,32 @@ test "a hundred tasks leave nothing allocated" {
         try expectContains(last, "Used 1048576 bytes for task 99.");
     }
     try std.testing.expectEqual(@as(usize, 0), counted.live.load(.monotonic));
+}
+
+/// What `seesCopies` found in its task's network, for the test.
+var task_copies: struct { set: bool = false, root: []const u8 = "", fresh: bool = false, said: bool = false } = .{};
+
+/// Notes what its network's copies are, then marks a repo as tried in them.
+fn seesCopies(ctx: setup.Context, _: std.json.Value) anyerror!void {
+    const copies = ctx.net.copies orelse return;
+    task_copies = .{ .set = true, .root = copies.root, .fresh = copies.tried.count() == 0, .said = copies.events != null };
+    try copies.tried.put(copies.allocator, "b", .{});
+}
+
+test "each window task gets its own record of the repo copies, rooted at the ZZZPSTools folder" {
+    var bench: Bench = undefined;
+    try bench.init(std.testing.allocator);
+    defer bench.deinit();
+    for (0..2) |_| {
+        task_copies = .{};
+        try bench.worker.start(testTask(&seesCopies), "{}");
+        try std.testing.expectEqualStrings("done", outcomeOf(try bench.page.ended()));
+        bench.worker.join();
+        try std.testing.expect(task_copies.set);
+        try std.testing.expectEqualStrings(bench.root, task_copies.root);
+        // The second task's record is a new one: the first task's mark isn't in it.
+        try std.testing.expect(task_copies.fresh);
+        // A fetch of a whole copy is said, and its progress shown, in the task.
+        try std.testing.expect(task_copies.said);
+    }
 }

@@ -12,6 +12,7 @@ const net_mod = @import("net.zig");
 const potential_mod = @import("potential.zig");
 const pick = @import("pick.zig");
 const servers = @import("servers.zig");
+const sourcetable = @import("sourcetable.zig");
 const session_mod = @import("session.zig");
 const state_mod = @import("state.zig");
 const unlock_mod = @import("unlock.zig");
@@ -175,8 +176,23 @@ fn hollow(session: *Session) !void {
         // The server keeps it in CALENDAR.bin, which it writes when it shuts down cleanly.
         // The server sends it to everyone online at once, but the game only shows it after
         // logging in again (the owner's manual check, 2026-10-07).
-        ctx.events.say(.info, "This applies to everyone. The game shows the new zone after logging in again (Kick player does that, and saves). It's kept when the servers stop with q or when the game closes.", .{});
+        ctx.events.say(.info, "{s}", .{zoneText(ctx.selection.source)});
     }
+}
+
+/// What's said after a zone is sent: when the game shows it, and that the server keeps it.
+fn zoneText(source: sourcetable.Source) []const u8 {
+    return if (sourcetable.of(source).rotations_live)
+        "This applies to everyone. The game shows the new zone straight away. It's kept when the servers stop with q or when the game closes."
+    else
+        "This applies to everyone. The game shows the new zone after logging in again (Kick player does that, and saves). It's kept when the servers stop with q or when the game closes.";
+}
+
+test "the zone line says when the game shows it, per server" {
+    try std.testing.expectEqualStrings("This applies to everyone. The game shows the new zone after logging in again (Kick player does that, and saves). It's kept when the servers stop with q or when the game closes.", zoneText(.battlestats));
+    try std.testing.expectEqualStrings("This applies to everyone. The game shows the new zone after logging in again (Kick player does that, and saves). It's kept when the servers stop with q or when the game closes.", zoneText(.remielle));
+    try std.testing.expectEqualStrings("This applies to everyone. The game shows the new zone straight away. It's kept when the servers stop with q or when the game closes.", zoneText(.kaysanrooms));
+    try std.testing.expectEqualStrings("This applies to everyone. The game shows the new zone straight away. It's kept when the servers stop with q or when the game closes.", zoneText(.kaysanrooms_no_voices));
 }
 
 fn kick(session: *Session) !void {

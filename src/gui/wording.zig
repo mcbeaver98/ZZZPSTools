@@ -183,6 +183,10 @@ pub const rows: []const Row = &.{
         .window = "From now on, start the game from ZZZPSTools only; don't use the script's START, SETUP or RESTORE any more.",
     },
     .{
+        .cli = "Only Kaysanrooms puts in the live game's voices; other servers use live audio (`ZZZPSTools live-audio`).",
+        .window = "Only Kaysanrooms puts in the live game's voices; other servers use live audio, on Play.",
+    },
+    .{
         .cli = "Live audio stays off. Turn it on later with `ZZZPSTools live-audio on`.",
         .window = "Live audio stays off. Turn it on later on Play.",
     },
@@ -567,6 +571,7 @@ pub const later: []const Later = &.{
 const window_only = [_][]const u8{
     "The servers aren't running from this window.", // gui/commands.zig: Play's keys without a run task
     "This is for everyone on the server. It isn't in the game until you log out and in again, and Kick does the logging out. The server keeps it when it stops cleanly: with Stop servers, or when you close the game or this window. It's lost if the servers crash.", // gui/rotationsscreen.zig: under Use
+    "This is for everyone on the server. It shows in the game straight away. The server keeps it when it stops cleanly: with Stop servers, or when you close the game or this window. It's lost if the servers crash.", // gui/rotationsscreen.zig: under Use, on Kaysanrooms
 };
 
 const Source = struct { name: []const u8, text: []const u8 };
@@ -583,8 +588,14 @@ const covered = [_]Source{
     .{ .name = "state.zig", .text = @embedFile("../state.zig") },
     .{ .name = "layout.zig", .text = @embedFile("../layout.zig") },
     .{ .name = "net.zig", .text = @embedFile("../net.zig") },
+    .{ .name = "mirror.zig", .text = @embedFile("../mirror.zig") },
     .{ .name = "log.zig", .text = @embedFile("../log.zig") },
     .{ .name = "hosts.zig", .text = @embedFile("../hosts.zig") },
+    .{ .name = "sourcetable.zig", .text = @embedFile("../sourcetable.zig") },
+    .{ .name = "prebuilt.zig", .text = @embedFile("../prebuilt.zig") },
+    .{ .name = "clientpin.zig", .text = @embedFile("../clientpin.zig") },
+    .{ .name = "python.zig", .text = @embedFile("../python.zig") },
+    .{ .name = "prestart.zig", .text = @embedFile("../prestart.zig") },
     .{ .name = "toolchain.zig", .text = @embedFile("../toolchain.zig") },
     .{ .name = "builder.zig", .text = @embedFile("../builder.zig") },
     .{ .name = "game.zig", .text = @embedFile("../game.zig") },
@@ -619,6 +630,7 @@ const covered = [_]Source{
     .{ .name = "livecopy.zig", .text = @embedFile("../livecopy.zig") },
     .{ .name = "livesetup.zig", .text = @embedFile("../livesetup.zig") },
     .{ .name = "livewatch.zig", .text = @embedFile("../livewatch.zig") },
+    .{ .name = "voiceimport.zig", .text = @embedFile("../voiceimport.zig") },
     .{ .name = "unlock.zig", .text = @embedFile("../unlock.zig") },
     .{ .name = "importsave.zig", .text = @embedFile("../importsave.zig") },
     .{ .name = "gui/updatescreen.zig", .text = @embedFile("updatescreen.zig") },
@@ -976,6 +988,7 @@ test "every wording row is a message the engine really says" {
         @embedFile("../status.zig"),
         @embedFile("../steps.zig"),
         @embedFile("../unlock.zig"),
+        @embedFile("../voiceimport.zig"),
         @embedFile("../update.zig"),
         @embedFile("../words.zig"),
     };

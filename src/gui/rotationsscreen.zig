@@ -10,6 +10,7 @@ const items = @import("../items.zig");
 const log_mod = @import("../log.zig");
 const rotations = @import("../rotations.zig");
 const servers = @import("../servers.zig");
+const sourcetable = @import("../sourcetable.zig");
 const system_mod = @import("../system.zig");
 const win = @import("../win.zig");
 const battlecard = @import("battlecard.zig");
@@ -44,8 +45,25 @@ const by_id_note = "For one that isn't listed. The server says if it won't take 
 
 const server_names_note = "No details for this one yet, so these names come from the server.";
 const no_details_note = "No details for this one yet.";
-const use_note = "This is for everyone on the server. It isn't in the game until you log out and in again, and Kick does the logging out. The server keeps it when it stops cleanly: with Stop servers, or when you close the game or this window. It's lost if the servers crash.";
-const used_text = "{s} now uses {d}. The game shows it after logging in again, and the server keeps it when it stops cleanly.";
+const use_note_later = "This is for everyone on the server. It isn't in the game until you log out and in again, and Kick does the logging out. The server keeps it when it stops cleanly: with Stop servers, or when you close the game or this window. It's lost if the servers crash.";
+const use_note_live = "This is for everyone on the server. It shows in the game straight away. The server keeps it when it stops cleanly: with Stop servers, or when you close the game or this window. It's lost if the servers crash.";
+
+/// The note under Use: when the game shows it depends on the server.
+fn useNote(source: sourcetable.Source) []const u8 {
+    return if (sourcetable.of(source).rotations_live) use_note_live else use_note_later;
+}
+
+const used_text = "{s} now uses {d}. The game shows it {s}, and the server keeps it when it stops cleanly.";
+
+/// When the game shows a rotation that was sent: straight away on a server that shows it live.
+fn shownWhen(source: sourcetable.Source) []const u8 {
+    return if (sourcetable.of(source).rotations_live) "straight away" else "after logging in again";
+}
+
+/// The line said after a rotation was sent.
+fn usedLine(allocator: std.mem.Allocator, source: sourcetable.Source, name: []const u8, rotation: u32) ![]const u8 {
+    return std.fmt.allocPrint(allocator, used_text, .{ name, rotation, shownWhen(source) });
+}
 
 fn statusText(status: rotations.Status) []const u8 {
     return switch (status) {
@@ -179,6 +197,8 @@ const Facts = struct {
     entries: []const rotations.Entry,
     /// Both tabs'.
     held: []const rotations.Held,
+    /// The active build's server.
+    source: sourcetable.Source,
 };
 
 /// The `rotations.view` look. Args: {"uid": the box's text, "tab": "deadly_assault" or "shiyu", "q": the
@@ -222,6 +242,7 @@ pub fn view(look: worker.Look, args: std.json.Value) anyerror![]const u8 {
         .now = try timeText(a, look.system.localTime(look.now)),
         .entries = mine.items,
         .held = try rotations.held(a, now.holds),
+        .source = build.selection.source,
     };
     var rows: std.ArrayList(RowOut) = .empty;
     for (try rotations.rows(a, want.tab, build.tables, build.info)) |row| if (try rowOut(facts, row)) |out| try rows.append(a, out);
@@ -296,7 +317,7 @@ fn rowOut(facts: Facts, row: rotations.Row) !?RowOut {
         .bosses = if (details) |d| try leadBosses(words, d, layersFor(row, d)) else try serverBosses(words, server_names),
         .hard = if (details) |d| try hardBoss(words, d, layersFor(row, d)) else null,
         .note = if (details != null) null else if (server_names.len != 0) server_names_note else no_details_note,
-        .open = if (is_open) .{ .uses = try usesOf(facts, row), .note = use_note, .parts = parts } else null,
+        .open = if (is_open) .{ .uses = try usesOf(facts, row), .note = useNote(facts.source), .parts = parts } else null,
     };
 }
 
@@ -473,7 +494,7 @@ fn useRun(ctx: changes.Context, args: std.json.Value) anyerror!void {
     const want = try std.json.parseFromValueLeaky(Shape, a, args, .{});
     var root = try std.Io.Dir.cwd().openDir(ctx.io, ctx.layout.root, .{});
     defer root.close(ctx.io);
-    const tables = try items.load(a, ctx.io, try ctx.layout.serverSource(a, ctx.io, ctx.selection), ctx.names);
+    const tables = try items.load(a, ctx.io, try ctx.layout.serverCode(a, ctx.io, ctx.selection), ctx.names);
     const zones = tables.zones;
     const info = try gameinfo.load(a, ctx.io, root);
 
@@ -494,7 +515,7 @@ fn useRun(ctx: changes.Context, args: std.json.Value) anyerror!void {
     // Named as Currently set shows it.
     const left_over = zones.len != 0 and !rotations.inTable(zone, zones);
     const rotation = if (left_over) zone else rotations.rotationOf(zone, info);
-    ctx.events.say(.success, used_text, .{ entry.name, rotation });
+    ctx.events.say(.success, "{s}", .{try usedLine(a, ctx.selection.source, entry.name, rotation)});
     switch (rotations.sameRotation(try rotations.held(a, before.holds), entry.number, rotation, info)) {
         .none, .here => {},
         .other => |other| ctx.events.say(.info, "{s}", .{try rotations.warningText(a, other, entry.short)}),
@@ -605,7 +626,7 @@ fn testInfo(a: std.mem.Allocator) !gameinfo.Info {
 /// A path in the active build's source.
 fn sourcePath(a: std.mem.Allocator, world: *World, below: []const u8) ![]const u8 {
     const selection = (try world.state()).active.?.selection;
-    const source = try (layout_mod.Layout{ .root = world.root }).serverSource(a, testing.io, selection);
+    const source = try (layout_mod.Layout{ .root = world.root }).serverCode(a, testing.io, selection);
     return std.fs.path.join(a, &.{ source, below });
 }
 
@@ -1182,6 +1203,24 @@ fn setFor(b: *actions.Bench, label: []const u8) ![]const u8 {
 
 const ok_changed = "{\"screen\":\"rotations\",\"ok\":true}";
 const failed_changed = "{\"screen\":\"rotations\",\"ok\":false}";
+
+test "the note under Use says when the game shows it, per server" {
+    try testing.expectEqualStrings("This is for everyone on the server. It isn't in the game until you log out and in again, and Kick does the logging out. The server keeps it when it stops cleanly: with Stop servers, or when you close the game or this window. It's lost if the servers crash.", useNote(.battlestats));
+    try testing.expectEqualStrings(useNote(.battlestats), useNote(.remielle));
+    const live = "This is for everyone on the server. It shows in the game straight away. The server keeps it when it stops cleanly: with Stop servers, or when you close the game or this window. It's lost if the servers crash.";
+    try testing.expectEqualStrings(live, useNote(.kaysanrooms));
+    try testing.expectEqualStrings(live, useNote(.kaysanrooms_no_voices));
+}
+
+test "the line after Use says when the game shows it, per server" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("Shiyu Defense: Critical Node 2 now uses 98002. The game shows it after logging in again, and the server keeps it when it stops cleanly.", try usedLine(a, .battlestats, "Shiyu Defense: Critical Node 2", 98002));
+    try testing.expectEqualStrings("Shiyu Defense: Critical Node 2 now uses 98002. The game shows it after logging in again, and the server keeps it when it stops cleanly.", try usedLine(a, .remielle, "Shiyu Defense: Critical Node 2", 98002));
+    try testing.expectEqualStrings("Shiyu Defense: Critical Node 2 now uses 98002. The game shows it straight away, and the server keeps it when it stops cleanly.", try usedLine(a, .kaysanrooms, "Shiyu Defense: Critical Node 2", 98002));
+    try testing.expectEqualStrings("Shiyu Defense: Critical Node 2 now uses 98002. The game shows it straight away, and the server keeps it when it stops cleanly.", try usedLine(a, .kaysanrooms_no_voices, "Shiyu Defense: Critical Node 2", 98002));
+}
 
 test "Use sends the rotation, and says when it shows" {
     var b: actions.Bench = undefined;

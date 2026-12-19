@@ -41,6 +41,9 @@ pub const RunState = struct {
     step: RunState.Step = .checking,
     /// The game is running, as `run` last saw it.
     game: bool = false,
+    /// The game-folder program the run starts the game with, as the table names it (static text, so
+    /// the state stays a plain value).
+    launcher: []const u8 = "remielle.exe",
     /// A combat logger is kept for this session (Battle-stats only).
     logger: bool = false,
     /// Null when live audio isn't set up for this game; otherwise whether it's on (`a`).
@@ -280,6 +283,8 @@ pub const Recorder = struct {
     hints: std.Io.Writer.Allocating,
     /// How many times the log was told to start fresh.
     fresh_starts: usize = 0,
+    /// How many progress updates were shown.
+    progress_calls: usize = 0,
     /// Set to press Ctrl+C (`zift.requestStop`) once progress has reached this many.
     stop_after_bytes: ?u64 = null,
     /// Set to press Ctrl+C (`zift.requestStop`) when a log-only line contains this.
@@ -480,6 +485,7 @@ pub const Recorder = struct {
 
     fn progress(context: ?*anyopaque, _: []const u8, done: u64, _: u64, _: Unit) void {
         const self: *Recorder = @ptrCast(@alignCast(context.?));
+        self.progress_calls += 1;
         if (self.stop_after_bytes) |at| if (done >= at) zift.requestStop();
     }
 

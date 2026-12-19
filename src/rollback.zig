@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const catalog = @import("catalog.zig");
+const sourcetable = @import("sourcetable.zig");
 const zift = @import("zift");
 const game = @import("game.zig");
 const lock = @import("lock.zig");
@@ -36,21 +37,23 @@ pub fn run(ctx: setup.Context) !void {
         return error.Reported;
     }
     const build_dir = try ctx.layout.path(ctx.allocator, &.{ "builds", previous.folder });
-    if (!try setup.buildComplete(ctx, build_dir)) {
+    if (!try setup.buildComplete(ctx, build_dir, previous.selection)) {
         sayReason(ctx, .{ .incomplete = previous.folder });
         return error.Reported;
     }
+    // A server that pins the game's GameAssembly.dll goes back only into that game.
+    try setup.checkPinnedGame(ctx, installed.folder, previous.selection);
 
     // Upstream never uses the logger (gui-design spec 10): its copy is made sure of first, then
     // the normal thaumiel.dll replaces it.
-    const to_upstream = previous.selection.source != .battlestats;
-    const logger_out = to_upstream and try loggersetup.keepForUpstream(setup.loggerContext(ctx), current, installed.folder);
+    const logger_out = try loggersetup.makeWay(setup.loggerContext(ctx), current, installed.folder, previous.selection.source);
 
     ctx.events.say(.info, "Installing the previous build's patch into the game folder...", .{});
     ctx.events.hint(.changing);
     const patch_dir = try std.fs.path.join(ctx.allocator, &.{ build_dir, "patch" });
-    const patch = game.installPatch(ctx.allocator, io, patch_dir, installed.folder, if (to_upstream) null else state_mod.loggerHash(current)) catch |err| switch (err) {
-        error.PatchFilesMissing => return game.explainAntivirus(ctx.events, installed.folder, ctx.layout.root, null),
+    const files = try sourcetable.gameFiles(ctx.allocator, previous.selection.source, previous.selection.client_version);
+    const patch = game.installPatch(ctx.allocator, io, patch_dir, installed.folder, files, if (sourcetable.of(previous.selection.source).logger == .player_dll) state_mod.loggerHash(current) else null) catch |err| switch (err) {
+        error.PatchFilesMissing => return game.explainAntivirusFor(ctx.allocator, ctx.events, installed.folder, ctx.layout.root, previous.selection.source, previous.selection.client_version),
         else => |e| return e,
     };
     current.patch_files = patch.files;
@@ -120,7 +123,7 @@ pub fn look(ctx: setup.Context, current: state_mod.State) !Verdict {
         break :blk if (found.version.len == 0) null else found.version;
     };
     const complete = if (current.previous) |previous|
-        try setup.buildComplete(ctx, try ctx.layout.path(ctx.allocator, &.{ "builds", previous.folder }))
+        try setup.buildComplete(ctx, try ctx.layout.path(ctx.allocator, &.{ "builds", previous.folder }), previous.selection)
     else
         false;
     return decide(current.previous, unfinished, installed.folder, version, complete);
@@ -202,7 +205,7 @@ test "rollback switches to the previous build, and again switches back" {
     // The head is the newer commit, so going back to the old one is picking it on purpose.
     try std.testing.expect(back.active.?.picked);
     try std.testing.expect(recorder.saw("`ZZZPSTools update` will offer to stay on this commit."));
-    try std.testing.expectEqual(@as(?game.PatchProblem, null), try game.checkPatch(allocator, io, game_path, back.patch_files));
+    try std.testing.expectEqual(@as(?game.PatchProblem, null), try game.checkPatch(allocator, io, game_path, sourcetable.of(back.active.?.selection.source).game_files, back.patch_files));
     try std.testing.expect(!world.exists("ZZZPSTools/run.lock"));
 
     var again: Recorder = .init(allocator, &.{});
@@ -326,7 +329,7 @@ test "rolling back to Upstream puts the normal thaumiel.dll in, and back to Batt
     const upstream = try world.state();
     try std.testing.expect(!upstream.combat_logger);
     try std.testing.expect(!std.mem.eql(u8, dll, try world.tmp.dir.readFileAlloc(io, "game/thaumiel.dll", allocator, .limited(1 << 20))));
-    try std.testing.expectEqual(@as(?game.PatchProblem, null), try game.checkPatch(allocator, io, try world.at("game"), upstream.patch_files));
+    try std.testing.expectEqual(@as(?game.PatchProblem, null), try game.checkPatch(allocator, io, try world.at("game"), sourcetable.of(.remielle).game_files, upstream.patch_files));
     try std.testing.expectEqualSlices(u8, dll, try world.tmp.dir.readFileAlloc(io, "ZZZPSTools/logger/thaumiel.dll", allocator, .limited(1 << 20)));
 
     var again: Recorder = .init(allocator, &.{});
@@ -357,6 +360,32 @@ test "rolling back to Upstream stops before anything changes when the logger can
     try std.testing.expectEqual(catalog.Source.battlestats, saved.active.?.selection.source);
     try std.testing.expect(saved.combat_logger);
     try std.testing.expectEqualSlices(u8, dll, try world.tmp.dir.readFileAlloc(io, "game/thaumiel.dll", allocator, .limited(1 << 20)));
+}
+
+test "rolling back to the other server installs that server's game files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    _ = try world.installed();
+    var upstream: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = false } });
+    try setup.run(world.context(&upstream));
+    var back: Recorder = .init(allocator, &.{});
+    try run(world.context(&back));
+    const before = try world.state();
+    try std.testing.expectEqual(catalog.Source.battlestats, before.active.?.selection.source);
+    try std.testing.expectEqual(catalog.Source.remielle, before.previous.?.selection.source);
+
+    var recorder: Recorder = .init(allocator, &.{});
+    try run(world.context(&recorder));
+    const after = try world.state();
+    try std.testing.expectEqual(catalog.Source.remielle, after.active.?.selection.source);
+    const wanted = sourcetable.of(.remielle).game_files;
+    try std.testing.expectEqual(wanted.len, after.patch_files.len);
+    for (wanted, after.patch_files) |name, file| try std.testing.expectEqualStrings(name, file.name);
+    try std.testing.expectEqual(@as(?game.PatchProblem, null), try game.checkPatch(allocator, io, try world.at("game"), wanted, after.patch_files));
 }
 
 test "rollback is refused with no previous build, and after a .ziff changed the game" {
@@ -501,4 +530,137 @@ test "rollback puts the beta's audio back first" {
     try std.testing.expectError(error.Reported, run(world.context(&recorder)));
     try std.testing.expectEqualStrings("beta sfx", try testing.liveAudioSfx(allocator, io, p));
     try std.testing.expect(!try liveaudio.sessionOpen(allocator, io, p));
+}
+
+test "rollback between Battle-stats and Kaysanrooms swaps their own files, and checks the pin" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    try testing.addKaysanrooms(allocator, &world.fake);
+    world.builds.version = "CNBetaWin3.5.2";
+    // Rollback needs both builds for the game's version.
+    const kaysan_part: catalog.Part = .{ .branch = "kaysanroomswithparse", .commit = testing.kaysan_commit, .zig = "0.16.0" };
+    const kaysan: catalog.Entry = .{ .source = .kaysanrooms, .client_version = "CNBetaWin3.5.2", .server = kaysan_part, .patch = kaysan_part, .exe_name = "ZenlessZoneZeroBeta.exe" };
+    const battlestats: catalog.Entry = .{
+        .source = .battlestats,
+        .client_version = "CNBetaWin3.5.2",
+        .server = .{ .branch = "0.1.x", .commit = testing.battlestats_commit, .zig = "0.16.0" },
+        .patch = .{ .branch = "master", .commit = testing.patch_commit, .zig = "0.16.0" },
+        .exe_name = "ZenlessZoneZeroBeta.exe",
+    };
+    const game_path = try world.at("game");
+    try testing.writeKaysanGame(allocator, io, game_path, "CNBetaWin3.5.2", testing.game_assembly_352);
+    const folder = try layout_mod.cleanPath(allocator, io, game_path);
+    var preparing: Recorder = .init(allocator, &.{});
+    const ctx = world.context(&preparing);
+    {
+        var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+        defer root.close(io);
+        var current: state_mod.State = .{};
+        // Kaysanrooms first, then Battle-stats: the active build is Battle-stats, with today's two
+        // files, and the Kaysanrooms files are in the game folder too.
+        _ = try setup.finish(ctx, root, &current, kaysan, try setup.prepare(ctx, current, kaysan), folder, false);
+        _ = try setup.finish(ctx, root, &current, battlestats, try setup.prepare(ctx, current, battlestats), folder, false);
+    }
+    const start = try world.state();
+    try std.testing.expectEqual(catalog.Source.battlestats, start.active.?.selection.source);
+    try std.testing.expectEqual(catalog.Source.kaysanrooms, start.previous.?.selection.source);
+    const kaysan_files = try sourcetable.gameFiles(allocator, .kaysanrooms, "CNBetaWin3.5.2");
+    const today_files = try sourcetable.gameFiles(allocator, .battlestats, "CNBetaWin3.5.2");
+
+    var to_kaysan: Recorder = .init(allocator, &.{});
+    try run(world.context(&to_kaysan));
+    try std.testing.expect(to_kaysan.saw("success: Switched back to the previous build: Kaysanrooms"));
+    const on_kaysan = try world.state();
+    try std.testing.expectEqual(catalog.Source.kaysanrooms, on_kaysan.active.?.selection.source);
+    try std.testing.expectEqual(kaysan_files.len, on_kaysan.patch_files.len);
+    for (kaysan_files, on_kaysan.patch_files) |name, file| {
+        try std.testing.expect(std.mem.startsWith(u8, name, "kaysan"));
+        try std.testing.expectEqualStrings(name, file.name);
+        const built = try net.sha256File(io, try world.at(try std.fmt.allocPrint(allocator, "ZZZPSTools/builds/{s}/patch/{s}", .{ on_kaysan.active.?.folder, name })));
+        try std.testing.expectEqualStrings(&built, file.sha256);
+    }
+    for (today_files) |name| try std.testing.expect(world.exists(try std.fmt.allocPrint(allocator, "game/{s}", .{name})));
+
+    var to_today: Recorder = .init(allocator, &.{});
+    try run(world.context(&to_today));
+    const on_today = try world.state();
+    try std.testing.expectEqual(catalog.Source.battlestats, on_today.active.?.selection.source);
+    try std.testing.expectEqual(today_files.len, on_today.patch_files.len);
+    for (today_files, on_today.patch_files) |name, file| try std.testing.expectEqualStrings(name, file.name);
+    for (kaysan_files) |name| try std.testing.expect(world.exists(try std.fmt.allocPrint(allocator, "game/{s}", .{name})));
+
+    // Another GameAssembly.dll: the pin stops the rollback before anything goes in.
+    for (kaysan_files) |name| try world.tmp.dir.deleteFile(io, try std.fmt.allocPrint(allocator, "game/{s}", .{name}));
+    try world.tmp.dir.writeFile(io, .{ .sub_path = "game/GameAssembly.dll", .data = testing.game_assembly_351 });
+    var refused: Recorder = .init(allocator, &.{});
+    try std.testing.expectError(error.Reported, run(world.context(&refused)));
+    try std.testing.expect(refused.saw(try std.fmt.allocPrint(allocator, "failure: This Kaysanrooms commit works only with the CNBetaWin3.5.2 game whose GameAssembly.dll its author pinned, and the one in {s} is a different file, so nothing was changed.\n", .{folder})));
+    try std.testing.expect(refused.saw("info: Use the game client this commit was made for, or run Setup again and pick an older commit under Version > \"An older commit...\" that fits your game.\n"));
+    for (kaysan_files) |name| try std.testing.expect(!world.exists(try std.fmt.allocPrint(allocator, "game/{s}", .{name})));
+    const kept = try world.state();
+    try std.testing.expectEqual(catalog.Source.battlestats, kept.active.?.selection.source);
+    try std.testing.expectEqual(today_files.len, kept.patch_files.len);
+}
+
+test "rollback between two Kaysanrooms 3.5.2 commits keeps its three files and checks the pin" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    try testing.addKaysanrooms(allocator, &world.fake);
+    world.builds.version = "CNBetaWin3.5.2";
+    // An older 3.5.2 commit, then the head.
+    const older_part: catalog.Part = .{ .branch = "kaysanroomswithparse", .commit = testing.kaysan_main_commit, .zig = "0.16.0" };
+    const older: catalog.Entry = .{ .source = .kaysanrooms, .client_version = "CNBetaWin3.5.2", .server = older_part, .patch = older_part, .exe_name = "ZenlessZoneZeroBeta.exe" };
+    const newer = testing.kaysanEntry(.kaysanrooms);
+    const game_path = try world.at("game");
+    try testing.writeKaysanGame(allocator, io, game_path, "CNBetaWin3.5.2", testing.game_assembly_352);
+    const folder = try layout_mod.cleanPath(allocator, io, game_path);
+    var preparing: Recorder = .init(allocator, &.{});
+    const ctx = world.context(&preparing);
+    {
+        var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+        defer root.close(io);
+        var current: state_mod.State = .{};
+        _ = try setup.finish(ctx, root, &current, older, try setup.prepare(ctx, current, older), folder, false);
+        _ = try setup.finish(ctx, root, &current, newer, try setup.prepare(ctx, current, newer), folder, false);
+    }
+    const start = try world.state();
+    try std.testing.expectEqualStrings(testing.kaysan_commit, start.active.?.selection.server.commit);
+    try std.testing.expectEqualStrings(testing.kaysan_main_commit, start.previous.?.selection.server.commit);
+
+    var recorder: Recorder = .init(allocator, &.{});
+    try run(world.context(&recorder));
+    try std.testing.expect(recorder.saw("success: Switched back to the previous build: Kaysanrooms"));
+    const back = try world.state();
+    try std.testing.expectEqualStrings(testing.kaysan_main_commit, back.active.?.selection.server.commit);
+    try std.testing.expectEqualStrings(testing.kaysan_commit, back.previous.?.selection.server.commit);
+    const files = try sourcetable.gameFiles(allocator, .kaysanrooms, "CNBetaWin3.5.2");
+    try std.testing.expectEqual(@as(usize, 3), files.len);
+    try std.testing.expectEqual(files.len, back.patch_files.len);
+    for ([_][]const u8{ "kaysan.exe", "kaysan_base_352.dll", "kaysan_ui_352.dll" }, files, back.patch_files) |expected, name, file| {
+        try std.testing.expectEqualStrings(expected, name);
+        try std.testing.expectEqualStrings(name, file.name);
+        // The game holds the previous build's file.
+        const built = try net.sha256File(io, try world.at(try std.fmt.allocPrint(allocator, "ZZZPSTools/builds/{s}/patch/{s}", .{ back.active.?.folder, name })));
+        const installed = try net.sha256File(io, try world.at(try std.fmt.allocPrint(allocator, "game/{s}", .{name})));
+        try std.testing.expectEqualStrings(&built, &installed);
+        try std.testing.expectEqualStrings(&built, file.sha256);
+    }
+    try std.testing.expectEqual(@as(?game.PatchProblem, null), try game.checkPatch(allocator, io, game_path, files, back.patch_files));
+
+    // Another GameAssembly.dll: the pin stops the next rollback before anything goes in.
+    for (files) |name| try world.tmp.dir.deleteFile(io, try std.fmt.allocPrint(allocator, "game/{s}", .{name}));
+    try world.tmp.dir.writeFile(io, .{ .sub_path = "game/GameAssembly.dll", .data = testing.game_assembly_351 });
+    var refused: Recorder = .init(allocator, &.{});
+    try std.testing.expectError(error.Reported, run(world.context(&refused)));
+    try std.testing.expect(refused.saw("This Kaysanrooms commit works only with the CNBetaWin3.5.2 game whose GameAssembly.dll its author pinned"));
+    for (files) |name| try std.testing.expect(!world.exists(try std.fmt.allocPrint(allocator, "game/{s}", .{name})));
+    try std.testing.expectEqualStrings(testing.kaysan_main_commit, (try world.state()).active.?.selection.server.commit);
 }

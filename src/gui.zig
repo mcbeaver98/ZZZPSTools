@@ -835,7 +835,7 @@ const Shown = struct {
 
     /// A job that failed: the page's `error` event, in the program's own words.
     fn postError(self: *Shown, scratch: std.mem.Allocator, err: anyerror) void {
-        const text = std.json.Stringify.valueAlloc(scratch, .{ .event = "error", .data = .{ .text = app_mod.failureText(scratch, err) } }, .{}) catch return;
+        const text = std.json.Stringify.valueAlloc(scratch, .{ .event = "error", .data = .{ .text = app_mod.failureText(scratch, err, null) } }, .{}) catch return;
         self.host.post(text);
     }
 

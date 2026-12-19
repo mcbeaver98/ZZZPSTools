@@ -5,10 +5,12 @@
 const std = @import("std");
 const battlelist = @import("../battlelist.zig");
 const catalog = @import("../catalog.zig");
+const sourcetable = @import("../sourcetable.zig");
 const layout_mod = @import("../layout.zig");
 const livesetup = @import("../livesetup.zig");
 const run_mod = @import("../run.zig");
 const servers = @import("../servers.zig");
+const voiceimport = @import("../voiceimport.zig");
 const setup = @import("../setup.zig");
 const state_mod = @import("../state.zig");
 const battlecard = @import("battlecard.zig");
@@ -52,6 +54,9 @@ const Facts = struct {
     /// Why Live audio is greyed, or null. While the servers run from this window it switches at
     /// once through `play.key a`; from a terminal nothing reaches that run.
     live_off: ?[]const u8 = null,
+    /// Why Live audio is greyed for good (Kaysanrooms gets its voices another way), or null; it
+    /// holds while the run's own words for the checkbox say nothing.
+    live_never: ?[]const u8 = null,
     /// What the UID box starts with (`boxStart`).
     uid: []const u8 = "",
     /// Why Kick is off (its hover), or null. A Kick while the servers are still starting is
@@ -71,7 +76,7 @@ pub const next_start_text = "This applies the next time the servers start.";
 pub const kick_stopped_text = "Start the servers to kick a player.";
 
 /// The `play.facts` look. {} → {"set_up","upstream","server","game","checks":{"console","logs",
-/// "live"},"checks_off","live_off","uid","kick_off","latest":{"card","new"},"start_off","card":{"state","note","steps","live","logger","button",
+/// "live"},"checks_off","live_off","live_never","uid","kick_off","latest":{"card","new"},"start_off","card":{"state","note","steps","live","logger","button",
 /// "kick_off","live_off","language","replaced"}}. With nothing set up (or a damaged state.zon, read as the menu
 /// reads it) nothing else is read: server, game, checks and latest are null. Which parts are off
 /// comes from where the servers run.
@@ -97,12 +102,17 @@ pub fn facts(look: worker.Look, args: std.json.Value) ![]const u8 {
     };
     const active = current.active orelse return stringify(a, reply);
     // Upstream remielle has no battles anywhere (spec 5 and 7).
-    const upstream = active.selection.source != .battlestats;
+    const upstream = !sourcetable.of(active.selection.source).battle_logs;
     reply.set_up = true;
     reply.upstream = upstream;
     reply.server = try setupscreen.installedTitle(a, active.selection);
     reply.game = if (current.game) |game| try gameLine(a, look.io, game) else null;
     reply.checks = .{ .console = current.answers.show_console, .logs = current.answers.save_logs, .live = liveCheck(current) };
+    // Kaysanrooms with voices keeps the checkbox, greyed, with the way its voices come instead.
+    if (livesetup.importsVoices(current) and current.live_audio != null) {
+        reply.live_off = voiceimport.words.elsewhere;
+        reply.live_never = voiceimport.words.elsewhere;
+    }
     reply.uid = try boxStart(look, current, active.selection);
     reply.start_off = try menu.busyReason(a, look.servers, look.task_label);
     if (!upstream) reply.latest = try latestOf(look, root, current, active.selection);
@@ -139,6 +149,8 @@ fn liveCheck(current: state_mod.State) ?bool {
     const live = current.live_audio orelse return null;
     const game = current.game orelse return null;
     if (!livesetup.isBeta(game.exe_name)) return null;
+    // Greyed and off on Kaysanrooms with voices: run never swaps it.
+    if (livesetup.importsVoices(current)) return false;
     return live.on;
 }
 
@@ -352,7 +364,7 @@ pub fn writesBattleLogs(allocator: std.mem.Allocator, io: std.Io, layout: layout
         else => return,
     };
     const active = current.active orelse return;
-    if (active.selection.source != .battlestats) return error.UpstreamHasNoLogs;
+    if (!sourcetable.of(active.selection.source).battle_logs) return error.UpstreamHasNoLogs;
 }
 
 /// Saves a checkbox to state.zon at once. Call it only inside `Worker.holdForSave` (no task runs,
@@ -367,7 +379,7 @@ pub fn choose(allocator: std.mem.Allocator, io: std.Io, layout: layout_mod.Layou
         .console => |on| current.answers.show_console = on,
         .logs => |on| current.answers.save_logs = on,
         .live => |on| {
-            if (liveCheck(current) == null) return error.NotUnderstood;
+            if (liveCheck(current) == null or livesetup.importsVoices(current)) return error.NotUnderstood;
             current.live_audio.?.on = on;
         },
     }
@@ -385,6 +397,7 @@ const World = setup.World;
 const testing = std.testing;
 const Recorder = @import("../events.zig").Recorder;
 const changes_mod = @import("changes.zig");
+const testing_mod = @import("../testing.zig");
 
 fn lookAt(world: *World, running: menu.Servers, task_label: ?[]const u8) worker.Look {
     return .{
@@ -437,6 +450,29 @@ fn withBattles(a: std.mem.Allocator) !*World {
     defer newer.close(testing.io);
     try battles.battleIn(newer, "B03 newer", .{ .number = 3, .report = try battlereport.sampleReportOf(a, .{ .time = 183 }), .loadout = battles.team_loadout, .log = battles.team_log, .start = battles.start_text });
     return world;
+}
+
+test "Play greys live audio on Kaysanrooms" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const world = try World.init(a);
+    defer world.deinit();
+    _ = try world.installed();
+    var current = try world.state();
+    current.active.?.selection = testing_mod.kaysanEntry(.kaysanrooms);
+    current.live_audio = .{ .on = true, .live_folder = "D:\\Live", .game_folder = current.game.?.folder };
+    try saveState(world, current);
+    const got = try parsed(a, try facts(lookAt(world, .stopped, null), .null));
+    try testing.expect(!get(get(got, "checks"), "live").bool);
+    try testing.expectEqualStrings(voiceimport.words.elsewhere, get(got, "live_off").string);
+
+    // Kaysanrooms (no voices) keeps live audio as on Battle-stats.
+    current.active.?.selection = testing_mod.kaysanEntry(.kaysanrooms_no_voices);
+    try saveState(world, current);
+    const same = try parsed(a, try facts(lookAt(world, .stopped, null), .null));
+    try testing.expect(get(get(same, "checks"), "live").bool);
+    try testing.expect(get(same, "live_off") == .null);
 }
 
 test "Play's facts say the server, the game, the checks and the latest battle" {

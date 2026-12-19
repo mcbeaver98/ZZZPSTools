@@ -176,7 +176,7 @@ fn exists(io: std.Io, path: []const u8) bool {
 }
 
 /// Whether `a` and `b` are names of the same file.
-fn sameFile(io: std.Io, a: []const u8, b: []const u8) bool {
+pub fn sameFile(io: std.Io, a: []const u8, b: []const u8) bool {
     const cwd = std.Io.Dir.cwd();
     const first = cwd.statFile(io, a, .{}) catch return false;
     const second = cwd.statFile(io, b, .{}) catch return false;

@@ -36,6 +36,7 @@ pub const System = struct {
         registryStrings: *const fn (context: ?*anyopaque, allocator: std.mem.Allocator, key: []const u8, value: []const u8) anyerror![]const []const u8,
         drives: *const fn (context: ?*anyopaque, allocator: std.mem.Allocator) anyerror![]const u8,
         onPath: *const fn (context: ?*anyopaque, allocator: std.mem.Allocator, name: []const u8) bool,
+        pathMatches: *const fn (context: ?*anyopaque, allocator: std.mem.Allocator, name: []const u8) anyerror![]const []const u8,
         smartAppControl: *const fn (context: ?*anyopaque) win.SmartAppControl,
         fileUsers: *const fn (context: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u32,
         fileVersion: *const fn (context: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]const u8,
@@ -134,6 +135,11 @@ pub const System = struct {
     /// Whether a program named `name` is in a folder on PATH. It's only looked for, never run.
     pub fn onPath(self: System, allocator: std.mem.Allocator, name: []const u8) bool {
         return self.vtable.onPath(self.context, allocator, name);
+    }
+
+    /// Every PATH folder's file `name`, in PATH order. Files are only looked for, never run.
+    pub fn pathMatches(self: System, allocator: std.mem.Allocator, name: []const u8) ![]const []const u8 {
+        return self.vtable.pathMatches(self.context, allocator, name);
     }
 
     /// Smart App Control's setting.
@@ -246,6 +252,7 @@ pub const Real = struct {
         .registryStrings = registryStrings,
         .drives = drives,
         .onPath = onPath,
+        .pathMatches = pathMatches,
         .smartAppControl = smartAppControl,
         .fileUsers = fileUsers,
         .fileVersion = fileVersion,
@@ -363,6 +370,10 @@ pub const Real = struct {
 
     fn onPath(_: ?*anyopaque, allocator: std.mem.Allocator, name: []const u8) bool {
         return win.onPath(allocator, name);
+    }
+
+    fn pathMatches(_: ?*anyopaque, allocator: std.mem.Allocator, name: []const u8) anyerror![]const []const u8 {
+        return win.pathMatches(allocator, name);
     }
 
     fn smartAppControl(_: ?*anyopaque) win.SmartAppControl {

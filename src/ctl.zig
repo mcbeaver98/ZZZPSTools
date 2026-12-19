@@ -48,7 +48,7 @@ pub fn run(ctx: Context, args: []const []const u8) !Outcome {
         "--",
     });
     try argv.appendSlice(ctx.allocator, args);
-    const ran = try ctx.runner.runFn(ctx.runner.context, ctx.allocator, ctx.io, argv.items, try ctx.layout.serverSource(ctx.allocator, ctx.io, ctx.selection));
+    const ran = try ctx.runner.runFn(ctx.runner.context, ctx.allocator, ctx.io, argv.items, try ctx.layout.serverCode(ctx.allocator, ctx.io, ctx.selection));
     if (ran.ok) return .ok;
     return classify(ctx.allocator, ran.output);
 }
@@ -176,6 +176,20 @@ test "a kick runs rmctl through zig build in the server's source" {
     try std.testing.expectEqualStrings("kick-player 666", fake.commands.items[0]);
     try std.testing.expect(std.mem.endsWith(u8, fake.last_cwd, "sources" ++ std.fs.path.sep_str ++ "battlestats-0.1.x-99b9293b9595"));
     try std.testing.expect(std.mem.endsWith(u8, fake.last_argv[0], "zig-0.16.0" ++ std.fs.path.sep_str ++ "zig.exe"));
+}
+
+test "on Kaysanrooms, rmctl runs through zig build in the commit's server folder" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var fake: testing.FakeCtl = .{ .allocator = allocator };
+    const ctx: Context = .{ .allocator = allocator, .io = std.testing.io, .layout = .{ .root = "C:\\ZZZPSTools" }, .runner = fake.runner(), .selection = testing.kaysanEntry(.kaysanrooms) };
+    try std.testing.expectEqual(Outcome.ok, try kick(ctx, 666));
+    try std.testing.expectEqualStrings("kick-player 666", fake.commands.items[0]);
+    try std.testing.expect(std.mem.endsWith(u8, fake.last_cwd, "sources\\kaysanrooms-kaysanroomswithparse-" ++ testing.kaysan_commit[0..12] ++ "\\server"));
+    try std.testing.expect(std.mem.endsWith(u8, fake.last_argv[0], "zig-0.16.0\\zig.exe"));
+    try std.testing.expectEqualStrings("build", fake.last_argv[1]);
+    try std.testing.expectEqualStrings("ctl", fake.last_argv[2]);
 }
 
 test "rmctl's errors are told apart: no server, or something else" {

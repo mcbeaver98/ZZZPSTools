@@ -3,15 +3,13 @@
 const std = @import("std");
 const zift = @import("zift");
 const catalog = @import("catalog.zig");
+const sourcetable = @import("sourcetable.zig");
 const net = @import("net.zig");
 const state = @import("state.zig");
 const words = @import("words.zig");
 const win = @import("win.zig");
 const Events = @import("events.zig").Events;
 const Level = @import("events.zig").Level;
-
-/// The two patch files installed into the game folder. Nothing else from the build goes there.
-pub const patch_files = [_][]const u8{ "remielle.exe", "thaumiel.dll" };
 
 /// Whether a version recorded in a `.ziff` names the client version `actual`.
 /// The full names must match. A `.ziff` made without full names records only the
@@ -97,21 +95,22 @@ pub fn refuseUnfinished(io: std.Io, events: Events, folder: []const u8) !void {
 /// and whether it was missing from the game folder.
 pub const Installed = struct { files: []state.FileHash, logger_kept: bool, logger_gone: bool = false };
 
-/// Copies the patch files from `patch_dir` (a build's `patch/` folder) into `game_folder` and
-/// returns their SHA-256. `keep_logger`: the SHA-256 of a combat logger the player kept; when
-/// the game folder's `thaumiel.dll` is still that file, it's left in place (combat-logger spec
-/// 3.4). `error.PatchFilesMissing` when one is gone straight after copying, which is what
-/// antivirus software does when it quarantines a file.
-pub fn installPatch(allocator: std.mem.Allocator, io: std.Io, patch_dir: []const u8, game_folder: []const u8, keep_logger: ?[]const u8) !Installed {
+/// Copies the patch `files` (the server's `game_files`; nothing else from the build goes into the
+/// game folder) from `patch_dir` (a build's `patch/` folder) into `game_folder` and returns their
+/// SHA-256. `keep_logger`: the SHA-256 of a combat logger the player kept; when the game folder's
+/// `thaumiel.dll` is still that file, it's left in place (combat-logger spec 3.4).
+/// `error.PatchFilesMissing` when one is gone straight after copying, which is what antivirus
+/// software does when it quarantines a file.
+pub fn installPatch(allocator: std.mem.Allocator, io: std.Io, patch_dir: []const u8, game_folder: []const u8, files: []const []const u8, keep_logger: ?[]const u8) !Installed {
     const cwd = std.Io.Dir.cwd();
     var source = try cwd.openDir(io, patch_dir, .{});
     defer source.close(io);
     var game = try cwd.openDir(io, game_folder, .{});
     defer game.close(io);
-    const hashes = try allocator.alloc(state.FileHash, patch_files.len);
+    const hashes = try allocator.alloc(state.FileHash, files.len);
     var logger_kept = false;
     var logger_gone = false;
-    for (patch_files, hashes) |name, *hash| {
+    for (files, hashes) |name, *hash| {
         const installed = try std.fs.path.join(allocator, &.{ game_folder, name });
         if (keep_logger != null and std.mem.eql(u8, name, "thaumiel.dll")) {
             if (net.sha256File(io, installed)) |sha| {
@@ -144,6 +143,14 @@ pub fn explainAntivirus(events: Events, folder: []const u8, root: []const u8, mi
     return error.Reported;
 }
 
+/// `explainAntivirus` for a program that isn't known: the files named are the ones `source`'s
+/// patch puts in the game (a server program too), for client `version`. With no `source`, the ones
+/// Battle-stats and Upstream have.
+pub fn explainAntivirusFor(allocator: std.mem.Allocator, events: Events, folder: []const u8, root: []const u8, source: ?sourcetable.Source, version: []const u8) error{Reported} {
+    const named: ?[]const u8 = if (source) |s| sourcetable.missingText(allocator, s, version) catch null else null;
+    return explainAntivirus(events, folder, root, named);
+}
+
 /// How to stop antivirus software removing files. `root` is the ZZZPSTools folder.
 pub fn antivirusAdvice(events: Events, root: []const u8) void {
     events.say(.info, "Add exclusions for the ZZZPSTools folder ({s}) and the game folder, then try again. In Windows Security: Virus & threat protection > Manage settings > Exclusions > Add an exclusion > Folder.", .{root});
@@ -163,9 +170,10 @@ pub const PatchProblem = struct {
     missing: bool,
 };
 
-/// The first patch file that's missing from `game_folder` or no longer matches `recorded`.
-pub fn checkPatch(allocator: std.mem.Allocator, io: std.Io, game_folder: []const u8, recorded: []const state.FileHash) !?PatchProblem {
-    for (patch_files) |name| {
+/// The first of the patch `files` (the server's `game_files`) that's missing from `game_folder`
+/// or no longer matches `recorded`.
+pub fn checkPatch(allocator: std.mem.Allocator, io: std.Io, game_folder: []const u8, files: []const []const u8, recorded: []const state.FileHash) !?PatchProblem {
+    for (files) |name| {
         if (try checkFile(allocator, io, game_folder, recorded, name)) |problem| return problem;
     }
     return null;
@@ -187,6 +195,7 @@ pub fn checkFile(allocator: std.mem.Allocator, io: std.Io, game_folder: []const 
 
 const Recorder = @import("events.zig").Recorder;
 const logger = @import("logger.zig");
+const test_files = @import("sourcetable.zig").of(.battlestats).game_files;
 
 test "ziff versions match by full name, or by number when only a number was recorded" {
     try std.testing.expect(sameVersion("CNBetaWin3.3.4", "CNBetaWin3.3.4"));
@@ -225,18 +234,18 @@ test "patch files are installed, hashed and checked" {
     try tmp.dir.writeFile(io, .{ .sub_path = "build/patch/thaumiel.pdb", .data = "not installed" });
     const game = try std.fs.path.join(allocator, &.{ root, "game" });
 
-    const hashes = (try installPatch(allocator, io, try std.fs.path.join(allocator, &.{ root, "build", "patch" }), game, null)).files;
+    const hashes = (try installPatch(allocator, io, try std.fs.path.join(allocator, &.{ root, "build", "patch" }), game, test_files, null)).files;
     try std.testing.expectEqual(@as(usize, 2), hashes.len);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/thaumiel.pdb", .{}));
-    try std.testing.expectEqual(@as(?PatchProblem, null), try checkPatch(allocator, io, game, hashes));
+    try std.testing.expectEqual(@as(?PatchProblem, null), try checkPatch(allocator, io, game, test_files, hashes));
 
     try tmp.dir.writeFile(io, .{ .sub_path = "game/thaumiel.dll", .data = "changed" });
-    const changed = (try checkPatch(allocator, io, game, hashes)).?;
+    const changed = (try checkPatch(allocator, io, game, test_files, hashes)).?;
     try std.testing.expectEqualStrings("thaumiel.dll", changed.name);
     try std.testing.expect(!changed.missing);
 
     try tmp.dir.deleteFile(io, "game/remielle.exe");
-    try std.testing.expect((try checkPatch(allocator, io, game, hashes)).?.missing);
+    try std.testing.expect((try checkPatch(allocator, io, game, test_files, hashes)).?.missing);
 }
 
 test "installPatch says when a kept logger is missing" {
@@ -254,16 +263,16 @@ test "installPatch says when a kept logger is missing" {
     const patch = try std.fs.path.join(allocator, &.{ base, "patch" });
     const folder = try std.fs.path.join(allocator, &.{ base, "game" });
 
-    const gone = try installPatch(allocator, io, patch, folder, "hash");
+    const gone = try installPatch(allocator, io, patch, folder, test_files, "hash");
     try std.testing.expect(gone.logger_gone);
     try std.testing.expect(!gone.logger_kept);
     try std.testing.expectEqualStrings("patch", try tmp.dir.readFileAlloc(io, "game/thaumiel.dll", allocator, .limited(16)));
 
     try tmp.dir.writeFile(io, .{ .sub_path = "game/thaumiel.dll", .data = "something else" });
-    try std.testing.expect(!(try installPatch(allocator, io, patch, folder, "hash")).logger_gone);
+    try std.testing.expect(!(try installPatch(allocator, io, patch, folder, test_files, "hash")).logger_gone);
 
     try tmp.dir.deleteFile(io, "game/thaumiel.dll");
-    try std.testing.expect(!(try installPatch(allocator, io, patch, folder, null)).logger_gone);
+    try std.testing.expect(!(try installPatch(allocator, io, patch, folder, test_files, null)).logger_gone);
 }
 
 test "a kept logger is left in the game folder, and anything else is replaced" {
@@ -284,7 +293,7 @@ test "a kept logger is left in the game folder, and anything else is replaced" {
     try tmp.dir.writeFile(io, .{ .sub_path = "game/thaumiel.dll", .data = dll });
     const sha = try net.sha256File(io, try std.fs.path.join(allocator, &.{ game, "thaumiel.dll" }));
 
-    const kept = try installPatch(allocator, io, patch, game, &sha);
+    const kept = try installPatch(allocator, io, patch, game, test_files, &sha);
     try std.testing.expect(kept.logger_kept);
     try std.testing.expectEqualSlices(u8, dll, try tmp.dir.readFileAlloc(io, "game/thaumiel.dll", allocator, .limited(1 << 20)));
     try std.testing.expectEqualStrings("launcher", try tmp.dir.readFileAlloc(io, "game/remielle.exe", allocator, .limited(64)));
@@ -293,12 +302,12 @@ test "a kept logger is left in the game folder, and anything else is replaced" {
     }
 
     try tmp.dir.writeFile(io, .{ .sub_path = "game/thaumiel.dll", .data = "other" });
-    const replaced = try installPatch(allocator, io, patch, game, &sha);
+    const replaced = try installPatch(allocator, io, patch, game, test_files, &sha);
     try std.testing.expect(!replaced.logger_kept);
     try std.testing.expectEqualStrings("patch", try tmp.dir.readFileAlloc(io, "game/thaumiel.dll", allocator, .limited(64)));
 
     try tmp.dir.writeFile(io, .{ .sub_path = "game/thaumiel.dll", .data = dll });
-    const normal = try installPatch(allocator, io, patch, game, null);
+    const normal = try installPatch(allocator, io, patch, game, test_files, null);
     try std.testing.expect(!normal.logger_kept);
     try std.testing.expectEqualStrings("patch", try tmp.dir.readFileAlloc(io, "game/thaumiel.dll", allocator, .limited(64)));
 }
@@ -329,6 +338,27 @@ test "a record of an update in progress that can't be read is explained, not hid
     try std.testing.expect(asked.saw(plain));
 }
 
+test "the antivirus explanation names each server's own files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var upstream: Recorder = .init(allocator, &.{});
+    try std.testing.expectEqual(error.Reported, explainAntivirusFor(allocator, upstream.events(), "C:\\games", "C:\\zzz", .battlestats, "CNBetaWin3.5.2"));
+    try std.testing.expect(upstream.saw("failure: remielle.exe, thaumiel.dll or a server program disappeared from C:\\games."));
+    var kaysan: Recorder = .init(allocator, &.{});
+    try std.testing.expectEqual(error.Reported, explainAntivirusFor(allocator, kaysan.events(), "C:\\games", "C:\\zzz", .kaysanrooms, "CNBetaWin3.5.2"));
+    try std.testing.expect(kaysan.saw("failure: kaysan.exe, kaysan_base_352.dll, kaysan_ui_352.dll or a server program disappeared from C:\\games."));
+    try std.testing.expect(!kaysan.saw("remielle.exe"));
+    // No digits in the version: the launcher alone, never `{digits}`.
+    var bare: Recorder = .init(allocator, &.{});
+    try std.testing.expectEqual(error.Reported, explainAntivirusFor(allocator, bare.events(), "C:\\games", "C:\\zzz", .kaysanrooms_no_voices, "CNBetaWin"));
+    try std.testing.expect(bare.saw("failure: kaysan.exe or a server program disappeared from C:\\games."));
+    try std.testing.expect(!bare.saw("{digits}"));
+    var unknown: Recorder = .init(allocator, &.{});
+    try std.testing.expectEqual(error.Reported, explainAntivirusFor(allocator, unknown.events(), "C:\\games", "C:\\zzz", null, ""));
+    try std.testing.expect(unknown.saw("failure: remielle.exe, thaumiel.dll or a server program disappeared from C:\\games."));
+}
+
 test "a build without its patch files can't be installed" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -340,5 +370,5 @@ test "a build without its patch files can't be installed" {
     try tmp.dir.createDirPath(io, "build/patch");
     try tmp.dir.createDirPath(io, "game");
     try tmp.dir.writeFile(io, .{ .sub_path = "build/patch/remielle.exe", .data = "launcher" });
-    try std.testing.expectError(error.PatchFilesMissing, installPatch(allocator, io, try std.fs.path.join(allocator, &.{ root, "build", "patch" }), try std.fs.path.join(allocator, &.{ root, "game" }), null));
+    try std.testing.expectError(error.PatchFilesMissing, installPatch(allocator, io, try std.fs.path.join(allocator, &.{ root, "build", "patch" }), try std.fs.path.join(allocator, &.{ root, "game" }), test_files, null));
 }

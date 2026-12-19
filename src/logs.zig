@@ -4,6 +4,7 @@
 const std = @import("std");
 const battlelogs = @import("battlelogs.zig");
 const layout_mod = @import("layout.zig");
+const sourcetable = @import("sourcetable.zig");
 const state_mod = @import("state.zig");
 const system_mod = @import("system.zig");
 const Events = @import("events.zig").Events;
@@ -38,7 +39,7 @@ pub fn run(ctx: Context, with_site: bool) !void {
         ctx.events.say(.failure, "ZZZPSTools isn't set up yet. Run `ZZZPSTools setup` first.", .{});
         return error.Reported;
     };
-    if (active.selection.source != .battlestats) {
+    if (!sourcetable.of(active.selection.source).battle_logs) {
         ctx.events.say(.info, "Upstream remielle doesn't write battle logs; Battle-stats does. To switch, run `ZZZPSTools setup`.", .{});
         return;
     }
@@ -56,8 +57,27 @@ pub fn run(ctx: Context, with_site: bool) !void {
 pub fn open(allocator: std.mem.Allocator, io: std.Io, layout: layout_mod.Layout, system: system_mod.System, events: Events) void {
     const found = where(allocator, io, layout) catch return;
     const at = found orelse
-        return events.say(.info, "No battle logs yet. They appear in data\\logs when a battle ends during `ZZZPSTools run`.", .{});
+        return events.say(.info, "No battle logs yet. They appear in data\\{s} when a battle ends during `ZZZPSTools run`.", .{battleName(allocator, io, layout)});
     system.openFolder(allocator, at.folder, at.select);
+}
+
+/// The name of the active server's battle folder under `data`: `logs` or `battlestats`.
+fn battleName(allocator: std.mem.Allocator, io: std.Io, layout: layout_mod.Layout) []const u8 {
+    const path = activeRoot(allocator, io, layout) catch return "logs";
+    return std.fs.path.basename(path);
+}
+
+/// The active server's battle folder, `data\logs` or `data\battlestats`. `data\logs` when
+/// nothing is set up or state.zon can't be read: the folders are looked in then, and not found.
+pub fn activeRoot(allocator: std.mem.Allocator, io: std.Io, layout: layout_mod.Layout) ![]u8 {
+    if (std.Io.Dir.cwd().openDir(io, layout.root, .{})) |opened| {
+        var root = opened;
+        defer root.close(io);
+        if (state_mod.load(allocator, io, root)) |current| {
+            if (current.active) |active| return layout.battleRoot(allocator, active.selection);
+        } else |err| if (err == error.OutOfMemory) return err;
+    } else |_| {}
+    return layout.path(allocator, &.{ "data", "logs" });
 }
 
 /// Where `logs` opens File Explorer: the folder, and the item selected in it, if any.
@@ -65,7 +85,7 @@ pub const Where = struct { folder: []const u8, select: ?[]const u8 };
 
 /// Where `logs` opens File Explorer (the same three cases as `open`); null when there's no data\logs.
 pub fn where(allocator: std.mem.Allocator, io: std.Io, layout: layout_mod.Layout) !?Where {
-    const folder = try layout.path(allocator, &.{ "data", "logs" });
+    const folder = try activeRoot(allocator, io, layout);
     var logs = std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch return null;
     defer logs.close(io);
     if (battlelogs.newest(allocator, io, logs) catch null) |name| {
@@ -211,4 +231,32 @@ test "where names the folder and the item logs would open" {
     const loose = (try where(allocator, io, layout)).?;
     try std.testing.expect(std.mem.endsWith(u8, loose.folder, "data" ++ sep ++ "logs"));
     try std.testing.expect(std.mem.endsWith(u8, loose.select.?, "data" ++ sep ++ "logs" ++ sep ++ "endbattle_3.pb"));
+}
+
+test "logs opens data\\battlestats on Kaysanrooms, and data\\logs is left out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try state_mod.save(io, tmp.dir, .{ .active = .{ .folder = "build", .selection = testing.kaysanEntry(.kaysanrooms) } });
+    var fake: testing.FakeSystem = .{};
+    var recorder: Recorder = .init(allocator, &.{});
+    const ctx: Context = .{ .allocator = allocator, .io = io, .layout = .{ .root = root }, .system = fake.system(), .events = recorder.events() };
+
+    try tmp.dir.createDirPath(io, "data/logs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/logs/endbattle_9.pb", .data = "not this server's" });
+    try run(ctx, false);
+    try std.testing.expect(recorder.saw("No battle logs yet. They appear in data\\battlestats when a battle ends"));
+    try std.testing.expect(!recorder.saw("doesn't write battle logs"));
+    try std.testing.expectEqual(@as(usize, 0), fake.folders_opened);
+
+    try tmp.dir.createDirPath(io, "data/battlestats");
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/battlestats/endbattle_1.pb", .data = "battle" });
+    try run(ctx, false);
+    try std.testing.expectEqual(@as(usize, 1), fake.folders_opened);
+    try std.testing.expect(std.mem.endsWith(u8, fake.folder_opened, "data" ++ std.fs.path.sep_str ++ "battlestats"));
+    try std.testing.expect(std.mem.endsWith(u8, fake.selected.?, "endbattle_1.pb"));
 }

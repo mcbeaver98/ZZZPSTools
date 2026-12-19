@@ -36,16 +36,41 @@ pub const Fields = struct {
 };
 
 /// The fields, from the server source folder `source`. Null when the file or a field is missing.
-/// `report` says which numbers of `FightResult` hold the score and the result.
-pub fn loadFields(allocator: std.mem.Allocator, io: std.Io, source: []const u8, report: BattleReport) ?Fields {
-    const path = std.fs.path.join(allocator, &.{ source, "rmpb", "src", "pb.main.desc.zig" }) catch return null;
+/// `rel` is the field list's path under `source`; `report` says which numbers of `FightResult`
+/// hold the score and the result.
+pub fn loadFields(allocator: std.mem.Allocator, io: std.Io, source: []const u8, rel: []const u8, report: BattleReport) ?Fields {
+    const path = std.fs.path.join(allocator, &.{ source, rel }) catch return null;
     const desc = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024 * 1024)) catch return null;
-    return readFields(desc, report);
+    // Only the main list is read as it always was; a client's list may leave the score, result or
+    // time field undeclared, and the numbers `report` gives are used as they are.
+    if (std.mem.eql(u8, rel, main_fields_path)) return readFields(desc, report);
+    return readClientFields(desc, report);
 }
 
-/// The fields, from the text of `pb.main.desc.zig`. Null when one is missing, except the
+/// Battle-stats' field list under the server code folder.
+const main_fields_path = "rmpb/src/pb.main.desc.zig";
+
+/// `selection`'s field list path for `loadFields`. Empty (so nothing is found) when the client
+/// version has no number to fill a per-client name with.
+pub fn fieldsPathFor(allocator: std.mem.Allocator, selection: @import("catalog.zig").Entry) []const u8 {
+    const sourcetable = @import("sourcetable.zig");
+    return sourcetable.reportFieldsPath(allocator, sourcetable.of(selection.source), selection.client_version) catch "";
+}
+
+/// The fields, from the text of the report's field list (`pb.main.desc.zig` or a client's). Null when one is missing, except the
 /// score and the result, which are looked for by the numbers `report` gives.
 pub fn readFields(desc: []const u8, report: BattleReport) ?Fields {
+    return readWith(desc, report, false);
+}
+
+/// Like `readFields`, for a client's own field list (`pb.client<digits>.desc.zig`), which can
+/// leave the result field of `FightResult` undeclared although real reports carry it: the number
+/// `report` gives is then read as it is, with no XOR key. A missing score or time stays null.
+pub fn readClientFields(desc: []const u8, report: BattleReport) ?Fields {
+    return readWith(desc, report, true);
+}
+
+fn readWith(desc: []const u8, report: BattleReport, fallback: bool) ?Fields {
     return .{
         .fight_result = find(desc, "EndBattleCsReq", "fight_result") orelse return null,
         .battle_data_record = find(desc, "FightResult", "battle_data_record") orelse return null,
@@ -57,7 +82,7 @@ pub fn readFields(desc: []const u8, report: BattleReport) ?Fields {
         .stun = find(desc, "BattleRecordMemberData", "stun") orelse return null,
         .element_abnormal_accumulation = find(desc, "BattleRecordMemberData", "element_abnormal_accumulation") orelse return null,
         .score = findNumber(desc, "FightResult", report.score_field),
-        .result = findNumber(desc, "FightResult", report.result_field),
+        .result = findNumber(desc, "FightResult", report.result_field) orelse if (fallback) Field{ .number = report.result_field, .xor = 0 } else null,
         .time = findNumber(desc, "FightResult", report.time_field),
     };
 }
@@ -703,4 +728,167 @@ test "a FightResult with no battle record still gives its result" {
     // readBattle names battle folders and keeps refusing both.
     try std.testing.expectError(error.Malformed, readBattle(allocator, quit, fields));
     try std.testing.expectError(error.Malformed, readBattle(allocator, moved, fields));
+}
+
+test "3.5.2 report decodes with the client field list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const desc =
+        \\pub const EndBattleCsReq = struct {
+        \\    pub const fight_result_field_desc: FieldDesc = .{ .number = 7, .xor = 0 };
+        \\};
+        \\pub const FightResult = struct {
+        \\    pub const star_field_desc: FieldDesc = .{ .number = 2, .xor = 0 };
+        \\    pub const result_elapsed_seconds_field_desc: FieldDesc = .{ .number = 20, .xor = 0 };
+        \\    pub const result_score_field_desc: FieldDesc = .{ .number = 27, .xor = 0 };
+        \\    pub const battle_data_record_field_desc: FieldDesc = .{ .number = 40, .xor = 0 };
+        \\};
+        \\pub const BattleDataRecord = struct {
+        \\    pub const avatar_member_list_field_desc: FieldDesc = .{ .number = 1, .xor = 0 };
+        \\    pub const buddy_member_data_field_desc: FieldDesc = .{ .number = 2, .xor = 0 };
+        \\};
+        \\pub const BattleRecordMemberData = struct {
+        \\    pub const avatar_id_field_desc: FieldDesc = .{ .number = 1, .xor = 0 };
+        \\    pub const buddy_id_field_desc: FieldDesc = .{ .number = 2, .xor = 0 };
+        \\    pub const damage_field_desc: FieldDesc = .{ .number = 3, .xor = 0 };
+        \\    pub const stun_field_desc: FieldDesc = .{ .number = 4, .xor = 0 };
+        \\    pub const element_abnormal_accumulation_field_desc: FieldDesc = .{ .number = 5, .xor = 0 };
+        \\};
+        \\
+    ;
+    const fields = readFields(desc, .{}).?;
+    try std.testing.expectEqual(@as(u32, 7), fields.fight_result.number);
+
+    // A made-up 3.5.2 report: field 7 holds the FightResult; three members with known shares.
+    var record: Writer = .{ .out = .init(allocator) };
+    const team = [_][4]u32{ .{ 1001, 5000, 2000, 0 }, .{ 1002, 3000, 6000, 10000 }, .{ 1003, 2000, 2000, 0 } };
+    for (team) |one| {
+        var entry: Writer = .{ .out = .init(allocator) };
+        try entry.number(1, one[0]);
+        try entry.number(3, one[1]);
+        try entry.number(4, one[2]);
+        if (one[3] != 0) try entry.number(5, one[3]);
+        try record.bytes(1, entry.out.written());
+    }
+    var fight: Writer = .{ .out = .init(allocator) };
+    try fight.number(2, 3);
+    try fight.number(20, 61);
+    try fight.number(27, 9999);
+    try fight.bytes(40, record.out.written());
+    var report: Writer = .{ .out = .init(allocator) };
+    try report.bytes(7, fight.out.written());
+
+    const read = try readReport(allocator, report.out.written(), fields);
+    try std.testing.expectEqual(@as(?u64, 9999), read.score);
+    try std.testing.expectEqual(@as(?u32, 61), read.time_s);
+    try std.testing.expectEqual(@as(usize, 3), read.members.len);
+    try std.testing.expectEqual(@as(u32, 1002), read.members[1].id);
+    try std.testing.expectEqual(@as(u32, 5000), read.members[0].damage);
+    try std.testing.expectEqual(@as(u32, 6000), read.members[1].daze);
+    try std.testing.expectEqual(@as(u32, 10000), read.members[1].anomaly);
+    const members = try decode(allocator, report.out.written(), fields);
+    try std.testing.expectEqual(@as(usize, 3), members.len);
+    // The old fixed list's XOR key on damage would give wrong shares: the client list is what counts.
+    const old = try decode(allocator, report.out.written(), readFields(sample_desc, .{}).?);
+    try std.testing.expect(old[0].damage != 5000);
+}
+
+test "a client's field list falls back to names.json's numbers; the main list doesn't" {
+    // 3.5.2's list declares no FightResult field 1.
+    const desc =
+        \\pub const EndBattleCsReq = struct {
+        \\    pub const fight_result_field_desc: FieldDesc = .{ .number = 7, .xor = 0 };
+        \\};
+        \\pub const FightResult = struct {
+        \\    pub const star_field_desc: FieldDesc = .{ .number = 2, .xor = 0 };
+        \\    pub const battle_data_record_field_desc: FieldDesc = .{ .number = 40, .xor = 0 };
+        \\};
+        \\pub const BattleDataRecord = struct {
+        \\    pub const avatar_member_list_field_desc: FieldDesc = .{ .number = 1, .xor = 0 };
+        \\    pub const buddy_member_data_field_desc: FieldDesc = .{ .number = 2, .xor = 0 };
+        \\};
+        \\pub const BattleRecordMemberData = struct {
+        \\    pub const avatar_id_field_desc: FieldDesc = .{ .number = 1, .xor = 0 };
+        \\    pub const buddy_id_field_desc: FieldDesc = .{ .number = 2, .xor = 0 };
+        \\    pub const damage_field_desc: FieldDesc = .{ .number = 3, .xor = 0 };
+        \\    pub const stun_field_desc: FieldDesc = .{ .number = 4, .xor = 0 };
+        \\    pub const element_abnormal_accumulation_field_desc: FieldDesc = .{ .number = 5, .xor = 0 };
+        \\};
+        \\
+    ;
+    const client = readClientFields(desc, .{}).?;
+    try std.testing.expectEqual(Field{ .number = 1, .xor = 0 }, client.result.?);
+    // Only the result falls back: a missing score or time stays missing, never a guessed number.
+    try std.testing.expect(client.score == null and client.time == null);
+    const main = readFields(desc, .{}).?;
+    try std.testing.expect(main.result == null and main.score == null and main.time == null);
+}
+
+test "a client's field list: only a missing result falls back; a missing score or time stays null" {
+    const head =
+        \\pub const EndBattleCsReq = struct {
+        \\    pub const fight_result_field_desc: FieldDesc = .{ .number = 7, .xor = 0 };
+        \\};
+        \\pub const FightResult = struct {
+        \\    pub const battle_data_record_field_desc: FieldDesc = .{ .number = 40, .xor = 0 };
+    ;
+    const tail =
+        \\};
+        \\pub const BattleDataRecord = struct {
+        \\    pub const avatar_member_list_field_desc: FieldDesc = .{ .number = 1, .xor = 0 };
+        \\    pub const buddy_member_data_field_desc: FieldDesc = .{ .number = 2, .xor = 0 };
+        \\};
+        \\pub const BattleRecordMemberData = struct {
+        \\    pub const avatar_id_field_desc: FieldDesc = .{ .number = 1, .xor = 0 };
+        \\    pub const buddy_id_field_desc: FieldDesc = .{ .number = 2, .xor = 0 };
+        \\    pub const damage_field_desc: FieldDesc = .{ .number = 3, .xor = 0 };
+        \\    pub const stun_field_desc: FieldDesc = .{ .number = 4, .xor = 0 };
+        \\    pub const element_abnormal_accumulation_field_desc: FieldDesc = .{ .number = 5, .xor = 0 };
+        \\};
+        \\
+    ;
+    const score = "\n    pub const a_field_desc: FieldDesc = .{ .number = 27, .xor = 5 };";
+    const result = "\n    pub const b_field_desc: FieldDesc = .{ .number = 1, .xor = 7 };";
+    const time = "\n    pub const c_field_desc: FieldDesc = .{ .number = 20, .xor = 9 };";
+    var buffer: [2048]u8 = undefined;
+    // No field 27: the score stays missing; the declared result and time are used as declared.
+    const no_score = readClientFields(try std.fmt.bufPrint(&buffer, "{s}{s}{s}\n{s}", .{ head, result, time, tail }), .{}).?;
+    try std.testing.expect(no_score.score == null);
+    try std.testing.expectEqual(Field{ .number = 1, .xor = 7 }, no_score.result.?);
+    try std.testing.expectEqual(Field{ .number = 20, .xor = 9 }, no_score.time.?);
+    // No field 1: the result falls back to names.json's number with no XOR key.
+    const no_result = readClientFields(try std.fmt.bufPrint(&buffer, "{s}{s}{s}\n{s}", .{ head, score, time, tail }), .{}).?;
+    try std.testing.expectEqual(Field{ .number = 1, .xor = 0 }, no_result.result.?);
+    try std.testing.expectEqual(Field{ .number = 27, .xor = 5 }, no_result.score.?);
+    // No field 20: the time stays missing.
+    const no_time = readClientFields(try std.fmt.bufPrint(&buffer, "{s}{s}{s}\n{s}", .{ head, score, result, tail }), .{}).?;
+    try std.testing.expect(no_time.time == null);
+}
+
+test "real Kaysanrooms battles decode (only with ZZZPSTOOLS_KAYSAN_BATTLES=<folder of copies>)" {
+    // The owner's two battle files and pb.client352.desc.zig, copied into a scratch folder. Nothing
+    // is written or committed; the numbers are printed for the owner to compare with the game.
+    const folder = std.testing.environ.getAlloc(std.testing.allocator, "ZZZPSTOOLS_KAYSAN_BATTLES") catch return error.SkipZigTest;
+    defer std.testing.allocator.free(folder);
+    if (folder.len == 0) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const desc = try cwd.readFileAlloc(io, try std.fs.path.join(allocator, &.{ folder, "pb.client352.desc.zig" }), allocator, .limited(64 * 1024 * 1024));
+    const fields = readClientFields(desc, .{}).?;
+    var n: u32 = 1;
+    while (n < 100) : (n += 1) {
+        const name = try std.fmt.allocPrint(allocator, "endbattle_{d}.pb", .{n});
+        const bytes = cwd.readFileAlloc(io, try std.fs.path.join(allocator, &.{ folder, name }), allocator, .limited(64 * 1024 * 1024)) catch break;
+        const report = try readReport(allocator, bytes, fields);
+        std.debug.print("\n{s}: score={?d} result={?d} time={?d}s\n", .{ name, report.score, report.result, report.time_s });
+        for (report.members) |one| {
+            std.debug.print("  id={d} bangboo={} damage={d} daze={d} anomaly={d}\n", .{ one.id, one.bangboo, one.damage, one.daze, one.anomaly });
+        }
+        try std.testing.expect(report.members.len > 0);
+    }
+    try std.testing.expect(n > 1);
 }

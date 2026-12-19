@@ -1,7 +1,9 @@
 //! Git support for package fetching.
 //!
 //! Copied into ZZZPSTools from Zig 0.17.0, `lib/compiler/Maker/Fetch/git.zig`, unchanged below
-//! these lines. ZZZPSTools uses it to fetch the server and patch sources (see `git.zig`).
+//! these lines except `Session.full_history` (fetch a whole history, for ZZZPSTools' copy of a
+//! repo) and `pub` on `Odb.seekOid` and `Odb.readObject`. ZZZPSTools uses it to fetch the server
+//! and patch sources (see `git.zig`).
 //! Its own tests run with ZZZPSTools' (it's imported by `git.zig`); their data, which the
 //! Zig download doesn't ship, is copied from Zig 0.17.0's source into `git/testdata/`.
 //! Zig's licence:
@@ -433,7 +435,7 @@ const Odb = struct {
     }
 
     /// Reads the object at the current position in the database.
-    fn readObject(odb: *Odb) !Object {
+    pub fn readObject(odb: *Odb) !Object {
         var base_offset = odb.pack_file.logicalPos();
         var base_header: EntryHeader = undefined;
         var delta_offsets: std.ArrayList(u64) = .empty;
@@ -476,7 +478,7 @@ const Odb = struct {
     }
 
     /// Seeks to the beginning of the object with the given ID.
-    fn seekOid(odb: *Odb, oid: Oid) !void {
+    pub fn seekOid(odb: *Odb, oid: Oid) !void {
         const oid_length = odb.format.byteLength();
         const key = oid.slice()[0];
         var start_index = if (key > 0) odb.index_header.fan_out_table[key - 1] else 0;
@@ -688,6 +690,8 @@ pub const Session = struct {
     supports_shallow: bool,
     object_format: Oid.Format,
     arena: Allocator,
+    /// ZZZPSTools: fetch a whole history, never a shallow one.
+    full_history: bool = false,
 
     const agent = "zig/" ++ @import("builtin").zig_version_string;
     const agent_capability = std.fmt.comptimePrint("agent={s}\n", .{agent});
@@ -1032,7 +1036,7 @@ pub const Session = struct {
         try Packet.write(.{ .data = "ofs-delta\n" }, &body);
         // We do not currently convey server progress information to the user
         try Packet.write(.{ .data = "no-progress\n" }, &body);
-        if (session.supports_shallow) {
+        if (session.supports_shallow and !session.full_history) {
             try Packet.write(.{ .data = "deepen 1\n" }, &body);
         }
         for (wants) |want| {

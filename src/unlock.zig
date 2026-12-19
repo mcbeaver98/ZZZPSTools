@@ -35,7 +35,7 @@ pub fn facts(ctx: Context) !Facts {
     var root = try std.Io.Dir.cwd().openDir(ctx.io, ctx.layout.root, .{});
     defer root.close(ctx.io);
     const names = try names_mod.saved(ctx.allocator, ctx.io, root);
-    const source = try ctx.layout.serverSource(ctx.allocator, ctx.io, ctx.selection);
+    const source = try ctx.layout.serverCode(ctx.allocator, ctx.io, ctx.selection);
     return .{ .tables = try items.load(ctx.allocator, ctx.io, source, names), .names = names };
 }
 
@@ -570,6 +570,29 @@ test "a whole save keeps everything else, and the new entries read back" {
     try std.testing.expectEqual(@as(usize, 1), after.discs.len);
 }
 
+test "a Kaysanrooms save with a picked form and key bindings takes new characters, keeping both" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before = try savefile.sample(a, .{
+        .characters = &.{ 1011, 1501 },
+        .extra_in_character = &.{ 0x88, 0x01, 0xDE, 0x0B },
+        .extra_top = &.{ 0x62, 0x04, 0x08, 0x01, 0x12, 0x00 },
+    });
+    const world = try withSaves(a, &.{before});
+    defer world.deinit();
+    var recorder: Recorder = .init(a, &.{});
+    const ctx = try context(world, &recorder);
+    const known = try facts(ctx);
+    try add(ctx, known, 666, &.{1991});
+    const written = try saveOf(world, 666);
+    const after = try savefile.parse(a, written);
+    try std.testing.expect(after.unknown_character_field == null);
+    try std.testing.expectEqual(@as(u32, 1502), after.character(1501).?.cur_form_id);
+    try std.testing.expect(after.character(1991) != null);
+    try std.testing.expect((try savefile.topFields(written)) & (@as(u64, 1) << 12) != 0);
+}
+
 test "a save with no section 2, or two, isn't appended to" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -590,6 +613,7 @@ test "the question names who's missing" {
 }
 
 const setup = @import("setup.zig");
+const state_mod = @import("state.zig");
 const testing = @import("testing.zig");
 const win = @import("win.zig");
 const Recorder = @import("events.zig").Recorder;
@@ -600,6 +624,27 @@ const World = setup.World;
 /// potential.zig's tests.
 pub fn withSaves(allocator: std.mem.Allocator, saves: []const ?[]const u8) !*World {
     return withSavesFrom(allocator, saves, true);
+}
+
+/// `withSaves` on `source`: a Battle-stats install as `withSaves` makes, or a Kaysanrooms one,
+/// whose tables are in `server\` of its source.
+pub fn withSavesOn(allocator: std.mem.Allocator, saves: []const ?[]const u8, source: catalog.Source) !*World {
+    if (source == .battlestats) return withSaves(allocator, saves);
+    const world = try withSavesFrom(allocator, saves, false);
+    const io = std.testing.io;
+    const selection = testing.kaysanEntry(source);
+    const layout: layout_mod.Layout = .{ .root = world.root };
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    var current = try world.state();
+    current.active = .{ .folder = try layout_mod.buildFolder(allocator, selection), .selection = selection };
+    try state_mod.save(io, root, current);
+    const code = try layout.serverCode(allocator, io, selection);
+    try items.writeSampleSource(io, std.Io.Dir.cwd(), code);
+    var dir = try std.Io.Dir.cwd().openDir(io, code, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = "rmctl/src/cli.zig", .data = items.kaysan_cli });
+    return world;
 }
 
 /// `withSaves`, or with no tables in the server source when `sample_source` is false.
@@ -698,6 +743,29 @@ test "adding on a build nobody has rechecked goes ahead, and notes it" {
     try add(ctx, known, 666, &.{1991});
     try std.testing.expect((try savefile.parse(a, try saveOf(world, 666))).character(1991) != null);
     try std.testing.expect(recorder.noted("haven't been rechecked for CNBetaWin3.3.4"));
+}
+
+test "the unlock on Kaysanrooms reads its list from server\\ and adds to the save in data\\" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]catalog.Source{ .kaysanrooms, .kaysanrooms_no_voices }) |source| {
+        const before = try savefile.sample(a, .{ .characters = &.{1011} });
+        const world = try withSavesOn(a, &.{before}, source);
+        defer world.deinit();
+        var recorder: Recorder = .init(a, &.{});
+        const ctx = try context(world, &recorder);
+        try std.testing.expectEqual(source, ctx.selection.source);
+        const known = try facts(ctx);
+        // The sample list without 1011, which the save has.
+        const locked = (try look(ctx, known, 666)).ready.locked;
+        try std.testing.expectEqualSlices(u32, &.{1991}, locked);
+        try add(ctx, known, 666, locked);
+        const saved = try savefile.parse(a, try saveOf(world, 666));
+        try std.testing.expect(saved.character(1011) != null and saved.character(1991) != null);
+        try std.testing.expect(world.exists("ZZZPSTools/backups"));
+        try std.testing.expect(!world.exists("ZZZPSTools/sources/battlestats-0.1.x-99b9293b9595"));
+    }
 }
 
 test "adding refuses an ID outside the table or already there, and writes nothing" {

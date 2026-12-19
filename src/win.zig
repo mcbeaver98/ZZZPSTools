@@ -114,6 +114,36 @@ pub fn onPath(allocator: std.mem.Allocator, name: []const u8) bool {
     return SearchPathW(folders.ptr, file.ptr, null, 0, null, null) != 0;
 }
 
+/// Every PATH folder's `name`, in PATH order. Files are only looked for, never run.
+pub fn pathMatches(allocator: std.mem.Allocator, name: []const u8) ![]const []const u8 {
+    const file = try wide(allocator, name);
+    defer allocator.free(file);
+    const variable = std.unicode.utf8ToUtf16LeStringLiteral("PATH");
+    const size = GetEnvironmentVariableW(variable, null, 0);
+    if (size == 0) return &.{};
+    const folders = try allocator.alloc(u16, size);
+    defer allocator.free(folders);
+    const length = GetEnvironmentVariableW(variable, folders.ptr, size);
+    if (length == 0 or length >= size) return &.{};
+    var found: std.ArrayList([]const u8) = .empty;
+    var pieces = std.mem.splitScalar(u16, folders[0..length], ';');
+    while (pieces.next()) |piece| {
+        const folder = std.mem.trim(u16, piece, &.{ '"', ' ' });
+        if (folder.len == 0) continue;
+        const folder_z = try allocator.allocSentinel(u16, folder.len, 0);
+        defer allocator.free(folder_z);
+        @memcpy(folder_z, folder);
+        const needed = SearchPathW(folder_z.ptr, file.ptr, null, 0, null, null);
+        if (needed == 0) continue;
+        const buffer = try allocator.alloc(u16, needed);
+        defer allocator.free(buffer);
+        const got = SearchPathW(folder_z.ptr, file.ptr, null, needed, buffer.ptr, null);
+        if (got == 0 or got >= needed) continue;
+        try found.append(allocator, try std.unicode.utf16LeToUtf8Alloc(allocator, buffer[0..got]));
+    }
+    return found.toOwnedSlice(allocator);
+}
+
 /// Whether `file` has the hidden mark. Unknown counts as no.
 pub fn isHidden(file: std.Io.File) bool {
     var status: windows.IO_STATUS_BLOCK = undefined;
@@ -1478,4 +1508,13 @@ test "a program file's version is read from the file" {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "notes.txt", .data = "no version here" });
     const text_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "notes.txt" });
     try std.testing.expectError(error.NoVersion, fileVersion(a, text_path));
+}
+
+test "pathMatches finds cmd.exe in System32 and not a made-up program" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const found = try pathMatches(arena.allocator(), "cmd.exe");
+    try std.testing.expect(found.len >= 1);
+    try std.testing.expect(std.ascii.endsWithIgnoreCase(found[0], "\\cmd.exe"));
+    try std.testing.expectEqual(@as(usize, 0), (try pathMatches(arena.allocator(), "zzzps-no-such-program.exe")).len);
 }
