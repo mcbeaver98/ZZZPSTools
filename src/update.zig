@@ -779,7 +779,7 @@ test "update on Upstream with a logger kept from before puts the normal thaumiel
     try std.testing.expectEqual(catalog.Source.remielle, saved.active.?.selection.source);
     try std.testing.expectEqualStrings(newer_patch, saved.active.?.selection.patch.commit);
     try std.testing.expect(!saved.combat_logger);
-    try std.testing.expectEqual(@as(?game.PatchProblem, null), try game.checkPatch(allocator, io, game_path, sourcetable.of(saved.active.?.selection.source).game_files, saved.patch_files));
+    try std.testing.expectEqual(@as(?game.PatchProblem, null), try game.checkPatch(allocator, io, game_path, try sourcetable.gameFiles(allocator, saved.active.?.selection.source, saved.active.?.selection.client_version), saved.patch_files));
     try std.testing.expect(!std.mem.eql(u8, dll, try world.tmp.dir.readFileAlloc(io, "game/thaumiel.dll", allocator, .limited(1 << 20))));
     try std.testing.expectEqualSlices(u8, dll, try world.tmp.dir.readFileAlloc(io, "ZZZPSTools/logger/thaumiel.dll", allocator, .limited(1 << 20)));
 }

@@ -14,9 +14,13 @@ pub const Checked = union(enum) {
     mismatch: Mismatch,
 };
 
-/// Checks the program `spec` names in `patch_source` (the patch's folder) for `version`.
-/// A repo's own list (its manifest.json) must say the same client, name, size and SHA-256.
-pub fn check(allocator: std.mem.Allocator, io: std.Io, patch_source: []const u8, spec: sourcetable.Prebuilt, version: []const u8) !Checked {
+/// Checks `source`'s prebuilt program for `version` in `patch_source` (the patch's folder): the
+/// file its patch layout names, in the folder its `Prebuilt` names. A repo's own list (its
+/// manifest.json) must say the same client, name, size and SHA-256. A server that ships none
+/// has `.no_file`.
+pub fn check(allocator: std.mem.Allocator, io: std.Io, patch_source: []const u8, source: sourcetable.Source, version: []const u8) !Checked {
+    const spec = sourcetable.of(source).prebuilt orelse return .{ .mismatch = .no_file };
+    const file = try sourcetable.prebuiltFile(allocator, source, version) orelse return .{ .mismatch = .no_file };
     const cwd = std.Io.Dir.cwd();
     const folder = try std.fs.path.join(allocator, &.{ patch_source, try sourcetable.named(allocator, spec.folder, version) });
     const text = cwd.readFileAlloc(io, try std.fs.path.join(allocator, &.{ folder, spec.manifest }), allocator, .limited(1024 * 1024)) catch return .{ .mismatch = .no_manifest };
@@ -31,7 +35,6 @@ pub fn check(allocator: std.mem.Allocator, io: std.Io, patch_source: []const u8,
     };
     if (sha256.len != 64) return .{ .mismatch = .bad_manifest };
     if (!std.mem.eql(u8, client, version)) return .{ .mismatch = .other_client };
-    const file = try sourcetable.named(allocator, spec.file, version);
     if (!std.mem.eql(u8, name, file)) return .{ .mismatch = .other_name };
     const path = try std.fs.path.join(allocator, &.{ folder, file });
     const stat = cwd.statFile(io, path, .{}) catch return .{ .mismatch = .no_file };
@@ -61,16 +64,20 @@ pub fn reason(m: Mismatch) []const u8 {
     };
 }
 
-const kaysan_spec: sourcetable.Prebuilt = .{ .folder = "prebuilt-logger{digits}", .manifest = "manifest.json", .file = "kaysan_ui_{digits}.dll" };
 
 const dll_352 = "pretend logger 352";
 
 fn writeFixture(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir, version_digits: []const u8, manifest: ?[]const u8, dll: ?[]const u8) !void {
+    try writeNamedFixture(allocator, tmp, version_digits, try std.fmt.allocPrint(allocator, "kaysan_ui_{s}.dll", .{version_digits}), manifest, dll);
+}
+
+/// `prebuilt-logger<digits>/` with `manifest` and the DLL `name` holding `dll`, each if given.
+fn writeNamedFixture(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir, version_digits: []const u8, name: []const u8, manifest: ?[]const u8, dll: ?[]const u8) !void {
     const io = std.testing.io;
     const folder = try std.fmt.allocPrint(allocator, "prebuilt-logger{s}", .{version_digits});
     try tmp.dir.createDirPath(io, folder);
     if (manifest) |text| try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/manifest.json", .{folder}), .data = text });
-    if (dll) |bytes| try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/kaysan_ui_{s}.dll", .{ folder, version_digits }), .data = bytes });
+    if (dll) |bytes| try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ folder, name }), .data = bytes });
 }
 
 fn manifestFor(allocator: std.mem.Allocator, client: []const u8, name: []const u8, bytes: usize, hash: []const u8) ![]const u8 {
@@ -109,7 +116,7 @@ test "the prebuilt logger is used only when it matches its own list" {
         defer tmp.cleanup();
         try writeFixture(allocator, &tmp, "352", case.manifest, case.dll);
         const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-        const checked = try check(allocator, io, root, kaysan_spec, "CNBetaWin3.5.2");
+        const checked = try check(allocator, io, root, .kaysanrooms, "CNBetaWin3.5.2");
         if (case.expected) |expected| {
             try std.testing.expectEqual(expected, checked.mismatch);
         } else {
@@ -122,8 +129,31 @@ test "the prebuilt logger is used only when it matches its own list" {
     const dll_351 = "pretend logger 351";
     try writeFixture(allocator, &tmp, "351", try manifestFor(allocator, "CNBetaWin3.5.1", "kaysan_ui_351.dll", dll_351.len, try upperHash(allocator, dll_351)), dll_351);
     const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    try std.testing.expect((try check(allocator, io, root, kaysan_spec, "CNBetaWin3.5.1")) == .ok);
-    try std.testing.expectEqual(Mismatch.no_manifest, (try check(allocator, io, root, kaysan_spec, "CNBetaWin3.5.2")).mismatch);
+    try std.testing.expect((try check(allocator, io, root, .kaysanrooms, "CNBetaWin3.5.1")) == .ok);
+    try std.testing.expectEqual(Mismatch.no_manifest, (try check(allocator, io, root, .kaysanrooms, "CNBetaWin3.5.2")).mismatch);
+}
+
+test "a 3.5.3 commit's prebuilt file is the base module its layout names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const dll_353 = "pretend base module 353";
+    const hash = try upperHash(allocator, dll_353);
+    for ([_]sourcetable.Source{ .kaysanrooms, .kaysanrooms_no_voices }) |source| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeNamedFixture(allocator, &tmp, "353", "zzzanalpromax.dll", try manifestFor(allocator, "CNBetaWin3.5.3", "zzzanalpromax.dll", dll_353.len, hash), dll_353);
+        const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        const checked = try check(allocator, io, root, source, "CNBetaWin3.5.3");
+        try std.testing.expectEqualStrings(try std.fs.path.join(allocator, &.{ root, "prebuilt-logger353", "zzzanalpromax.dll" }), checked.ok);
+    }
+    // A 3.5.3 list naming the old layout's logger is another file.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeNamedFixture(allocator, &tmp, "353", "kaysan_ui_353.dll", try manifestFor(allocator, "CNBetaWin3.5.3", "kaysan_ui_353.dll", dll_353.len, hash), dll_353);
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try std.testing.expectEqual(Mismatch.other_name, (try check(allocator, io, root, .kaysanrooms, "CNBetaWin3.5.3")).mismatch);
 }
 
 test "each mismatch has its words" {

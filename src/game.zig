@@ -134,6 +134,36 @@ pub fn installPatch(allocator: std.mem.Allocator, io: std.Io, patch_dir: []const
     return .{ .files = hashes, .logger_kept = logger_kept, .logger_gone = logger_gone };
 }
 
+/// Takes out of `game_folder` each of the `old` patch files (as recorded when they went in) that
+/// `new` (the file names just installed) no longer has, as when a server's next version names its
+/// files differently. A file is taken out only while it's still the one recorded, so a file the
+/// player changed or replaced stays; one already gone is fine. A recorded name with a folder or
+/// `..` in it is never touched. Best-effort, after the install is done: it never fails, and
+/// returns the names it couldn't check or remove, for a warning.
+pub fn removeStale(allocator: std.mem.Allocator, io: std.Io, game_folder: []const u8, old: []const state.FileHash, new: []const []const u8) []const []const u8 {
+    const cwd = std.Io.Dir.cwd();
+    var left: std.ArrayList([]const u8) = .empty;
+    outer: for (old) |file| {
+        for (new) |name| if (std.ascii.eqlIgnoreCase(name, file.name)) continue :outer;
+        if (std.mem.indexOfAny(u8, file.name, "\\/") != null or std.mem.indexOf(u8, file.name, "..") != null) continue;
+        const path = std.fs.path.join(allocator, &.{ game_folder, file.name }) catch break;
+        const sha = net.sha256File(io, path) catch |err| {
+            if (err != error.FileNotFound) left.append(allocator, file.name) catch break;
+            continue;
+        };
+        if (!std.ascii.eqlIgnoreCase(&sha, file.sha256)) continue;
+        cwd.deleteFile(io, path) catch |err| {
+            if (err != error.FileNotFound) left.append(allocator, file.name) catch break;
+        };
+    }
+    return left.items;
+}
+
+/// Says, for each of `names` (from `removeStale`), that it stayed behind.
+pub fn sayStale(events: Events, names: []const []const u8) void {
+    for (names) |name| events.say(.warning, "{s} from the previous version couldn't be removed from the game folder; it does no harm, and you can delete it yourself.", .{name});
+}
+
 /// Explains that antivirus software probably removed the program `missing` (or, when it
 /// isn't known, `remielle.exe`, `thaumiel.dll` or a server program) from `folder`, and how
 /// to add exclusions. `root` is the ZZZPSTools folder.
@@ -195,7 +225,7 @@ pub fn checkFile(allocator: std.mem.Allocator, io: std.Io, game_folder: []const 
 
 const Recorder = @import("events.zig").Recorder;
 const logger = @import("logger.zig");
-const test_files = @import("sourcetable.zig").of(.battlestats).game_files;
+const test_files = @import("sourcetable.zig").of(.battlestats).layouts[0].game_files;
 
 test "ziff versions match by full name, or by number when only a number was recorded" {
     try std.testing.expect(sameVersion("CNBetaWin3.3.4", "CNBetaWin3.3.4"));
@@ -371,4 +401,36 @@ test "a build without its patch files can't be installed" {
     try tmp.dir.createDirPath(io, "game");
     try tmp.dir.writeFile(io, .{ .sub_path = "build/patch/remielle.exe", .data = "launcher" });
     try std.testing.expectError(error.PatchFilesMissing, installPatch(allocator, io, try std.fs.path.join(allocator, &.{ root, "build", "patch" }), try std.fs.path.join(allocator, &.{ root, "game" }), test_files, null));
+}
+
+test "removeStale leaves any recorded name with a folder or .. in it, and says what it couldn't remove" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try tmp.dir.createDirPath(io, "game/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.dll", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "game/sub/inside.dll", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "game/old.dll", .data = "x" });
+    try tmp.dir.createDirPath(io, "game/held.dll"); // can't be hashed or deleted as a file
+    const sha = try net.sha256File(io, try std.fs.path.join(allocator, &.{ root, "outside.dll" }));
+    const old = [_]state.FileHash{
+        .{ .name = "..\\outside.dll", .sha256 = &sha },
+        .{ .name = "../outside.dll", .sha256 = &sha },
+        .{ .name = "sub\\inside.dll", .sha256 = &sha },
+        .{ .name = "sub/inside.dll", .sha256 = &sha },
+        .{ .name = "old.dll", .sha256 = &sha },
+        .{ .name = "held.dll", .sha256 = &sha },
+        .{ .name = "kept.exe", .sha256 = &sha },
+    };
+    const game_folder = try std.fs.path.join(allocator, &.{ root, "game" });
+    const left = removeStale(allocator, io, game_folder, &old, &.{"kept.exe"});
+    try std.testing.expectEqual(@as(usize, 1), left.len);
+    try std.testing.expectEqualStrings("held.dll", left[0]);
+    _ = try tmp.dir.statFile(io, "outside.dll", .{});
+    _ = try tmp.dir.statFile(io, "game/sub/inside.dll", .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "game/old.dll", .{}));
 }

@@ -547,10 +547,10 @@ test "voiceimport: the copy comes first" {
 
 test "voiceimport: imported voices aren't patch files" {
     for (std.enums.values(sourcetable.Source)) |source| {
-        for (sourcetable.of(source).game_files) |file| {
+        for (sourcetable.of(source).layouts) |layout| for (layout.game_files) |file| {
             var parts = std.mem.splitAny(u8, file, "\\/");
             while (parts.next()) |part| try std.testing.expect(!std.ascii.eqlIgnoreCase(part, "Persistent"));
-        }
+        };
     }
 }
 

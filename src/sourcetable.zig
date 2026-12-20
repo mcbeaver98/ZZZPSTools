@@ -1,6 +1,7 @@
 //! Everything the program knows about each server, in one place.
 
 const std = @import("std");
+const catalog = @import("catalog.zig");
 
 /// The servers the program knows. `state.zon` stores the tag names, so they never change.
 pub const Source = enum {
@@ -103,11 +104,25 @@ pub const VersionsFrom = enum {
     build_default,
 };
 
-/// A prebuilt program shipped inside the patch's repo, in `folder` (a pattern), listed by `manifest`.
+/// A prebuilt program shipped inside the patch's repo, in `folder` (a pattern), listed by
+/// `manifest`. Its file name is the version's `PatchLayout.prebuilt_file`.
 pub const Prebuilt = struct {
     folder: []const u8,
     manifest: []const u8,
-    file: []const u8,
+};
+
+/// What a patch build keeps and what goes into the game folder, from client version `since` on.
+/// Every name is a pattern (`named`).
+pub const PatchLayout = struct {
+    /// The first client version (e.g. `3.5.3`) this layout is for; "" for every version.
+    since: []const u8 = "",
+    /// The programs kept from the patch build's `zig-out/bin`.
+    outputs: []const []const u8,
+    /// The patch files installed into the game folder. Nothing else from the build goes there.
+    game_files: []const []const u8,
+    /// The supplied file the patch's `Prebuilt` folder holds, copied into the build's `patch`
+    /// folder; null when the server ships none.
+    prebuilt_file: ?[]const u8,
 };
 
 /// The names a commit's remembered facts are filed under, per part.
@@ -282,7 +297,11 @@ pub const Description = struct {
     patch_folder: []const u8,
     files: RepoFiles,
     server_build: Build,
-    patch_build: Build,
+    /// The patch's `zig build` arguments; what it keeps comes from the version's layout.
+    patch_args: []const []const u8,
+    /// The patch layouts, oldest first: the newest whose `since` the client version reaches wins.
+    /// The first has `since` "".
+    layouts: []const PatchLayout,
     /// The programs the server helper starts, in order.
     helper: []const Program,
     /// What runs before the helper starts, if anything.
@@ -292,8 +311,6 @@ pub const Description = struct {
     /// Where the battle report's field list is, relative to `server_folder`, as a pattern.
     /// Null means `rmpb/src/pb.main.desc.zig`.
     report_fields: ?[]const u8 = null,
-    /// The patch files installed into the game folder. Nothing else from the build goes there.
-    game_files: []const []const u8,
     /// The game-folder program `run` starts the game with, as administrator.
     launcher: []const u8,
     /// Which of the server repo's branches are offered.
@@ -330,10 +347,11 @@ pub const Description = struct {
         };
     }
 
-    pub fn buildOf(self: *const Description, part: Part) Build {
+    /// A part's `zig build` arguments.
+    pub fn argsOf(self: *const Description, part: Part) []const []const u8 {
         return switch (part) {
-            .server => self.server_build,
-            .patch => self.patch_build,
+            .server => self.server_build.args,
+            .patch => self.patch_args,
         };
     }
 
@@ -359,10 +377,7 @@ const today_server_build: Build = .{
     .outputs = &.{ "remielle-dpsv.exe", "remielle-sdksv.exe", "remielle-gamesv.exe" },
 };
 
-const today_patch_build: Build = .{
-    .args = &.{"-Doptimize=ReleaseSmall"},
-    .outputs = &.{ "remielle.exe", "thaumiel.dll" },
-};
+const today_patch_args = [_][]const u8{"-Doptimize=ReleaseSmall"};
 
 const today_helper = [_]Program{
     .{ .exe = "remielle-dpsv.exe", .title = "dispatch server" },
@@ -370,7 +385,12 @@ const today_helper = [_]Program{
     .{ .exe = "remielle-gamesv.exe", .title = "game server" },
 };
 
-const today_game_files = [_][]const u8{ "remielle.exe", "thaumiel.dll" };
+/// Battle-stats' and Upstream's one layout: the build's two programs both go into the game.
+const today_layouts = [_]PatchLayout{.{
+    .outputs = &.{ "remielle.exe", "thaumiel.dll" },
+    .game_files = &.{ "remielle.exe", "thaumiel.dll" },
+    .prebuilt_file = null,
+}};
 
 const battlestats_description: Description = .{
     .title = "Battle-stats (adds combat logs)",
@@ -384,11 +404,11 @@ const battlestats_description: Description = .{
     .patch_folder = "",
     .files = today_files,
     .server_build = today_server_build,
-    .patch_build = today_patch_build,
+    .patch_args = &today_patch_args,
+    .layouts = &today_layouts,
     .helper = &today_helper,
     .prepare = null,
     .battle_folder = "logs",
-    .game_files = &today_game_files,
     .launcher = "remielle.exe",
     .branches = .remielle,
     .patch_source = .search,
@@ -412,11 +432,11 @@ const remielle_description: Description = .{
     .patch_folder = "",
     .files = today_files,
     .server_build = today_server_build,
-    .patch_build = today_patch_build,
+    .patch_args = &today_patch_args,
+    .layouts = &today_layouts,
     .helper = &today_helper,
     .prepare = null,
     .battle_folder = "logs",
-    .game_files = &today_game_files,
     .launcher = "remielle.exe",
     .branches = .remielle,
     .patch_source = .search,
@@ -437,12 +457,25 @@ const kaysan_files: RepoFiles = .{
     .patch_zon = "build.zig.zon",
 };
 
-const kaysan_patch_build: Build = .{
-    .args = &.{ "launcher", "-Doptimize=ReleaseSafe" },
-    .outputs = &.{ "kaysan.exe", "kaysan_base_{digits}.dll" },
-};
+const kaysan_patch_args = [_][]const u8{ "launcher", "-Doptimize=ReleaseSafe" };
 
-const kaysan_game_files = [_][]const u8{ "kaysan.exe", "kaysan_base_{digits}.dll", "kaysan_ui_{digits}.dll" };
+/// Until 3.5.2 the patch builds the base module and the commit supplies the logger
+/// `kaysan_ui_<d>.dll`. From 3.5.3 (521999c) it supplies the base module with the logger inside,
+/// `zzzanalpromax.dll`, and builds `kaysan_ui_<d>.dll`; the launcher loads both
+/// (`scripts/Install-ClientPatch353.ps1` installs these three).
+const kaysan_layouts = [_]PatchLayout{
+    .{
+        .outputs = &.{ "kaysan.exe", "kaysan_base_{digits}.dll" },
+        .game_files = &.{ "kaysan.exe", "kaysan_base_{digits}.dll", "kaysan_ui_{digits}.dll" },
+        .prebuilt_file = "kaysan_ui_{digits}.dll",
+    },
+    .{
+        .since = "3.5.3",
+        .outputs = &.{ "kaysan.exe", "kaysan_ui_{digits}.dll" },
+        .game_files = &.{ "kaysan.exe", "zzzanalpromax.dll", "kaysan_ui_{digits}.dll" },
+        .prebuilt_file = "zzzanalpromax.dll",
+    },
+};
 
 /// The arguments the prepare step and the file server share. Only Kaysanrooms (with voices)
 /// passes `--cdn-config`: the no-voices branch's script exits on it.
@@ -502,7 +535,8 @@ fn kaysanDescription(comptime title_text: []const u8, comptime notes_text: []con
         .patch_folder = "patch",
         .files = kaysan_files,
         .server_build = today_server_build,
-        .patch_build = kaysan_patch_build,
+        .patch_args = &kaysan_patch_args,
+        .layouts = &kaysan_layouts,
         .helper = &helper,
         .prepare = .{
             .script = kaysan_script,
@@ -514,13 +548,12 @@ fn kaysanDescription(comptime title_text: []const u8, comptime notes_text: []con
         },
         .battle_folder = "battlestats",
         .report_fields = "rmpb/src/pb.client{digits}.desc.zig",
-        .game_files = &kaysan_game_files,
         .launcher = "kaysan.exe",
         .branches = .{ .only = branch },
         .patch_source = .same_commit,
         .cache_names = .{ .server = "kaysanrooms-server", .patch = "kaysanrooms-patch" },
         .client_pin = "scripts/Install-ClientPatch{digits}.ps1",
-        .prebuilt = .{ .folder = "prebuilt-logger{digits}", .manifest = "manifest.json", .file = "kaysan_ui_{digits}.dll" },
+        .prebuilt = .{ .folder = "prebuilt-logger{digits}", .manifest = "manifest.json" },
         .needs_python = true,
         .voices = if (voices) .import else .live_audio,
         .playable = true,
@@ -644,24 +677,61 @@ pub fn installRequires(allocator: std.mem.Allocator, source: Source, version: []
     return out.toOwnedSlice(allocator);
 }
 
+/// `source`'s patch layout for client `version`: the newest whose `since` it reaches, compared
+/// number by number (`catalog.compareVersions`), so 3.5.10 comes after 3.5.3.
+pub fn layoutFor(source: Source, version: []const u8) *const PatchLayout {
+    const layouts = of(source).layouts;
+    var picked = &layouts[0];
+    for (layouts[1..]) |*layout| {
+        if (catalog.compareVersions(version, layout.since) != .lt) picked = layout;
+    }
+    return picked;
+}
+
+/// `patterns` resolved for `version` (`named`). Without a `{digits}`, the table's own slice.
+fn resolved(allocator: std.mem.Allocator, patterns: []const []const u8, version: []const u8) ![]const []const u8 {
+    for (patterns) |pattern| {
+        if (std.mem.indexOf(u8, pattern, "{digits}") == null) continue;
+        const out = try allocator.alloc([]const u8, patterns.len);
+        for (patterns, out) |from, *to| to.* = try named(allocator, from, version);
+        return out;
+    }
+    return patterns;
+}
+
 /// The patch files installed into the game folder for `version`.
 pub fn gameFiles(allocator: std.mem.Allocator, source: Source, version: []const u8) ![]const []const u8 {
-    const files = of(source).game_files;
-    for (files) |file| {
-        if (std.mem.indexOf(u8, file, "{digits}") == null) continue;
-        const resolved = try allocator.alloc([]const u8, files.len);
-        for (files, resolved) |from, *to| to.* = try named(allocator, from, version);
-        return resolved;
-    }
-    return files;
+    return resolved(allocator, layoutFor(source, version).game_files, version);
+}
+
+/// The programs the patch build keeps for `version`.
+pub fn patchOutputs(allocator: std.mem.Allocator, source: Source, version: []const u8) ![]const []const u8 {
+    return resolved(allocator, layoutFor(source, version).outputs, version);
+}
+
+/// The supplied file the commit's prebuilt folder holds for `version`, copied into the build's
+/// `patch` folder; null for a server that ships none.
+pub fn prebuiltFile(allocator: std.mem.Allocator, source: Source, version: []const u8) !?[]const u8 {
+    if (of(source).prebuilt == null) return null;
+    const file = layoutFor(source, version).prebuilt_file orelse return null;
+    return try named(allocator, file, version);
+}
+
+/// Whether `a` and `b` install the same patch (one repo), so one's files are the other's
+/// in another version: Kaysanrooms with and without voices do, Battle-stats and Upstream don't.
+pub fn sharesPatch(a: Source, b: Source) bool {
+    const left = of(a).patch_repo;
+    const right = of(b).patch_repo;
+    return std.mem.eql(u8, left.site, right.site) and std.mem.eql(u8, left.path, right.path);
 }
 
 /// A part's build for `version`: its arguments as they are, its outputs resolved.
 pub fn buildFor(allocator: std.mem.Allocator, source: Source, part: Part, version: []const u8) !Build {
-    const build = of(source).buildOf(part);
-    const outputs = try allocator.alloc([]const u8, build.outputs.len);
-    for (build.outputs, outputs) |from, *to| to.* = try named(allocator, from, version);
-    return .{ .args = build.args, .outputs = outputs };
+    const d = of(source);
+    return switch (part) {
+        .server => .{ .args = d.server_build.args, .outputs = try resolved(allocator, d.server_build.outputs, version) },
+        .patch => .{ .args = d.patch_args, .outputs = try patchOutputs(allocator, source, version) },
+    };
 }
 
 /// The game-folder program `run` starts the game with, for `version`.
@@ -714,11 +784,11 @@ test "each server's builds are the arguments and programs the program has always
         try std.testing.expectEqualStrings("remielle-dpsv.exe", d.server_build.outputs[0]);
         try std.testing.expectEqualStrings("remielle-sdksv.exe", d.server_build.outputs[1]);
         try std.testing.expectEqualStrings("remielle-gamesv.exe", d.server_build.outputs[2]);
-        try std.testing.expectEqual(@as(usize, 1), d.patch_build.args.len);
-        try std.testing.expectEqualStrings("-Doptimize=ReleaseSmall", d.patch_build.args[0]);
-        try std.testing.expectEqual(@as(usize, 2), d.patch_build.outputs.len);
-        try std.testing.expectEqualStrings("remielle.exe", d.patch_build.outputs[0]);
-        try std.testing.expectEqualStrings("thaumiel.dll", d.patch_build.outputs[1]);
+        try std.testing.expectEqual(@as(usize, 1), d.patch_args.len);
+        try std.testing.expectEqualStrings("-Doptimize=ReleaseSmall", d.patch_args[0]);
+        try std.testing.expectEqual(@as(usize, 2), d.layouts[0].outputs.len);
+        try std.testing.expectEqualStrings("remielle.exe", d.layouts[0].outputs[0]);
+        try std.testing.expectEqualStrings("thaumiel.dll", d.layouts[0].outputs[1]);
     }
 }
 
@@ -732,9 +802,9 @@ test "each server's helper programs, game files and launcher are what the progra
         try std.testing.expectEqualStrings("login server", d.helper[1].title);
         try std.testing.expectEqualStrings("remielle-gamesv.exe", d.helper[2].exe);
         try std.testing.expectEqualStrings("game server", d.helper[2].title);
-        try std.testing.expectEqual(@as(usize, 2), d.game_files.len);
-        try std.testing.expectEqualStrings("remielle.exe", d.game_files[0]);
-        try std.testing.expectEqualStrings("thaumiel.dll", d.game_files[1]);
+        try std.testing.expectEqual(@as(usize, 2), d.layouts[0].game_files.len);
+        try std.testing.expectEqualStrings("remielle.exe", d.layouts[0].game_files[0]);
+        try std.testing.expectEqualStrings("thaumiel.dll", d.layouts[0].game_files[1]);
         try std.testing.expectEqualStrings("remielle.exe", d.launcher);
     }
 }
@@ -770,7 +840,55 @@ test "version-named files resolve from the client version, and today's names sta
     try std.testing.expectEqualStrings("kaysan_base_352.dll", (try buildFor(a, .kaysanrooms_no_voices, .patch, "CNBetaWin3.5.2")).outputs[1]);
     try std.testing.expectEqualStrings("kaysan.exe", try launcherFor(a, .kaysanrooms, "CNBetaWin3.5.2"));
     const today = try gameFiles(a, .battlestats, "CNBetaWin3.3.4");
-    try std.testing.expectEqual(of(.battlestats).game_files.ptr, today.ptr); // nothing to resolve: the table's own slice
+    try std.testing.expectEqual(of(.battlestats).layouts[0].game_files.ptr, today.ptr); // nothing to resolve: the table's own slice
+}
+
+fn expectNames(want: []const []const u8, got: []const []const u8) !void {
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
+}
+
+test "Kaysanrooms 3.5.3 uses the supplied base module" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]Source{ .kaysanrooms, .kaysanrooms_no_voices }) |source| {
+        try expectNames(&.{ "kaysan.exe", "zzzanalpromax.dll", "kaysan_ui_353.dll" }, try gameFiles(a, source, "CNBetaWin3.5.3"));
+        try std.testing.expectEqualStrings("zzzanalpromax.dll", (try prebuiltFile(a, source, "CNBetaWin3.5.3")).?);
+        try expectNames(&.{ "kaysan.exe", "kaysan_ui_353.dll" }, try patchOutputs(a, source, "CNBetaWin3.5.3"));
+        try expectNames(&.{ "kaysan.exe", "kaysan_ui_353.dll" }, (try buildFor(a, source, .patch, "CNBetaWin3.5.3")).outputs);
+        try std.testing.expectEqualStrings("kaysan.exe, zzzanalpromax.dll or kaysan_ui_353.dll", try patchFilesText(a, source, "CNBetaWin3.5.3"));
+        try std.testing.expectEqualStrings("kaysan.exe, zzzanalpromax.dll, kaysan_ui_353.dll or a server program", try missingText(a, source, "CNBetaWin3.5.3"));
+        // The commit's own list still sits in the version's folder.
+        try std.testing.expectEqualStrings("patch/prebuilt-logger353/manifest.json", (try installRequires(a, source, "CNBetaWin3.5.3"))[1].path);
+    }
+}
+
+test "Kaysanrooms 3.5.2 keeps its layout" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]Source{ .kaysanrooms, .kaysanrooms_no_voices }) |source| {
+        for ([_][]const u8{ "CNBetaWin3.5.2", "CNBetaWin3.5.1" }) |version| {
+            const d = try named(a, "{digits}", version);
+            try expectNames(&.{ "kaysan.exe", try std.fmt.allocPrint(a, "kaysan_base_{s}.dll", .{d}), try std.fmt.allocPrint(a, "kaysan_ui_{s}.dll", .{d}) }, try gameFiles(a, source, version));
+            try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "kaysan_ui_{s}.dll", .{d}), (try prebuiltFile(a, source, version)).?);
+            try expectNames(&.{ "kaysan.exe", try std.fmt.allocPrint(a, "kaysan_base_{s}.dll", .{d}) }, try patchOutputs(a, source, version));
+        }
+    }
+}
+
+test "Battle-stats and Upstream have one layout and no prebuilt file, whatever the version" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]Source{ .battlestats, .remielle }) |source| {
+        for ([_][]const u8{ "CNBetaWin3.3.4", "CNBetaWin3.5.3", "CNBetaWin4.0.0", "" }) |version| {
+            try expectNames(&.{ "remielle.exe", "thaumiel.dll" }, try gameFiles(a, source, version));
+            try expectNames(&.{ "remielle.exe", "thaumiel.dll" }, try patchOutputs(a, source, version));
+            try std.testing.expect((try prebuiltFile(a, source, version)) == null);
+        }
+    }
 }
 
 test "commit facts have a name per part, and today's servers keep their repo names" {
@@ -852,6 +970,12 @@ test "every pattern in the table fills with nothing left over" {
     var patterns: std.ArrayList([]const u8) = .empty;
     for (all) |source| {
         const d = of(source);
+        try std.testing.expectEqualStrings("", d.layouts[0].since);
+        for (d.layouts) |layout| {
+            try patterns.appendSlice(a, layout.outputs);
+            try patterns.appendSlice(a, layout.game_files);
+            if (layout.prebuilt_file) |file| try patterns.append(a, file);
+        }
         for (d.helper) |program| {
             try patterns.append(a, program.exe);
             try patterns.appendSlice(a, program.args);

@@ -403,6 +403,7 @@ pub const kaysan_real_351_commit = "b3671f37d495b7f5c0d944928c9df255a18ac735";
 /// What each version's pretend `GameAssembly.dll` holds; its pin script names its SHA-256.
 pub const game_assembly_352 = "pretend GameAssembly 3.5.2";
 pub const game_assembly_351 = "pretend GameAssembly 3.5.1";
+pub const game_assembly_353 = "pretend GameAssembly 3.5.3";
 
 /// The three lines of the real `server/build.zig` that name its default config, for `digits`.
 pub fn kaysanBuildZig(allocator: std.mem.Allocator, digits: []const u8) ![]u8 {
@@ -437,7 +438,7 @@ fn kaysanPinScript(allocator: std.mem.Allocator, version: []const u8, game_assem
 }
 
 /// What a pretend Kaysanrooms commit holds (see `kaysanKindFiles`).
-pub const KaysanKind = enum { installable_352, installable_351, no_logger, real_351, no_files, blank_build, odd_build, blank_config, blank_pin, logger_mismatch };
+pub const KaysanKind = enum { installable_353, installable_352, installable_351, no_logger, real_351, no_files, blank_build, odd_build, blank_config, blank_pin, logger_mismatch };
 
 /// One commit of a pretend Kaysanrooms branch. `time` is the committer time in ISO 8601; `null`
 /// is 2026-12-14T00:00:00Z minus one hour per step from the newest.
@@ -463,6 +464,7 @@ pub fn kaysanKindFiles(allocator: std.mem.Allocator, kind: KaysanKind) ![]const 
     switch (kind) {
         .installable_352, .blank_pin, .logger_mismatch => try kaysanInstallableFiles(allocator, &files, "CNBetaWin3.5.2", game_assembly_352, kind),
         .installable_351 => try kaysanInstallableFiles(allocator, &files, "CNBetaWin3.5.1", game_assembly_351, kind),
+        .installable_353 => try kaysanInstallableFiles(allocator, &files, "CNBetaWin3.5.3", game_assembly_353, kind),
         .no_logger => try files.appendSlice(allocator, &.{
             .{ .path = "server/build.zig", .data = try kaysanBuildZig(allocator, "352") },
             .{ .path = "server/dpsv/config.352.zon", .data = try serverConfig(allocator, "CNBetaWin3.5.2") },
@@ -507,10 +509,11 @@ pub fn kaysanKindFiles(allocator: std.mem.Allocator, kind: KaysanKind) ![]const 
 }
 
 /// The files of `putKaysanCommit`'s installable commit for `version`; `kind` may blank its pin
-/// script or change its logger.
+/// script or change its logger. From 3.5.3 the supplied file is the base module
+/// `zzzanalpromax.dll` (as at 521999c), named here as the real commit names it.
 fn kaysanInstallableFiles(allocator: std.mem.Allocator, files: *std.ArrayList(net.RepoFile), version: []const u8, game_assembly: []const u8, kind: KaysanKind) !void {
     const digits = try sourcetable.named(allocator, "{digits}", version);
-    const logger_name = try std.fmt.allocPrint(allocator, "kaysan_ui_{s}.dll", .{digits});
+    const logger_name = if (kind == .installable_353) "zzzanalpromax.dll" else try std.fmt.allocPrint(allocator, "kaysan_ui_{s}.dll", .{digits});
     const logger = try std.fmt.allocPrint(allocator, "pretend logger {s}", .{digits});
     var digest: [net.Sha256.digest_length]u8 = undefined;
     net.Sha256.hash(logger, &digest, .{});
@@ -716,7 +719,7 @@ pub const FakeBuilds = struct {
     fail: ?builder.Kind = null,
     /// Set to a program the builds leave out, as when antivirus removes it.
     lose: ?[]const u8 = null,
-    /// The client version `{digits}` in an output's name resolves from.
+    /// The client version whose patch layout and `{digits}` name the outputs.
     version: []const u8 = "CNBetaWin3.5.2",
     runs: usize = 0,
     /// What python.exe or py.exe prints for `python.find`'s check; null makes it fail.
@@ -745,9 +748,9 @@ pub const FakeBuilds = struct {
         var count: usize = 0;
         for (sourcetable.all) |source| {
             for ([_]builder.Kind{ .server, .patch }) |kind| {
-                const step = sourcetable.of(source).buildOf(kind);
-                if (!sameArgs(step.args, args)) continue;
-                matched[count] = step;
+                if (!sameArgs(sourcetable.of(source).argsOf(kind), args)) continue;
+                // The outputs of `self.version`'s layout.
+                matched[count] = try sourcetable.buildFor(allocator, source, kind, self.version);
                 kinds[count] = kind;
                 count += 1;
             }

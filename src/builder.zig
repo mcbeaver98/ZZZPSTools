@@ -107,7 +107,7 @@ test "a build runs zig with the right flags and keeps only the programs" {
 
     try build(allocator, io, builds.runner(), .{
         .kind = .patch,
-        .step = sourcetable.of(.battlestats).patch_build,
+        .step = try sourcetable.buildFor(allocator, .battlestats, .patch, "CNBetaWin3.3.4"),
         .zig_exe = "zig.exe",
         .zig_cache = "cache",
         .source_dir = try std.fs.path.join(allocator, &.{ root, "source" }),

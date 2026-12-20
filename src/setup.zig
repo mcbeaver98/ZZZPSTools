@@ -254,9 +254,16 @@ pub fn finish(ctx: Context, root: std.Io.Dir, current: *state_mod.State, selecti
     // A logger kept in another game folder stays behind there, and Upstream never uses one.
     const same_folder = if (current.game) |known| std.ascii.eqlIgnoreCase(known.folder, folder) else false;
     const keep = same_folder and sourcetable.of(selection.source).logger.keepsPlayerDll();
-    const installed = game.installPatch(ctx.allocator, ctx.io, patch_dir, folder, try sourcetable.gameFiles(ctx.allocator, selection.source, selection.client_version), if (keep) state_mod.loggerHash(current.*) else null) catch |err| switch (err) {
+    const files = try sourcetable.gameFiles(ctx.allocator, selection.source, selection.client_version);
+    const installed = game.installPatch(ctx.allocator, ctx.io, patch_dir, folder, files, if (keep) state_mod.loggerHash(current.*) else null) catch |err| switch (err) {
         error.PatchFilesMissing => return game.explainAntivirusFor(ctx.allocator, ctx.events, folder, ctx.layout.root, selection.source, selection.client_version),
         else => |e| return e,
+    };
+    // The same patch's files from another version (Kaysanrooms 3.5.2's two DLLs on 3.5.3) come
+    // out; another server's are left as they always were. Best-effort: the install is done.
+    var stale: []const []const u8 = &.{};
+    if (same_folder) if (current.active) |active| if (sourcetable.sharesPatch(active.selection.source, selection.source)) {
+        stale = game.removeStale(ctx.allocator, ctx.io, folder, current.patch_files, files);
     };
     current.patch_files = installed.files;
     current.combat_logger = installed.logger_kept;
@@ -269,6 +276,7 @@ pub fn finish(ctx: Context, root: std.Io.Dir, current: *state_mod.State, selecti
     current.stepped = null;
     try state_mod.save(ctx.io, root, current.*);
     prune(ctx, root, current.*);
+    game.sayStale(ctx.events, stale);
     return .{ .logger_gone = installed.logger_gone };
 }
 
@@ -1675,8 +1683,8 @@ fn buildBoth(ctx: Context, selection: catalog.Entry, folder: []const u8, server_
     const build_dir = try ctx.layout.path(ctx.allocator, &.{ "builds", folder });
     // A prebuilt program in the patch's repo is checked against its own list before anything is built.
     var prebuilt_path: ?[]const u8 = null;
-    if (sourcetable.of(selection.source).prebuilt) |spec| {
-        switch (try prebuilt.check(ctx.allocator, io, patch_dir, spec, selection.client_version)) {
+    if (sourcetable.of(selection.source).prebuilt != null) {
+        switch (try prebuilt.check(ctx.allocator, io, patch_dir, selection.source, selection.client_version)) {
             .ok => |path| prebuilt_path = path,
             .mismatch => |why| {
                 ctx.events.say(.failure, "The logger file in this {s} commit doesn't match its own list ({s}), so nothing was built or changed.", .{ selection.source.name(), prebuilt.reason(why) });
@@ -1717,7 +1725,7 @@ fn buildBoth(ctx: Context, selection: catalog.Entry, folder: []const u8, server_
         };
     }
     if (prebuilt_path) |from| {
-        const file = try sourcetable.named(ctx.allocator, sourcetable.of(selection.source).prebuilt.?.file, selection.client_version);
+        const file = (try sourcetable.prebuiltFile(ctx.allocator, selection.source, selection.client_version)).?;
         cwd.copyFile(from, cwd, try std.fs.path.join(ctx.allocator, &.{ build_dir, "patch", file }), io, .{}) catch |err| {
             cwd.deleteTree(io, build_dir) catch {};
             return err;
@@ -1733,8 +1741,7 @@ pub fn buildComplete(ctx: Context, build_dir: []const u8, selection: catalog.Ent
             _ = std.Io.Dir.cwd().statFile(ctx.io, path, .{}) catch return false;
         }
     }
-    if (sourcetable.of(selection.source).prebuilt) |spec| {
-        const file = try sourcetable.named(ctx.allocator, spec.file, selection.client_version);
+    if (try sourcetable.prebuiltFile(ctx.allocator, selection.source, selection.client_version)) |file| {
         _ = std.Io.Dir.cwd().statFile(ctx.io, try std.fs.path.join(ctx.allocator, &.{ build_dir, "patch", file }), .{}) catch return false;
     }
     return true;
@@ -4024,7 +4031,7 @@ test "setup switching to Upstream puts the normal thaumiel.dll in, and keeps a c
     try std.testing.expect(!saved.combat_logger);
     const dll = try std.fs.path.join(allocator, &.{ game_path, "thaumiel.dll" });
     try std.testing.expect(!std.mem.eql(u8, bytes, try std.Io.Dir.cwd().readFileAlloc(io, dll, allocator, .limited(1 << 20))));
-    try std.testing.expectEqual(@as(?game.PatchProblem, null), try game.checkPatch(allocator, io, game_path, sourcetable.of(saved.active.?.selection.source).game_files, saved.patch_files));
+    try std.testing.expectEqual(@as(?game.PatchProblem, null), try game.checkPatch(allocator, io, game_path, try sourcetable.gameFiles(allocator, saved.active.?.selection.source, saved.active.?.selection.client_version), saved.patch_files));
     try std.testing.expectEqualSlices(u8, bytes, try std.Io.Dir.cwd().readFileAlloc(io, try world.at("ZZZPSTools/logger/thaumiel.dll"), allocator, .limited(1 << 20)));
 }
 
@@ -4517,6 +4524,207 @@ test "a build without its logger DLL isn't finished" {
     try std.testing.expect(!try buildComplete(ctx, build_dir, kaysan352Entry()));
     _ = try prepare(ctx, .{}, kaysan352Entry());
     try std.testing.expectEqual(@as(usize, 4), world.builds.runs);
+}
+
+/// `kaysanEntryAt(commit)` for CNBetaWin3.5.3.
+fn kaysan353EntryAt(commit: []const u8) catalog.Entry {
+    var entry = kaysanEntryAt(commit);
+    entry.client_version = "CNBetaWin3.5.3";
+    return entry;
+}
+
+/// The names of `files`, in order.
+fn expectPatchNames(want: []const []const u8, files: []const state_mod.FileHash) !void {
+    try std.testing.expectEqual(want.len, files.len);
+    for (want, files) |name, file| try std.testing.expectEqualStrings(name, file.name);
+}
+
+test "a Kaysanrooms 3.5.3 commit installs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    const ids = try testing.addKaysanHistory(allocator, &world.fake, &.{.{ .kind = .installable_353 }}, &.{});
+    world.builds.version = "CNBetaWin3.5.3";
+    var recorder: Recorder = .init(allocator, &.{});
+    const ctx = world.context(&recorder);
+    const entry = kaysan353EntryAt(ids.with_parse[0]);
+    const built = try prepare(ctx, .{}, entry);
+    // The build holds what `zig build launcher` makes and the supplied base module.
+    const patch = try std.fmt.allocPrint(allocator, "ZZZPSTools/builds/{s}/patch/", .{built.folder});
+    const text = try world.tmp.dir.readFileAlloc(io, try std.mem.concat(allocator, u8, &.{ patch, "zzzanalpromax.dll" }), allocator, .limited(1024));
+    try std.testing.expectEqualStrings("pretend logger 353", text);
+    try std.testing.expect(world.exists(try std.mem.concat(allocator, u8, &.{ patch, "kaysan.exe" })));
+    try std.testing.expect(world.exists(try std.mem.concat(allocator, u8, &.{ patch, "kaysan_ui_353.dll" })));
+    try std.testing.expect(try buildComplete(ctx, try ctx.layout.path(allocator, &.{ "builds", built.folder }), entry));
+
+    const game_path = try world.at("game");
+    try testing.writeKaysanGame(allocator, io, game_path, "CNBetaWin3.5.3", testing.game_assembly_353);
+    const folder = try layout_mod.cleanPath(allocator, io, game_path);
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    var current: state_mod.State = .{};
+    _ = try finish(ctx, root, &current, entry, built, folder, false);
+    const saved = try world.state();
+    try expectPatchNames(&.{ "kaysan.exe", "zzzanalpromax.dll", "kaysan_ui_353.dll" }, saved.patch_files);
+    for (saved.patch_files) |file| try std.testing.expect(world.exists(try std.fmt.allocPrint(allocator, "game/{s}", .{file.name})));
+    try std.testing.expect(try game.checkPatch(allocator, io, game_path, try sourcetable.gameFiles(allocator, .kaysanrooms, "CNBetaWin3.5.3"), saved.patch_files) == null);
+}
+
+test "a 3.5.2 → 3.5.3 update swaps the patch files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    const ids = try testing.addKaysanHistory(allocator, &world.fake, &.{ .{ .kind = .installable_353 }, .{ .kind = .installable_352 } }, &.{});
+    var recorder: Recorder = .init(allocator, &.{});
+    const ctx = world.context(&recorder);
+    const game_path = try world.at("game");
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    var current: state_mod.State = .{};
+
+    world.builds.version = "CNBetaWin3.5.2";
+    try testing.writeKaysanGame(allocator, io, game_path, "CNBetaWin3.5.2", testing.game_assembly_352);
+    const folder = try layout_mod.cleanPath(allocator, io, game_path);
+    const old = kaysanEntryAt(ids.with_parse[1]);
+    _ = try finish(ctx, root, &current, old, try prepare(ctx, current, old), folder, false);
+    try expectPatchNames(&.{ "kaysan.exe", "kaysan_base_352.dll", "kaysan_ui_352.dll" }, (try world.state()).patch_files);
+
+    world.builds.version = "CNBetaWin3.5.3";
+    try testing.writeKaysanGame(allocator, io, game_path, "CNBetaWin3.5.3", testing.game_assembly_353);
+    const new = kaysan353EntryAt(ids.with_parse[0]);
+    _ = try finish(ctx, root, &current, new, try prepare(ctx, current, new), folder, false);
+    const saved = try world.state();
+    try expectPatchNames(&.{ "kaysan.exe", "zzzanalpromax.dll", "kaysan_ui_353.dll" }, saved.patch_files);
+    for (saved.patch_files) |file| try std.testing.expect(world.exists(try std.fmt.allocPrint(allocator, "game/{s}", .{file.name})));
+    try std.testing.expect(!world.exists("game/kaysan_base_352.dll"));
+    try std.testing.expect(!world.exists("game/kaysan_ui_352.dll"));
+    try std.testing.expect(try game.checkPatch(allocator, io, game_path, try sourcetable.gameFiles(allocator, .kaysanrooms, "CNBetaWin3.5.3"), saved.patch_files) == null);
+}
+
+test "an old patch file the player changed stays in the game folder on an update" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    const ids = try testing.addKaysanHistory(allocator, &world.fake, &.{ .{ .kind = .installable_353 }, .{ .kind = .installable_352 } }, &.{});
+    var recorder: Recorder = .init(allocator, &.{});
+    const ctx = world.context(&recorder);
+    const game_path = try world.at("game");
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    var current: state_mod.State = .{};
+
+    world.builds.version = "CNBetaWin3.5.2";
+    try testing.writeKaysanGame(allocator, io, game_path, "CNBetaWin3.5.2", testing.game_assembly_352);
+    const folder = try layout_mod.cleanPath(allocator, io, game_path);
+    const old = kaysanEntryAt(ids.with_parse[1]);
+    _ = try finish(ctx, root, &current, old, try prepare(ctx, current, old), folder, false);
+    // The player replaced one of them since.
+    try world.tmp.dir.writeFile(io, .{ .sub_path = "game/kaysan_base_352.dll", .data = "the player's own file" });
+
+    world.builds.version = "CNBetaWin3.5.3";
+    try testing.writeKaysanGame(allocator, io, game_path, "CNBetaWin3.5.3", testing.game_assembly_353);
+    const new = kaysan353EntryAt(ids.with_parse[0]);
+    _ = try finish(ctx, root, &current, new, try prepare(ctx, current, new), folder, false);
+    try std.testing.expect(world.exists("game/kaysan_base_352.dll"));
+    try std.testing.expect(!world.exists("game/kaysan_ui_352.dll"));
+}
+
+test "an old patch file that can't be removed is kept with a warning, and the update still finishes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    const ids = try testing.addKaysanHistory(allocator, &world.fake, &.{ .{ .kind = .installable_353 }, .{ .kind = .installable_352 } }, &.{});
+    var recorder: Recorder = .init(allocator, &.{});
+    const ctx = world.context(&recorder);
+    const game_path = try world.at("game");
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    var current: state_mod.State = .{};
+
+    world.builds.version = "CNBetaWin3.5.2";
+    try testing.writeKaysanGame(allocator, io, game_path, "CNBetaWin3.5.2", testing.game_assembly_352);
+    const folder = try layout_mod.cleanPath(allocator, io, game_path);
+    const old = kaysanEntryAt(ids.with_parse[1]);
+    _ = try finish(ctx, root, &current, old, try prepare(ctx, current, old), folder, false);
+    // Something now holds the name so its recorded hash can't be read (a folder stands in for it).
+    try world.tmp.dir.deleteFile(io, "game/kaysan_base_352.dll");
+    try world.tmp.dir.createDirPath(io, "game/kaysan_base_352.dll");
+
+    world.builds.version = "CNBetaWin3.5.3";
+    try testing.writeKaysanGame(allocator, io, game_path, "CNBetaWin3.5.3", testing.game_assembly_353);
+    const new = kaysan353EntryAt(ids.with_parse[0]);
+    _ = try finish(ctx, root, &current, new, try prepare(ctx, current, new), folder, false);
+    const saved = try world.state();
+    try std.testing.expectEqualStrings("CNBetaWin3.5.3", saved.active.?.selection.client_version);
+    try expectPatchNames(&.{ "kaysan.exe", "zzzanalpromax.dll", "kaysan_ui_353.dll" }, saved.patch_files);
+    try std.testing.expect(world.exists("game/kaysan_base_352.dll"));
+    try std.testing.expect(!world.exists("game/kaysan_ui_352.dll"));
+    try std.testing.expect(recorder.saw("warning: kaysan_base_352.dll from the previous version couldn't be removed from the game folder; it does no harm, and you can delete it yourself.\n"));
+    try std.testing.expect(!recorder.saw("kaysan_ui_352.dll from the previous version"));
+}
+
+test "a Kaysanrooms 3.5.3 install into another game folder leaves the old folder alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    const ids = try testing.addKaysanHistory(allocator, &world.fake, &.{ .{ .kind = .installable_353 }, .{ .kind = .installable_352 } }, &.{});
+    var recorder: Recorder = .init(allocator, &.{});
+    const ctx = world.context(&recorder);
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    var current: state_mod.State = .{};
+
+    world.builds.version = "CNBetaWin3.5.2";
+    const first = try world.at("game");
+    try testing.writeKaysanGame(allocator, io, first, "CNBetaWin3.5.2", testing.game_assembly_352);
+    const old = kaysanEntryAt(ids.with_parse[1]);
+    _ = try finish(ctx, root, &current, old, try prepare(ctx, current, old), try layout_mod.cleanPath(allocator, io, first), false);
+
+    world.builds.version = "CNBetaWin3.5.3";
+    const second = try world.at("game 353");
+    try testing.writeKaysanGame(allocator, io, second, "CNBetaWin3.5.3", testing.game_assembly_353);
+    const new = kaysan353EntryAt(ids.with_parse[0]);
+    _ = try finish(ctx, root, &current, new, try prepare(ctx, current, new), try layout_mod.cleanPath(allocator, io, second), false);
+    for ([_][]const u8{ "kaysan.exe", "kaysan_base_352.dll", "kaysan_ui_352.dll" }) |name| try std.testing.expect(world.exists(try std.fmt.allocPrint(allocator, "game/{s}", .{name})));
+    for ([_][]const u8{ "kaysan.exe", "zzzanalpromax.dll", "kaysan_ui_353.dll" }) |name| try std.testing.expect(world.exists(try std.fmt.allocPrint(allocator, "game 353/{s}", .{name})));
+}
+
+test "Kaysanrooms → Battle-stats in the same folder leaves the Kaysanrooms files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    var recorder: Recorder = .init(allocator, &.{});
+    const ctx = world.context(&recorder);
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    var current: state_mod.State = .{};
+    const game_path = try world.at("game");
+    try testing.writeKaysanGame(allocator, io, game_path, "CNBetaWin3.5.2", testing.game_assembly_352);
+    const folder = try layout_mod.cleanPath(allocator, io, game_path);
+    _ = try finish(ctx, root, &current, kaysan352Entry(), try prepare(ctx, current, kaysan352Entry()), folder, false);
+    const battlestats = entryFor("CNBetaWin3.5.2");
+    _ = try finish(ctx, root, &current, battlestats, try prepare(ctx, current, battlestats), folder, false);
+    const saved = try world.state();
+    try std.testing.expectEqual(catalog.Source.battlestats, saved.active.?.selection.source);
+    for ([_][]const u8{ "kaysan.exe", "kaysan_base_352.dll", "kaysan_ui_352.dll", "remielle.exe", "thaumiel.dll" }) |name| try std.testing.expect(world.exists(try std.fmt.allocPrint(allocator, "game/{s}", .{name})));
 }
 
 /// The Battle-stats entry for `version`, as the catalog would make it.
@@ -6115,7 +6323,7 @@ fn realKaysanCheck(which: sourcetable.Source) !void {
     // The logger DLL in the build is the one the patch's manifest.json describes.
     const spec = sourcetable.of(which).prebuilt.?;
     const folder = try sourcetable.named(a, spec.folder, entry.client_version);
-    const file = try sourcetable.named(a, spec.file, entry.client_version);
+    const file = (try sourcetable.prebuiltFile(a, which, entry.client_version)).?;
     var sources = try std.Io.Dir.cwd().openDir(io, try std.fs.path.join(a, &.{ root, "sources" }), .{ .iterate = true });
     defer sources.close(io);
     var manifest: ?[]const u8 = null;

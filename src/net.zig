@@ -2194,7 +2194,7 @@ test "a Kaysanrooms commit is fetched with git from gitlab.com (only with ZZZPST
     defer dir.close(io);
     for ([_][]const u8{ "server/build.zig", "patch/build.zig", "scripts/Install-ClientPatch352.ps1" }) |file| _ = try dir.statFile(io, file, .{});
     // The DLL matches its own list, so it isn't a Git LFS pointer either.
-    const checked = try @import("prebuilt.zig").check(allocator, io, try std.fs.path.join(allocator, &.{ dest, "patch" }), @import("sourcetable.zig").of(.kaysanrooms).prebuilt.?, "CNBetaWin3.5.2");
+    const checked = try @import("prebuilt.zig").check(allocator, io, try std.fs.path.join(allocator, &.{ dest, "patch" }), .kaysanrooms, "CNBetaWin3.5.2");
     try std.testing.expect(checked == .ok);
 }
 
