@@ -12,8 +12,8 @@
 // window isn't drawn while the screen shows; on any other screen the box shows as usual. An action
 // may return a promise; a refusal from the engine shows as an error card by itself.
 //
-// box is optional: a box of the screen's own over the window, shown only while the screen is (Discset's
-// sets to pick from). box.draw() gives its HTML, with any classes but .qbox and .dialog, or "" while it
+// box is optional: a box of the screen's own over the window, shown only while the screen is (Loadout's
+// characters, W-Engines and sets). box.draw() gives its HTML, with any classes but .qbox and .dialog, or "" while it
 // isn't open. app.js draws it in the shade, under a task's question and the close box, and keeps Tab in
 // it. The focus goes into it when it opens (to what's aria-current, else its first button that isn't its
 // Cancel), and back to what opened it when it closes. box.close() forgets it, open or not: for Escape, a

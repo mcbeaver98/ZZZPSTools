@@ -6,6 +6,7 @@
 const std = @import("std");
 const battlelogs = @import("battlelogs.zig");
 const game_mod = @import("game.zig");
+const node_mod = @import("node.zig");
 const layout_mod = @import("layout.zig");
 const sourcetable = @import("sourcetable.zig");
 const state_mod = @import("state.zig");
@@ -13,6 +14,7 @@ const system_mod = @import("system.zig");
 const win = @import("win.zig");
 const words = @import("words.zig");
 const Events = @import("events.zig").Events;
+const swap = @import("swap.zig");
 
 /// The exports that make a `thaumiel.dll` a combat logger: a battle's start and end.
 const logger_exports = [_][]const u8{ "capture_battle_awake", "capture_battle_destroy" };
@@ -210,7 +212,7 @@ pub fn writeCopy(allocator: std.mem.Allocator, io: std.Io, layout: layout_mod.La
     var writer = atomic.file.writer(io, &buffer);
     try writer.interface.writeAll(bytes);
     try writer.interface.flush();
-    try atomic.replace(io);
+    try swap.replace(io, &atomic);
 }
 
 /// ZZZPSTools' copy of the logger. Null when it's missing, can't be read or is no logger.
@@ -237,13 +239,26 @@ pub fn recorded(allocator: std.mem.Allocator, patch_files: []const state_mod.Fil
     return files.toOwnedSlice(allocator);
 }
 
+/// Where the logger looks for its own Node.js first.
+pub fn nodeFolder(allocator: std.mem.Allocator, game_folder: []const u8) ![]u8 {
+    return std.fs.path.join(allocator, &.{ game_folder, "Combat Logs", ".tools", "node" });
+}
+
 /// Whether the logger in `game_folder` can find Node.js, the way it looks: its own tools folder,
 /// then PATH. Node.js is only looked for, never run.
 pub fn nodeFound(allocator: std.mem.Allocator, io: std.Io, system: system_mod.System, game_folder: []const u8) bool {
-    const own = std.fs.path.join(allocator, &.{ game_folder, "Combat Logs", ".tools", "node", "node.exe" }) catch return false;
+    const folder = nodeFolder(allocator, game_folder) catch return false;
+    defer allocator.free(folder);
+    const own = std.fs.path.join(allocator, &.{ folder, "node.exe" }) catch return false;
     defer allocator.free(own);
     if (std.Io.Dir.cwd().statFile(io, own, .{})) |_| return true else |_| {}
     return system.onPath(allocator, "node.exe");
+}
+
+/// Whether the logger in `game_folder` will have Node.js once it's started: it finds it, or a kept
+/// one goes back in.
+pub fn nodeThere(allocator: std.mem.Allocator, io: std.Io, system: system_mod.System, layout: layout_mod.Layout, game_folder: []const u8) !bool {
+    return nodeFound(allocator, io, system, game_folder) or try node_mod.kept(allocator, io, layout) != null;
 }
 
 /// The logger's whole state as data, for `status`, `verify` and the GUI (complete-logger spec 3.11).
@@ -253,7 +268,8 @@ pub const Report = struct {
     named: ?[]const u8 = null,
     /// Whether it should work with the game.
     fits: bool = true,
-    /// Whether it can find Node.js. Looked for only when it's on.
+    /// Whether it can find Node.js, or has one kept that the next start puts back. Looked for only
+    /// when it's on, or part of the patch.
     node: bool = true,
     /// Whether ZZZPSTools has a usable copy.
     has_copy: bool = false,
@@ -285,7 +301,7 @@ pub fn describe(allocator: std.mem.Allocator, io: std.Io, system: system_mod.Sys
     const path = try std.fs.path.join(allocator, &.{ game.folder, "thaumiel.dll" });
     const copy = readCopy(allocator, io, layout);
     const has_copy = copy != null;
-    if (current.active) |active| if (sourcetable.of(active.selection.source).logger == .bundled) return .{ .kind = .bundled };
+    if (current.active) |active| if (sourcetable.of(active.selection.source).logger == .bundled) return .{ .kind = .bundled, .node = try nodeThere(allocator, io, system, layout, game.folder) };
     if (current.active) |active| if (sourcetable.of(active.selection.source).logger.replacesPlayerDll()) {
         if (isLogger(allocator, io, path)) return .{ .kind = .upstream, .named = versionOf(allocator, io, path), .has_copy = has_copy };
         return .{ .kind = .none, .has_copy = has_copy };
@@ -306,7 +322,7 @@ pub fn describe(allocator: std.mem.Allocator, io: std.Io, system: system_mod.Sys
             .kind = .on,
             .named = named,
             .fits = fits(named, game_version, current.logger_refused),
-            .node = nodeFound(allocator, io, system, game.folder),
+            .node = try nodeThere(allocator, io, system, layout, game.folder),
             .has_copy = has_copy,
         };
     }

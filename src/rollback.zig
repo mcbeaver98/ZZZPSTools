@@ -12,6 +12,8 @@ const servers = @import("servers.zig");
 const livesetup = @import("livesetup.zig");
 const setup = @import("setup.zig");
 const state_mod = @import("state.zig");
+const voiceimport = @import("voiceimport.zig");
+const heldvoices = @import("heldvoices.zig");
 
 pub fn run(ctx: setup.Context) !void {
     const io = ctx.io;
@@ -20,7 +22,7 @@ pub fn run(ctx: setup.Context) !void {
     var current = try state_mod.load(ctx.allocator, io, root);
     const active = current.active orelse return notSetUp(ctx);
     const installed = current.game orelse return notSetUp(ctx);
-    try servers.takeLock(setup.lockContext(ctx, current), root, .rollback);
+    try servers.takeLockFor(setup.lockContext(ctx, current), root, &current, .rollback);
     defer lock.release(ctx.allocator, io, root, ctx.program.pid);
     try livesetup.settle(ctx.allocator, io, ctx.events, ctx.system, current);
     try game.refuseUnfinished(io, ctx.events, installed.folder);
@@ -47,6 +49,8 @@ pub fn run(ctx: setup.Context) !void {
     // Upstream never uses the logger (gui-design spec 10): its copy is made sure of first, then
     // the normal thaumiel.dll replaces it.
     const logger_out = try loggersetup.makeWay(setup.loggerContext(ctx), current, installed.folder, previous.selection.source);
+    // The older build's server may write a save the newer one made in its own way.
+    try setup.backupSavesAndTidy(ctx, root);
 
     ctx.events.say(.info, "Installing the previous build's patch into the game folder...", .{});
     ctx.events.hint(.changing);
@@ -82,6 +86,8 @@ pub fn run(ctx: setup.Context) !void {
     ctx.events.say(.success, "Switched back to the previous build: {s} for {s} (server commit {s}, patch commit {s}).", .{ s.source.title(), s.client_version, short(s.server.commit), short(s.patch.commit) });
     ctx.events.say(.info, "Run `ZZZPSTools rollback` again to switch to the other build.", .{});
     if (back.picked) ctx.events.say(.info, "`ZZZPSTools update` will offer to stay on this commit.", .{});
+    try voiceimport.offerAgain(ctx, root, &current, current.game.?);
+    try heldvoices.leave(ctx, active.selection.source, current);
 }
 
 /// Whether `run` can switch back, and why not, in its order.
@@ -153,6 +159,7 @@ const testing = @import("testing.zig");
 const update = @import("update.zig");
 const logger = @import("logger.zig");
 const net = @import("net.zig");
+const players = @import("players.zig");
 const Recorder = @import("events.zig").Recorder;
 const liveaudio = @import("liveaudio.zig");
 const layout_mod = @import("layout.zig");
@@ -220,6 +227,36 @@ test "rollback switches to the previous build, and again switches back" {
     try std.testing.expect(!(try world.state()).active.?.picked);
     try std.testing.expect(!again.saw("will offer to stay on this commit."));
     try std.testing.expectEqual(@as(usize, 4), world.builds.runs);
+}
+
+test "rollback backs the saves up before it switches, and tidies the backups, as update does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    _ = try world.installed();
+    try testing.addNewerBattlestats(allocator, &world.fake, newer_server, newer_patch, "CNBetaWin3.3.4");
+    var updating: Recorder = .init(allocator, &.{.{ .choose = 1 }});
+    try update.run(world.context(&updating), &.{});
+    // Played on the newer build since: an older one may write these saves its own way.
+    try world.tmp.dir.createDirPath(io, "ZZZPSTools/data");
+    var data = try world.tmp.dir.openDir(io, "ZZZPSTools/data", .{});
+    try players.writeSample(io, data, &.{1}, &.{"tester"});
+    data.close(io);
+    for (1..12) |day| try world.tmp.dir.createDirPath(io, try std.fmt.allocPrint(allocator, "ZZZPSTools/backups/Persistent-2026-09-{d:0>2}_12-00-00", .{day}));
+
+    var recorder: Recorder = .init(allocator, &.{});
+    try run(world.context(&recorder));
+    try std.testing.expect(recorder.saw("success: Switched back to the previous build"));
+    const said = recorder.log.written();
+    const backed_up = std.mem.indexOf(u8, said, "info: Saves backed up to backups\\Persistent-2026-09-28_19-15-17.") orelse return error.NoBackupSaid;
+    const installing = std.mem.indexOf(u8, said, "Installing the previous build's patch") orelse return error.NotInstalled;
+    try std.testing.expect(backed_up < installing);
+    try std.testing.expect(world.exists("ZZZPSTools/backups/Persistent-2026-09-28_19-15-17/SDK/passwd"));
+    try std.testing.expect(!world.exists("ZZZPSTools/backups/Persistent-2026-09-02_12-00-00"));
+    try std.testing.expect(world.exists("ZZZPSTools/backups/Persistent-2026-09-03_12-00-00"));
 }
 
 test "a kept logger survives update and rollback" {
@@ -715,4 +752,54 @@ test "rollback from Kaysanrooms 3.5.3 to 3.5.2 puts the 3.5.2 three back" {
     try std.testing.expect(!world.exists("game/zzzanalpromax.dll"));
     try std.testing.expect(!world.exists("game/kaysan_ui_353.dll"));
     try std.testing.expectEqual(@as(?game.PatchProblem, null), try game.checkPatch(allocator, io, game_path, files, back.patch_files));
+}
+
+test "going back to Kaysanrooms offers the live voices live audio took out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    try testing.addKaysanrooms(allocator, &world.fake);
+    world.builds.version = "CNBetaWin3.5.2";
+    const kaysan_part: catalog.Part = .{ .branch = "kaysanroomswithparse", .commit = testing.kaysan_commit, .zig = "0.16.0" };
+    const kaysan: catalog.Entry = .{ .source = .kaysanrooms, .client_version = "CNBetaWin3.5.2", .server = kaysan_part, .patch = kaysan_part, .exe_name = "ZenlessZoneZeroBeta.exe" };
+    const battlestats: catalog.Entry = .{
+        .source = .battlestats,
+        .client_version = "CNBetaWin3.5.2",
+        .server = .{ .branch = "0.1.x", .commit = testing.battlestats_commit, .zig = "0.16.0" },
+        .patch = .{ .branch = "master", .commit = testing.patch_commit, .zig = "0.16.0" },
+        .exe_name = "ZenlessZoneZeroBeta.exe",
+    };
+    const game_path = try world.at("game");
+    try testing.writeKaysanGame(allocator, io, game_path, "CNBetaWin3.5.2", testing.game_assembly_352);
+    const folder = try layout_mod.cleanPath(allocator, io, game_path);
+    var preparing: Recorder = .init(allocator, &.{});
+    const ctx = world.context(&preparing);
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    var current: state_mod.State = .{};
+    _ = try setup.finish(ctx, root, &current, kaysan, try setup.prepare(ctx, current, kaysan), folder, false);
+    _ = try setup.finish(ctx, root, &current, battlestats, try setup.prepare(ctx, current, battlestats), folder, false);
+    // Live audio ran on Battle-stats: its copy is there, and the voices linked from it are gone.
+    _ = try testing.writeLiveCopy(allocator, io, folder);
+    const voice = "game/ZenlessZoneZeroBeta_Data/Persistent/Audio/Windows/Full/En/SoundBank_En_0.pck";
+    try std.testing.expect(!world.exists(voice));
+
+    var to_kaysan: Recorder = .init(allocator, &.{.{ .yes_no = true }});
+    try run(world.context(&to_kaysan));
+    try std.testing.expect(to_kaysan.finished());
+    try std.testing.expect(to_kaysan.asked("Put in the live game's voices first? [yes]"));
+    try std.testing.expect(world.exists(voice));
+
+    // To Battle-stats nothing is asked, only what's held is said; coming back with them all in, nothing.
+    _ = try heldvoices.pretendHeld(allocator, io, folder);
+    var away: Recorder = .init(allocator, &.{});
+    try run(world.context(&away));
+    try std.testing.expect(away.saw("info: Kaysanrooms' voices ("));
+    try std.testing.expect(!to_kaysan.saw("are kept in the game folder"));
+    var again: Recorder = .init(allocator, &.{});
+    try run(world.context(&again));
+    try std.testing.expect(!again.saw("Voices:"));
 }

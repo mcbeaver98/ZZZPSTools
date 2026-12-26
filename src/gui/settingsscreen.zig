@@ -15,6 +15,7 @@ const sourcetable = @import("../sourcetable.zig");
 const setup = @import("../setup.zig");
 const state_mod = @import("../state.zig");
 const voiceimport = @import("../voiceimport.zig");
+const heldvoices = @import("../heldvoices.zig");
 const words = @import("../words.zig");
 const worker = @import("worker.zig");
 const updatescreen = @import("updatescreen.zig");
@@ -25,6 +26,7 @@ pub const logger_off_title = "Switching to the normal .dll";
 pub const logger_file_title = "Using a newer combat logger file";
 pub const delete_live_copy_title = "Deleting the live audio copy";
 pub const voices_import_title = "Putting in the live game's voices";
+pub const voices_delete_title = "Deleting the held voices";
 
 /// The combat logger's part: only on Battle-stats with a logger to show.
 const LoggerPart = struct {
@@ -124,7 +126,18 @@ pub fn facts(look: worker.Look, _: std.json.Value) ![]const u8 {
         .busy = try menu.busyReason(a, look.servers, look.task_label),
         .logger = try loggerPart(look, current),
         .live_audio = try livePart(look, current),
+        .held = try heldPart(look, current),
     }, .{});
+}
+
+/// The held voices' size, as words.size says it; null when there are none. On a server that imports
+/// voices the game has them too, so only what takes space of its own counts.
+fn heldPart(look: worker.Look, current: state_mod.State) !?[]const u8 {
+    const size = heldvoices.heldSize(look.allocator, look.io, current) orelse return null;
+    const shown = if (livesetup.importsVoices(current)) size.own else size.all;
+    if (shown == 0) return null;
+    var buffer: [32]u8 = undefined;
+    return try look.allocator.dupe(u8, words.size(&buffer, shown));
 }
 
 fn loggerPart(look: worker.Look, current: state_mod.State) !?LoggerFacts {
@@ -205,11 +218,16 @@ pub fn voicesImport(ctx: setup.Context, _: std.json.Value) !void {
     var current = try state_mod.load(ctx.allocator, io, root);
     const game = current.game orelse return refuse(ctx, "ZZZPSTools isn't set up yet.");
     if (!livesetup.importsVoices(current)) return refuse(ctx, "Only Kaysanrooms puts in the live game's voices.");
-    try servers.takeLock(setup.lockContext(ctx, current), root, .setup);
+    try servers.takeLockFor(setup.lockContext(ctx, current), root, &current, .setup);
     defer lock.release(ctx.allocator, io, root, ctx.program.pid);
     if (current.live_audio != null) try livesetup.settle(ctx.allocator, io, ctx.events, ctx.system, current);
     try voiceimport.clearLeftoverOn(ctx, root, &current);
-    try voiceimport.offer(ctx, root, &current, game, true);
+    try voiceimport.offer(ctx, root, &current, game, .asked);
+}
+
+/// Delete the held voices: asks, then deletes them, on any server.
+pub fn voicesDelete(ctx: setup.Context, _: std.json.Value) !void {
+    return heldvoices.deleteCommand(ctx);
 }
 
 const LoggerJob = enum { on, off, file };
@@ -224,7 +242,7 @@ fn loggerTask(ctx: setup.Context, job: LoggerJob) !void {
     const active = current.active orelse return refuse(ctx, "ZZZPSTools isn't set up yet.");
     const game = current.game orelse return refuse(ctx, "ZZZPSTools isn't set up yet.");
     if (!loggersetup.allowed(current)) return refuse(ctx, "The combat logger works only with Battle-stats.");
-    try servers.takeLock(setup.lockContext(ctx, current), root, .setup);
+    try servers.takeLockFor(setup.lockContext(ctx, current), root, &current, .setup);
     defer lock.release(ctx.allocator, io, root, ctx.program.pid);
     const where: loggersetup.Where = .{
         .game = game,
@@ -248,7 +266,14 @@ fn loggerTask(ctx: setup.Context, job: LoggerJob) !void {
         if (err == error.OutOfMemory) return err;
         return;
     };
-    if (current.combat_logger and problem == null) ctx.events.say(.success, "The combat logger is on.", .{});
+    if (!current.combat_logger or problem != null) return;
+    // A No to Node.js, or a failure, has been said; the logger is on all the same.
+    _ = loggersetup.offerNode(swaps, game.folder, active.selection.source) catch |err| {
+        // A Stop there: the logger went in before it, so the last lines still say so.
+        ctx.events.say(.success, "The combat logger is on.", .{});
+        return err;
+    };
+    ctx.events.say(.success, "The combat logger is on.", .{});
 }
 
 fn refuse(ctx: setup.Context, comptime text: []const u8) error{Reported} {
@@ -351,7 +376,7 @@ test "Settings shows the combat logger part only on Battle-stats with a logger" 
     defer world.deinit();
 
     // Nothing set up: no logger part, no live audio part.
-    try std.testing.expectEqualStrings("{\"theme\":\"follow\",\"show_updates\":true,\"other_updates\":false,\"others_usable\":true,\"version\":\"0.1.0\",\"newer\":null,\"busy\":null,\"logger\":null,\"live_audio\":null}", try idleFacts(world));
+    try std.testing.expectEqualStrings("{\"theme\":\"follow\",\"show_updates\":true,\"other_updates\":false,\"others_usable\":true,\"version\":\"0.1.0\",\"newer\":null,\"busy\":null,\"logger\":null,\"live_audio\":null,\"held\":null}", try idleFacts(world));
 
     // Set up on Battle-stats with no logger: still none.
     const game_path = try world.installed();
@@ -493,6 +518,87 @@ test "Turn it on from Settings brings the logger back" {
     var again: Recorder = .init(a, &.{});
     try loggerOn(world.context(&again), .null);
     try std.testing.expectEqualStrings("success: The combat logger is on.\n", again.log.written());
+}
+
+test "Turn it on offers Node.js, and a Cancel there is a No" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ true, false }) |answer| {
+        const world = try World.init(a);
+        defer world.deinit();
+        _ = try world.installed();
+        try keepLogger(world, try logger_mod.fakeLogger(a, "CNBetaWin3.3.4", "a"));
+        var off: Recorder = .init(a, &.{});
+        try loggerOff(world.context(&off), .null);
+        world.system.no_node = true;
+        try testing.addNode(a, std.testing.io, &world.fake, try world.at("scratch"), &testing.node_files);
+
+        var recorder: Recorder = .init(a, &.{.{ .yes_no = answer }});
+        try loggerOn(world.context(&recorder), .null);
+        try std.testing.expect(recorder.finished());
+        try std.testing.expect(recorder.asked("Download Node.js 26.15.1"));
+        try std.testing.expect(recorder.hinted("cancel_is_no"));
+        const said = recorder.log.written();
+        try std.testing.expect(std.mem.endsWith(u8, said, "success: The combat logger is on.\n"));
+        const node_exe = try std.fs.path.join(a, &.{ try gameFolder(world), "Combat Logs", ".tools", "node", "node.exe" });
+        if (answer) {
+            try std.Io.Dir.cwd().access(std.testing.io, node_exe, .{});
+            try std.testing.expect(!recorder.saw("warning: The combat logger needs Node.js"));
+        } else {
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, node_exe, .{}));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, "warning: The combat logger needs Node.js"));
+        }
+    }
+}
+
+/// A world with a kept logger, on a PC without Node.js that can download it.
+fn keptWithoutNode(a: std.mem.Allocator) !*World {
+    const world = try World.init(a);
+    errdefer world.deinit();
+    _ = try world.installed();
+    try keepLogger(world, try logger_mod.fakeLogger(a, "CNBetaWin3.3.4", "a"));
+    world.system.no_node = true;
+    try testing.addNode(a, std.testing.io, &world.fake, try world.at("scratch"), &testing.node_files);
+    return world;
+}
+
+test "a Stop at Settings' Node.js offer still says the logger is on" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const world = try keptWithoutNode(a);
+    defer world.deinit();
+    try world.fake.failWith("https://nodejs.org/", .{ .err = error.Interrupted }, 1);
+    var recorder: Recorder = .init(a, &.{});
+    try std.testing.expectError(error.Interrupted, loggerOn(world.context(&recorder), .null));
+    try std.testing.expect(std.mem.endsWith(u8, recorder.log.written(), "success: The combat logger is on.\n"));
+    try std.testing.expect(!world.exists("ZZZPSTools/run.lock"));
+}
+
+test "Settings asks about Node.js only when a logger goes in" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const world = try keptWithoutNode(a);
+    defer world.deinit();
+    const file = try world.at("newer.dll");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = try logger_mod.fakeLogger(a, "CNBetaWin3.3.4", "b") });
+
+    var newer: Recorder = .init(a, &.{ .{ .text = file }, .{ .yes_no = false } });
+    try loggerFile(world.context(&newer), .null);
+    try std.testing.expect(newer.finished());
+    try std.testing.expect(newer.asked("Download Node.js"));
+
+    // The logger gone, with no copy, and no file given: nothing goes in.
+    try world.tmp.dir.deleteFile(io, "game/thaumiel.dll");
+    try world.tmp.dir.deleteFile(io, "ZZZPSTools/logger/thaumiel.dll");
+    var nothing: Recorder = .init(a, &.{.{ .text = "" }});
+    try loggerOn(world.context(&nothing), .null);
+    try std.testing.expect(nothing.finished());
+    try std.testing.expect(!nothing.asked("Node.js"));
+    try std.testing.expect(!nothing.saw("Node.js"));
 }
 
 test "Turn it on from Settings says it's on only when it is: a missing logger and no file" {
@@ -829,4 +935,26 @@ test "voices.import puts them in" {
     var busy: Recorder = .init(a, &.{});
     try std.testing.expectError(error.Reported, voicesImport(world.context(&busy), .null));
     try std.testing.expectEqualStrings("failure: `ZZZPSTools update` is running in another window. Wait for it to finish, then try again.\n", busy.log.written());
+}
+
+test "Settings shows held voices, and deletes them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(a);
+    defer world.deinit();
+    _ = try world.installed();
+    try expectContains(try idleFacts(world), "\"held\":null");
+    // On another server they show at once: Setup has just said they can be deleted here.
+    const p = try heldvoices.pretendHeld(a, io, try gameFolder(world));
+    try expectContains(try idleFacts(world), "\"held\":\"12 bytes\"");
+    // On Kaysanrooms only while they take space: the game has them too.
+    try makeKaysanrooms(world);
+    try expectContains(try idleFacts(world), "\"held\":null");
+    try std.Io.Dir.cwd().deleteTree(io, try std.fs.path.join(a, &.{ p.persistent, "Windows" }));
+    try expectContains(try idleFacts(world), "\"held\":\"12 bytes\"");
+    var recorder: Recorder = .init(a, &.{.{ .yes_no = true }});
+    try voicesDelete(world.context(&recorder), .null);
+    try expectContains(try idleFacts(world), "\"held\":null");
 }

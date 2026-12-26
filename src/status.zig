@@ -9,6 +9,7 @@ const hosts = @import("hosts.zig");
 const layout_mod = @import("layout.zig");
 const logger_mod = @import("logger.zig");
 const liveaudio = @import("liveaudio.zig");
+const livesetup = @import("livesetup.zig");
 const mirror = @import("mirror.zig");
 const net_mod = @import("net.zig");
 const players = @import("players.zig");
@@ -359,7 +360,9 @@ fn printLogger(events: Events, combat_logger: logger_mod.Report, game_version: [
         .gone => if (combat_logger.has_copy) {
             events.say(.warning, "Combat logger: missing from the game folder. `ZZZPSTools run` asks whether to put it back.", .{});
         } else events.say(.warning, "Combat logger: missing from the game folder. `ZZZPSTools run` puts the normal thaumiel.dll back.", .{}),
-        .bundled => events.say(.info, "Combat logger: part of Kaysanrooms", .{}),
+        .bundled => if (combat_logger.node) {
+            events.say(.info, "Combat logger: part of Kaysanrooms", .{});
+        } else events.say(.warning, "Combat logger: part of Kaysanrooms, but Node.js isn't on this PC, so it can't make its files.", .{}),
         .upstream => events.say(.info, "Combat logger: thaumiel.dll in the game folder is one, and Upstream remielle doesn't use it. `ZZZPSTools run` puts the normal thaumiel.dll back.", .{}),
     }
 }
@@ -372,7 +375,7 @@ fn gatherLiveAudio(ctx: Context, root: std.Io.Dir, current: state_mod.State) !?L
     const p = try liveaudio.paths(ctx.allocator, known.folder, known.exe_name);
     const in_game = liveaudio.sessionOpen(ctx.allocator, ctx.io, p) catch false;
     return .{
-        .on = live.on,
+        .on = livesetup.isOn(current),
         .live_folder = live.live_folder,
         // Not left while the Play or `run` that put it in is open: that puts the beta's back.
         .left_in_game = in_game and !try servers.runOpen(ctx.allocator, ctx.io, root, ctx.system),
@@ -1193,6 +1196,8 @@ const LoggerScene = struct {
     upstream: bool = false,
     /// The installed server is Kaysanrooms.
     kaysanrooms: bool = false,
+    /// ZZZPSTools has a downloaded Node.js of its own.
+    kept_node: bool = false,
 };
 
 fn statusOf(allocator: std.mem.Allocator, scene: LoggerScene) !*Recorder {
@@ -1207,6 +1212,11 @@ fn statusOf(allocator: std.mem.Allocator, scene: LoggerScene) !*Recorder {
     if (scene.copy) |bytes| {
         try tmp.dir.createDirPath(io, "logger");
         try tmp.dir.writeFile(io, .{ .sub_path = "logger/thaumiel.dll", .data = bytes });
+    }
+    if (scene.kept_node) {
+        try tmp.dir.createDirPath(io, "toolchain/node/v26.15.1");
+        try tmp.dir.writeFile(io, .{ .sub_path = "toolchain/node/v26.15.1/node.exe", .data = "pretend node" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "toolchain/node/v26.15.1/LICENSE", .data = "pretend licence" });
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "recorded", .data = scene.recorded orelse scene.dll orelse "patch" });
     var selection = state_mod.sample_entry;
@@ -1239,6 +1249,31 @@ test "status on Kaysanrooms names its logger" {
     const dropped = try statusOf(a, .{ .kaysanrooms = true, .dll = try logger.fakeLogger(a, "CNBetaWin3.3.4", "a"), .recorded = "patch" });
     try std.testing.expect(dropped.saw("info: Combat logger: part of Kaysanrooms\n"));
     try std.testing.expect(!dropped.saw("asks whether to keep it"));
+}
+
+test "status on Kaysanrooms says when Node.js is missing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const missing = try statusOf(a, .{ .kaysanrooms = true, .no_node = true });
+    try std.testing.expect(missing.saw("warning: Combat logger: part of Kaysanrooms, but Node.js isn't on this PC, so it can't make its files.\n"));
+    try std.testing.expect(!missing.saw("info: Combat logger: part of Kaysanrooms"));
+    const there = try statusOf(a, .{ .kaysanrooms = true });
+    try std.testing.expect(there.saw("info: Combat logger: part of Kaysanrooms\n"));
+    try std.testing.expect(!there.saw("Node.js"));
+}
+
+test "status counts a kept Node.js, which the next start puts back" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fitting = try logger.fakeLogger(a, "CNBetaWin3.3.4", "a");
+    const kept = try statusOf(a, .{ .dll = fitting, .kept = true, .copy = fitting, .no_node = true, .kept_node = true });
+    try std.testing.expect(kept.saw("info: Combat logger: on (made for CNBetaWin3.3.4)\n"));
+    try std.testing.expect(!kept.saw("Node.js"));
+    const kaysan = try statusOf(a, .{ .kaysanrooms = true, .no_node = true, .kept_node = true });
+    try std.testing.expect(kaysan.saw("info: Combat logger: part of Kaysanrooms\n"));
+    try std.testing.expect(!kaysan.saw("Node.js"));
 }
 
 test "status says nothing about a logger nobody has" {
@@ -1779,4 +1814,28 @@ test "a stale Kaysanrooms copy is said as the copy, not the saved list" {
     try std.testing.expect(std.mem.indexOf(u8, said, "warning: Can't reach gitlab.com to update ZZZPSTools' copy of Kaysanrooms, so its newest commits may be missing.\n") != null);
     try std.testing.expect(scene.recorder.saw("warning: gitlab.com is limiting downloads from this connection."));
     try std.testing.expect(std.mem.indexOf(u8, said, "saved list of versions") == null);
+}
+
+test "status doesn't call live audio on where the server never uses it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const game_path = try std.fs.path.join(allocator, &.{ root, "game" });
+    try testing.writeGame(allocator, io, game_path, "CNBetaWin3.3.4");
+    // As a rollback from Battle-stats with live audio on leaves it.
+    var state: state_mod.State = .{
+        .game = .{ .folder = game_path, .exe_name = "ZenlessZoneZeroBeta.exe" },
+        .active = .{ .folder = "b", .selection = state_mod.sample_entry },
+        .live_audio = .{ .on = true, .live_folder = "D:\\Live", .game_folder = game_path },
+    };
+    var recorder: Recorder = .init(allocator, &.{});
+    var fake: net_mod.Fake = .{ .allocator = allocator };
+    const ctx: Context = .{ .allocator = allocator, .io = io, .layout = .{ .root = root }, .net = fake.net(), .system = no_windows.system(), .events = recorder.events(), .now = 0, .version = "0.1.0" };
+    try std.testing.expect((try gatherLiveAudio(ctx, tmp.dir, state)).?.on);
+    state.active.?.selection.source = .kaysanrooms;
+    try std.testing.expect(!(try gatherLiveAudio(ctx, tmp.dir, state)).?.on);
 }

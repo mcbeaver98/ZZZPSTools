@@ -1,5 +1,5 @@
 //! The window's disc form (gui-design spec 8): reads what the page sent for a disc and says
-//! whether it is ready to send or why not yet. Shared by the Drive disc and Discset screens.
+//! whether it is ready to send or why not yet. Shared by the Drive disc and Loadout screens.
 //! No window code, no I/O.
 
 const std = @import("std");
@@ -15,7 +15,6 @@ pub const Stat = struct { pick: []const u8 = "", id: []const u8 = "", value: []c
 pub const Sub = struct { pick: []const u8 = "", id: []const u8 = "", value: []const u8 = "", rolls: u32 = 1 };
 pub const Disc = struct { main: Stat = .{}, subs: [4]Sub = @splat(.{}) };
 pub const One = struct { slot: u32 = 1, level: u32 = 15, disc: Disc = .{} };
-pub const Six = struct { four: ?u32 = null, two: ?u32 = null, level: u32 = 15, discs: [6]Disc = @splat(.{}) };
 
 /// What the page sent as a form; null gives the blank one. Any other shape (a wrong type, a key
 /// the form doesn't have, too many substats) is error.NotUnderstood. Missing keys take their blank.
@@ -49,13 +48,18 @@ pub fn parse(comptime T: type, a: std.mem.Allocator, value: std.json.Value) !T {
                 else => return error.NotUnderstood,
             };
             if (list.len > info.len) return error.NotUnderstood;
-            for (&out, 0..) |*slot, i| slot.* = if (i < list.len) try parse(info.child, a, list[i]) else .{};
+            for (&out, 0..) |*slot, i| slot.* = try parse(info.child, a, if (i < list.len) list[i] else .null);
             return out;
         },
         .optional => |info| return if (value == .null) null else try parse(info.child, a, value),
         .int => {
             if (value != .integer) return error.NotUnderstood;
             return std.math.cast(T, value.integer) orelse error.NotUnderstood;
+        },
+        .bool => return if (value == .bool) value.bool else error.NotUnderstood,
+        .@"enum" => {
+            if (value != .string) return error.NotUnderstood;
+            return std.meta.stringToEnum(T, value.string) orelse error.NotUnderstood;
         },
         .pointer => {
             if (value != .string) return error.NotUnderstood;
@@ -95,7 +99,7 @@ pub fn subOptions(a: std.mem.Allocator, names: names_mod.Names) ![]const Option 
 
 pub const Ready = struct { main: ctl.Property, substats: []const ctl.Property };
 
-/// `ready` to send, or `why` not yet. `named`: the words name the disc (Discset).
+/// `ready` to send, or `why` not yet. `named`: the words name the disc (Loadout).
 /// A pick no list offers, or rolls outside 1–6, is error.NotUnderstood.
 pub const Checked = union(enum) { ready: Ready, why: []const u8 };
 
@@ -183,14 +187,40 @@ pub const Count = struct { label: []const u8, count: u32 };
 
 const Tally = struct { key: u32, count: u32 };
 
+/// Disc `slot`'s main stat with its value, or null while none is chosen or a Custom… one isn't finished.
+pub fn mainOf(names: names_mod.Names, slot: u32, disc: Disc) ?ctl.Property {
+    if (std.mem.eql(u8, disc.main.pick, custom)) return customProperty(disc.main.id, disc.main.value);
+    const stat = if (disc.main.pick.len == 0) discstats.fixedMain(names, slot) else statById(names.stats, listedId(disc.main.pick) orelse return null);
+    const found = stat orelse return null;
+    return .{ .stat = found.id, .value = found.main_value orelse return null };
+}
+
+/// A substat with its value and rolls, or null for (none) or a Custom… one that isn't finished.
+pub fn subOf(names: names_mod.Names, sub: Sub) ?ctl.Property {
+    var property = if (std.mem.eql(u8, sub.pick, custom)) customProperty(sub.id, sub.value) orelse return null else blk: {
+        const stat = statById(names.stats, listedId(sub.pick) orelse return null) orelse return null;
+        break :blk ctl.Property{ .stat = stat.id, .value = stat.sub_value orelse return null };
+    };
+    property.amount = sub.rolls;
+    return property;
+}
+
 /// The stat a substat counts under, or null when it has none yet. A custom one counts by the ID alone.
-fn keyOf(sub: Sub) ?u32 {
-    if (sub.pick.len == 0) return null;
-    if (std.mem.eql(u8, sub.pick, custom)) {
-        const id = number(sub.id) orelse return null;
-        return if (id >= 1 and id <= std.math.maxInt(u16)) id else null;
-    }
-    return listedId(sub.pick);
+pub fn subKey(sub: Sub) ?u32 {
+    return pickKey(sub.pick, sub.id);
+}
+
+/// The stat slot `slot`'s main stat is: the one picked, a custom one's by the ID alone, or the one a
+/// slot of 1 to 3 always has. Null when none is chosen yet.
+pub fn mainKey(names: names_mod.Names, slot: u32, disc: Disc) ?u32 {
+    if (disc.main.pick.len == 0) return if (discstats.fixedMain(names, slot)) |stat| stat.id else null;
+    return pickKey(disc.main.pick, disc.main.id);
+}
+
+fn pickKey(pick: []const u8, custom_id: []const u8) ?u32 {
+    if (!std.mem.eql(u8, pick, custom)) return listedId(pick);
+    const id = number(custom_id) orelse return null;
+    return if (id >= 1 and id <= std.math.maxInt(u16)) id else null;
 }
 
 fn tally(a: std.mem.Allocator, names: names_mod.Names, discs: []const Disc) ![]Tally {
@@ -199,7 +229,7 @@ fn tally(a: std.mem.Allocator, names: names_mod.Names, discs: []const Disc) ![]T
     for (discs) |disc| {
         for (disc.subs) |sub| {
             try offered(listed, sub);
-            const key = keyOf(sub) orelse continue;
+            const key = subKey(sub) orelse continue;
             for (out.items) |*entry| {
                 if (entry.key == key) {
                     entry.count += sub.rolls;
@@ -211,7 +241,8 @@ fn tally(a: std.mem.Allocator, names: names_mod.Names, discs: []const Disc) ![]T
     return out.items;
 }
 
-fn labelOf(a: std.mem.Allocator, names: names_mod.Names, key: u32) ![]const u8 {
+/// A stat's name, or "Stat 777".
+pub fn labelOf(a: std.mem.Allocator, names: names_mod.Names, key: u32) ![]const u8 {
     for (names.stats) |stat| if (stat.id == key) return stat.name;
     return std.fmt.allocPrint(a, "Stat {d}", .{key});
 }
@@ -221,24 +252,6 @@ fn labelOf(a: std.mem.Allocator, names: names_mod.Names, key: u32) ![]const u8 {
 pub fn rolls(a: std.mem.Allocator, names: names_mod.Names, discs: []const Disc) ![]const Count {
     var out: std.ArrayList(Count) = .empty;
     for (try tally(a, names, discs)) |entry| try out.append(a, .{ .label = try labelOf(a, names, entry.key), .count = entry.count });
-    return out.items;
-}
-
-/// The ten of `roll_order` in order, 0 when there are none, then any other stat the discs have.
-pub fn totals(a: std.mem.Allocator, names: names_mod.Names, discs: []const Disc) ![]const Count {
-    const counted = try tally(a, names, discs);
-    var out: std.ArrayList(Count) = .empty;
-    for (names.roll_order) |key| {
-        var count: u32 = 0;
-        for (counted) |entry| if (entry.key == key) {
-            count = entry.count;
-        };
-        try out.append(a, .{ .label = try labelOf(a, names, key), .count = count });
-    }
-    for (counted) |entry| {
-        if (std.mem.indexOfScalar(u32, names.roll_order, entry.key) != null) continue;
-        try out.append(a, .{ .label = try labelOf(a, names, entry.key), .count = entry.count });
-    }
     return out.items;
 }
 
@@ -357,9 +370,6 @@ test "the form parses from what the page sent" {
     try std.testing.expectEqualStrings(custom, one.disc.subs[0].pick);
     try std.testing.expectEqual(@as(u32, 3), one.disc.subs[0].rolls);
     try std.testing.expectEqualStrings("", one.disc.subs[1].pick);
-    const six = try parse(Six, a, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"four\":328,\"two\":null}", .{}));
-    try std.testing.expectEqual(@as(?u32, 328), six.four);
-    try std.testing.expectEqual(@as(?u32, null), six.two);
 }
 
 test "the drop-down options" {
@@ -382,7 +392,7 @@ test "the drop-down options" {
     try std.testing.expectEqualStrings(custom, sub[sub.len - 1].value);
 }
 
-test "rolls per substat and in total" {
+test "rolls per substat" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -399,30 +409,19 @@ test "rolls per substat and in total" {
     try std.testing.expectEqualStrings("ATK%", per[1].label);
     try std.testing.expectEqual(@as(u32, 1), per[1].count);
 
-    var six: [6]Disc = @splat(.{});
-    six[0].subs[0] = .{ .pick = custom, .id = "777", .value = "1", .rolls = 4 };
-    six[1].subs[0] = .{ .pick = custom, .id = "21103", .value = "1", .rolls = 1 };
-    six[2].subs[0] = .{ .pick = custom, .id = "abc", .value = "1", .rolls = 6 };
-    six[3].main = .{ .pick = "20103" };
-    const total = try totals(a, names, &six);
-    const want = [_]struct { []const u8, u32 }{
-        .{ "Crit DMG", 1 }, .{ "Crit Rate", 0 }, .{ "ATK%", 0 },     .{ "Anomaly Proficiency", 0 },
-        .{ "HP%", 0 },      .{ "DEF%", 0 },      .{ "Flat ATK", 0 }, .{ "Flat HP", 0 },
-        .{ "Flat DEF", 0 }, .{ "Flat PEN", 0 },  .{ "Stat 777", 4 },
-    };
-    try std.testing.expectEqual(want.len, total.len);
-    for (want, total) |expected, got| {
-        try std.testing.expectEqualStrings(expected[0], got.label);
-        try std.testing.expectEqual(expected[1], got.count);
-    }
-
-    const blanks: [6]Disc = @splat(.{});
-    const zeros = try totals(a, names, &blanks);
-    try std.testing.expectEqual(@as(usize, 10), zeros.len);
-    for (zeros) |entry| try std.testing.expectEqual(@as(u32, 0), entry.count);
+    // A Custom… one counts by its ID, and one without an ID yet not at all.
+    var typed: Disc = .{};
+    typed.subs[0] = .{ .pick = custom, .id = "777", .value = "1", .rolls = 4 };
+    typed.subs[1] = .{ .pick = custom, .id = "abc", .value = "1", .rolls = 6 };
+    typed.subs[2] = .{ .pick = custom, .id = "21103", .value = "1", .rolls = 1 };
+    const own = try rolls(a, names, &.{ one, typed });
+    try std.testing.expectEqual(@as(usize, 3), own.len);
+    try std.testing.expectEqual(@as(u32, 6), own[0].count);
+    try std.testing.expectEqualStrings("Stat 777", own[2].label);
+    try std.testing.expectEqual(@as(u32, 4), own[2].count);
 }
 
-test "rolls and totals refuse what the form doesn't offer" {
+test "the rolls refuse what the form doesn't offer" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -431,21 +430,37 @@ test "rolls and totals refuse what the form doesn't offer" {
         var disc: Disc = .{};
         disc.subs[0] = .{ .pick = "21103", .rolls = bad };
         try std.testing.expectError(error.NotUnderstood, rolls(a, names, &.{disc}));
-        try std.testing.expectError(error.NotUnderstood, totals(a, names, &.{disc}));
         // On a (none) row too.
         var none: Disc = .{};
         none.subs[1].rolls = bad;
         try std.testing.expectError(error.NotUnderstood, rolls(a, names, &.{none}));
-        try std.testing.expectError(error.NotUnderstood, totals(a, names, &.{none}));
     }
     var unlisted: Disc = .{};
     unlisted.subs[0] = .{ .pick = "30502" };
     try std.testing.expectError(error.NotUnderstood, rolls(a, names, &.{unlisted}));
-    try std.testing.expectError(error.NotUnderstood, totals(a, names, &.{unlisted}));
     unlisted.subs[0].pick = "21103x";
     try std.testing.expectError(error.NotUnderstood, rolls(a, names, &.{unlisted}));
     unlisted.subs[0].pick = "021103";
     try std.testing.expectError(error.NotUnderstood, rolls(a, names, &.{unlisted}));
+}
+
+test "the stat a disc's main stat is" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const names = try testNames(arena.allocator());
+    const cases = [_]struct { u32, Stat, ?u32 }{
+        // Discs 1 to 3 have one each; 4 to 6 have none until it's picked.
+        .{ 1, .{}, 11103 },
+        .{ 2, .{}, 12103 },
+        .{ 3, .{}, 13103 },
+        .{ 4, .{}, null },
+        .{ 4, .{ .pick = "20103" }, 20103 },
+        .{ 1, .{ .pick = custom, .id = " 777 ", .value = "5" }, 777 },
+        .{ 6, .{ .pick = custom, .id = "21103" }, 21103 },
+        .{ 6, .{ .pick = custom, .id = "65536" }, null },
+        .{ 6, .{ .pick = custom, .id = "abc" }, null },
+    };
+    for (cases) |case| try std.testing.expectEqual(case[2], mainKey(names, case[0], .{ .main = case[1] }));
 }
 
 test "a slot outside 1 to 6 is refused" {
@@ -455,4 +470,22 @@ test "a slot outside 1 to 6 is refused" {
     const names = try testNames(a);
     try std.testing.expectError(error.NotUnderstood, check(a, names, 0, .{}, false));
     try std.testing.expectError(error.NotUnderstood, check(a, names, 7, .{}, true));
+}
+
+test "a form's switches, words and lists of numbers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Small = struct { on: bool = true, kind: enum { one, other } = .one, own: [3]?u32 = @splat(null) };
+    const of = struct {
+        fn f(allocator: std.mem.Allocator, text: []const u8) !Small {
+            return parse(Small, allocator, try std.json.parseFromSliceLeaky(std.json.Value, allocator, text, .{}));
+        }
+    }.f;
+    try std.testing.expectEqual(Small{ .on = false, .kind = .other, .own = .{ 343, null, null } }, try of(a, "{\"on\":false,\"kind\":\"other\",\"own\":[343]}"));
+    try std.testing.expectEqual(Small{ .own = .{ null, null, 328 } }, try of(a, "{\"own\":[null,null,328]}"));
+    try std.testing.expectEqual(Small{}, try of(a, "{}"));
+    for ([_][]const u8{ "{\"on\":1}", "{\"on\":\"true\"}", "{\"kind\":\"third\"}", "{\"kind\":0}", "{\"own\":[1,2,3,4]}", "{\"own\":{}}" }) |text| {
+        try std.testing.expectError(error.NotUnderstood, of(a, text));
+    }
 }

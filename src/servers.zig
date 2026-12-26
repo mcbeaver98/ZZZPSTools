@@ -12,6 +12,7 @@ const lock = @import("lock.zig");
 const players = @import("players.zig");
 const serve = @import("serve.zig");
 const sourcetable = @import("sourcetable.zig");
+const state_mod = @import("state.zig");
 const system_mod = @import("system.zig");
 const win = @import("win.zig");
 const words = @import("words.zig");
@@ -320,6 +321,32 @@ pub fn takeLock(ctx: Context, root: std.Io.Dir, command: lock.Command) !void {
         }
     }
     return error.LockBusy;
+}
+
+/// `takeLock`, then state.zon read again into `current`. Taking the lock can take a while (servers
+/// left running are asked about, saved and stopped first), and this command's own save would undo
+/// what another ZZZPSTools saved meanwhile. When another build or game folder was set up meanwhile,
+/// what this command has looked at doesn't hold any more: it's refused, and the lock let go.
+pub fn takeLockFor(ctx: Context, root: std.Io.Dir, current: *state_mod.State, command: lock.Command) !void {
+    try takeLock(ctx, root, command);
+    errdefer lock.release(ctx.allocator, ctx.io, root, ctx.program.pid);
+    const now = try state_mod.load(ctx.allocator, ctx.io, root);
+    if (!sameInstall(current.*, now)) {
+        ctx.events.say(.failure, "What's installed was changed in another ZZZPSTools window while this one waited, so nothing was done. Try again.", .{});
+        return error.Reported;
+    }
+    current.* = now;
+}
+
+/// Whether both have the same build active for the same game folder (or none).
+fn sameInstall(a: state_mod.State, b: state_mod.State) bool {
+    return sameText(if (a.active) |build| build.folder else null, if (b.active) |build| build.folder else null) and
+        sameText(if (a.game) |known| known.folder else null, if (b.game) |known| known.folder else null);
+}
+
+fn sameText(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
 }
 
 /// The `run` lock when servers started by `run` are running: its holder, or the server

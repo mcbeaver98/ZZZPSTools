@@ -551,7 +551,10 @@ pub fn runWords(allocator: std.mem.Allocator, state: events.RunState, steps: []c
             }
         },
     }
-    if (state.logger and (state.phase == .starting or state.phase == .running)) words.logger = "The combat logger is active.";
+    if (state.logger and (state.phase == .starting or state.phase == .running)) words.logger = if (state.node_missing)
+        "The combat logger can't make its files without Node.js. Setup can download it."
+    else
+        "The combat logger is active.";
     return words;
 }
 
@@ -1432,6 +1435,11 @@ test "the servers card says each phase in the mock-up's words" {
     try std.testing.expect((try runWords(a, .{ .phase = .starting, .logger = true }, &.{.checking}, null)).logger != null);
     try std.testing.expect((try runWords(a, .{ .phase = .stopped, .logger = true }, &.{}, null)).logger == null);
     try std.testing.expect((try runWords(a, .{ .phase = .running }, &.{}, null)).logger == null);
+    for ([_]events.RunState.Phase{ .starting, .running }) |phase| {
+        try eql("The combat logger can't make its files without Node.js. Setup can download it.", (try runWords(a, .{ .phase = phase, .logger = true, .node_missing = true }, &.{.checking}, null)).logger.?);
+        try eql("The combat logger is active.", (try runWords(a, .{ .phase = phase, .logger = true }, &.{.checking}, null)).logger.?);
+    }
+    try std.testing.expect((try runWords(a, .{ .phase = .stopped, .logger = true, .node_missing = true }, &.{}, null)).logger == null);
 }
 
 test "the banner says what to do after a voice language was added, while it runs" {

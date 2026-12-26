@@ -1,4 +1,4 @@
-// What the Change screens that add gear (W-Engine, Drive disc, Discset) do the same way (spec 8):
+// What the Change screens that add gear (W-Engine, Drive disc, Loadout) do the same way (spec 8):
 // the Player UID box with Kick, reading the screen's view and when to read it again, sending an add
 // through the Change lane, which ends with the `changed` event, and a form the engine settles. The
 // rules for reading are Character's, which keeps its own code. The screens' views, what's in their
@@ -37,22 +37,29 @@
 // what it was asked with, settled, and the form's lists and words}. It can be any plain object.
 //   o.call          what's asked ("drivedisc.form"), with {form}
 //   o.blank         the form to start from; null for the engine's own blank one
+//   o.args()        optional: what else goes along ({uid}), for an answer that depends on it
+//   o.fresh         optional: the answer depends on the player's save too, so it's asked again with every
+//                   read of the screen's view
 // It gives back:
 //   now()           the form as the player has it: draw this. `blank` until the engine has answered
 //   reply()         what the engine last said, or null until it has answered
-//   ready()         whether it said that for the form as it is now. An add sends reply().form, and
-//                   only then, so what's sent is what's shown and checked
+//   ready()         whether it said that for the form as it is now, and for o.args() as it is. An add sends
+//                   reply().form, and only then, so what's sent is what's shown and checked
 //   edit(change, typed)   `change(form)` changes it; the engine is asked at once, or when `typed`, a
 //                   quarter of a second after the last key. Nothing before the first answer
 //   stat(arg, find, element)   a stat line's change as parts.statLine gives it, {key,
 //                   pick|id|value|rolls}: `find(form, key)` gives the {pick, id, value, rolls} it's for.
 //                   Its boxes are typed in. With `element`, what the player changed, they're scrolled
 //                   into view when they open
+//   act(a)          a click the engine works out ({do: "more", key}). Clicks go along in the order made as
+//                   `acts`, and none is lost: a click made while an answer to one is on its way waits for
+//                   it, and an edit made then shows at once and is made again on that answer
 //   ask()           asks for the form as it is now
 //   read()          asks, when the answer for it is missing and none is on its way
 //   blank()         a copy of the form the engine first answered with, for starting over
 // An answer is only taken for the form it was asked with: one for an older form is let go, so it never
-// undoes an edit. After a refusal the form stays as the player has it, and the next edit or the
+// undoes an edit. An answer to clicks is always taken, since only the engine knows what they did. After a
+// refusal the form stays as the player has it (clicks still waiting are let go), and the next edit or the
 // screen's next read asks again.
 (function () {
   "use strict";
@@ -105,37 +112,78 @@
     let waiting = false;
     // The timer that asks once the typing pauses, or 0.
     let typing = 0;
+    // What waits for the answer to clicks, in the order made: {act} for more of them, {edit} for changes.
+    let queue = [];
+    // Clicks are on their way.
+    let acting = false;
+    // What o.args() was for the reply, as JSON.
+    let repliedTo = "";
 
-    function ready() {
-      return !!reply && JSON.stringify(now) === JSON.stringify(reply.form);
+    function along() {
+      return o.args ? o.args() : null;
     }
 
-    function ask() {
+    function ready() {
+      return !!reply && !acting && !queue.length && JSON.stringify(now) === JSON.stringify(reply.form) && repliedTo === JSON.stringify(along());
+    }
+
+    // Asks for the form as it is now, with `acts` when there are clicks. Nothing while clicks are on their
+    // way: their answer is as new as this one's would be, and this one would have it let go.
+    function ask(acts) {
+      if (acting) return undefined;
       clearTimeout(typing);
       typing = 0;
       asked += 1;
       const mine = asked;
       const sent = JSON.stringify(now);
+      const args = along();
       waiting = true;
-      return engine.call(o.call, { form: copy(now) }).then(function (r) {
-        if (mine !== asked) return;
+      acting = !!acts;
+      return engine.call(o.call, Object.assign({ form: copy(now) }, args, acts ? { acts: acts } : null)).then(function (r) {
+        if (mine !== asked) return undefined;
         waiting = false;
+        acting = false;
         // Typed in since: the pause asks for the form as it is by then.
-        if (JSON.stringify(now) !== sent) return;
+        if (!acts && JSON.stringify(now) !== sent) return undefined;
         reply = r;
+        repliedTo = JSON.stringify(args);
         now = copy(r.form);
         if (!first) first = r.form;
+        const rest = queue.length ? next() : undefined;
         redraw();
+        return rest;
       }, function (err) {
-        if (mine === asked) waiting = false;
+        if (mine === asked) {
+          waiting = false;
+          acting = false;
+          queue = [];
+        }
         throw err;
       });
     }
 
+    // What waited: the changes at the front are made now, and the clicks after them go with the next ask.
+    function next() {
+      while (queue.length && queue[0].edit) queue.shift().edit(now);
+      const acts = [];
+      while (queue.length && queue[0].act) acts.push(queue.shift().act);
+      return ask(acts.length ? acts : undefined);
+    }
+
+    function act(a) {
+      if (!reply) return undefined;
+      queue.push({ act: a });
+      return acting ? undefined : next();
+    }
+
     function edit(change, typed) {
       if (!reply) return undefined;
+      // While clicks are on their way it's made again on their answer, and shows meanwhile: the next click
+      // on the same button goes on from it.
+      if (acting) queue.push({ edit: change });
       change(now);
       redraw();
+      if (acting) return undefined;
       if (!typed) return ask();
       clearTimeout(typing);
       typing = setTimeout(function () { quietly(ask()); }, pause);
@@ -160,9 +208,10 @@
       ready: ready,
       edit: edit,
       stat: stat,
-      ask: ask,
+      act: act,
+      ask: function () { return ask(); },
       read: function () {
-        if (!ready() && !waiting && !typing) quietly(ask());
+        if (o.fresh ? !typing : !ready() && !waiting && !typing) quietly(ask());
       },
       blank: function () { return copy(first); },
     };

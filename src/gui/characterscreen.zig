@@ -52,7 +52,7 @@ pub const rows = [_]Row{
 // ---- the words (Appendix A) ----
 
 const no_match_text = "No agent matches.";
-const saved_text = "From UID {d}'s save, last saved {s}. Kick saves it, so this catches up.";
+pub const saved_text = "From UID {d}'s save, last saved {s}. Kick saves it, so this catches up.";
 pub const no_save_text = "UID {d} has no save on this server yet. Log in to the game, then Kick to save.";
 pub const being_written_text = "UID {d}'s save is being written. It shows again in a moment.";
 pub const locked_text = "{s} isn't in UID {d}'s save yet, so the game shows them as locked.";
@@ -250,6 +250,11 @@ fn matches(here: Here, id: u32, want: changeparts.Want) !bool {
     return changeparts.same(want.attribute, agent.attribute) and changeparts.same(want.specialty, agent.specialty) and changeparts.same(want.rarity, agent.rarity);
 }
 
+/// Character `id`'s tile, for Loadout's box.
+pub fn tileIn(build: changeparts.Build, saved: Saved, id: u32) !changeparts.Tile {
+    return tileOf(.{ .build = build, .saved = saved }, id);
+}
+
 /// `M2`, or `Locked`; nothing when the save isn't known. The Mindscape is the one this window sent
 /// since the save was written, if any: the server applies a change at once, and the save follows.
 fn tileOf(here: Here, id: u32) !changeparts.Tile {
@@ -401,7 +406,7 @@ pub fn offers(row: Row, value: u32, start: u32, potential: []const u32, skins: [
 /// Null when the row isn't shown for them: Potential with no `potential` rows, Skin with no `skins`.
 pub fn startOf(row: Row, who: savefile.Character, potential: []const u32, skins: []const u32) ?u32 {
     return switch (row.sends) {
-        .skill => |skill| if (@intFromEnum(skill) < who.skill_levels.len) who.skill_levels[@intFromEnum(skill)] else row.min,
+        .skill => |skill| if (@backingInt(skill) < who.skill_levels.len) who.skill_levels[@backingInt(skill)] else row.min,
         .field => |field| switch (field) {
             .talents => who.talents,
             .level => who.level,
@@ -436,7 +441,6 @@ fn skinName(here: Here, id: u32) ![]const u8 {
 
 // ---- tests ----
 
-const protobuf = @import("../protobuf.zig");
 const setup = @import("../setup.zig");
 const changes_mod = @import("changes.zig");
 const menu = @import("menu.zig");
@@ -504,66 +508,12 @@ const test_gameinfo =
     \\ "skins":{"3110110":"Test Outfit"}}
 ;
 
-/// One character entry as the server writes it.
-pub const Who = struct {
-    id: u32,
-    level: u32 = 60,
-    rank: u32 = 6,
-    talents: u32 = 0,
-    favorite: bool = false,
-    skills: [7]u32 = .{ 12, 12, 12, 12, 12, 7, 12 },
-    skin: u32 = 0,
-    weapon_uid: u32 = 0,
-    discs: []const u32 = &.{},
-    /// Potential is on when both are; `awake_id` is its level's row.
-    awake_available: bool = false,
-    awake_enabled: bool = false,
-    awake_id: u32 = 0,
-};
-
-/// A disc: uid, id (set × 100 + rarity × 10 + slot), then lines of key, base and add.
-pub const DiscIn = struct { uid: u32, id: u32, lines: []const [3]u32 };
+/// Test saves: `savefile.made`, with W-Engine 1 as the only one.
+pub const Who = savefile.Who;
+pub const DiscIn = savefile.DiscIn;
 
 pub fn saveBytes(a: std.mem.Allocator, who: []const Who, discs: []const DiscIn) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    try protobuf.appendMessage(&out, a, 1, &.{ 0x08, 0x01 });
-    var section: std.ArrayList(u8) = .empty;
-    for (who) |w| {
-        var entry: std.ArrayList(u8) = .empty;
-        try protobuf.appendNumber(&entry, a, 1, w.id);
-        try protobuf.appendNumber(&entry, a, 2, w.level);
-        try protobuf.appendNumber(&entry, a, 4, w.rank);
-        try protobuf.appendNumber(&entry, a, 5, w.talents);
-        try protobuf.appendNumber(&entry, a, 7, @intFromBool(w.favorite));
-        for (w.skills) |level| try protobuf.appendNumber(&entry, a, 8, level);
-        try protobuf.appendNumber(&entry, a, 9, w.skin);
-        try protobuf.appendNumber(&entry, a, 10, w.weapon_uid);
-        for (w.discs) |uid| try protobuf.appendNumber(&entry, a, 11, uid);
-        try protobuf.appendNumber(&entry, a, 12, @intFromBool(w.awake_available));
-        try protobuf.appendNumber(&entry, a, 13, @intFromBool(w.awake_enabled));
-        try protobuf.appendNumber(&entry, a, 14, w.awake_id);
-        try protobuf.appendNumber(&entry, a, 15, 255);
-        try protobuf.appendMessage(&section, a, 1, entry.items);
-    }
-    try protobuf.appendMessage(&out, a, 2, section.items);
-    var engines: std.ArrayList(u8) = .empty;
-    var engine: std.ArrayList(u8) = .empty;
-    for ([_]u64{ 1, 14164, 60, 5, 1 }, 1..) |value, number| try protobuf.appendNumber(&engine, a, @intCast(number), value);
-    try protobuf.appendMessage(&engines, a, 1, engine.items);
-    try protobuf.appendMessage(&out, a, 3, engines.items);
-    var disc_section: std.ArrayList(u8) = .empty;
-    for (discs) |d| {
-        var entry: std.ArrayList(u8) = .empty;
-        for ([_]u64{ d.uid, d.id, 15, 5 }, 1..) |value, number| try protobuf.appendNumber(&entry, a, @intCast(number), value);
-        for (d.lines) |fields| {
-            var line: std.ArrayList(u8) = .empty;
-            for (fields, 1..) |value, number| if (value != 0) try protobuf.appendNumber(&line, a, @intCast(number), value);
-            try protobuf.appendMessage(&entry, a, 5, line.items);
-        }
-        try protobuf.appendMessage(&disc_section, a, 1, entry.items);
-    }
-    try protobuf.appendMessage(&out, a, 4, disc_section.items);
-    return out.items;
+    return savefile.made(a, .{ .who = who, .discs = discs });
 }
 
 /// Each disc's substats: Crit DMG twice, ATK% and Flat PEN once; disc 1 also HP% once, and disc 2

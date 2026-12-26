@@ -20,6 +20,15 @@ button {
   text-align: inherit;
   cursor: pointer;
 }
+/* Dragging doesn't highlight the window's own words: labels, headings, hints and what can be clicked. It
+   does highlight what's typed, and what's worth reading closely or copying: errors, a task's and the
+   Activity's lines, versions, commits and folders (`copy`), the IDs set now, and a rotation's and a disc
+   set's words. */
+body, button, select, summary, [data-act] { user-select: none; }
+input, textarea, .copy, .error-text, .task-lines .text, .act-lines .line, .commit .details,
+.play-line span:not(.muted), .da-set span:last-child, .da-top h4, .da-text, .ch-note:is([data-key="two"], [data-key="four"]) { user-select: text; }
+/* Selecting everything doesn't light a box's words or its hint; only selecting in it does. */
+:is(input, textarea):not(:focus)::selection { background: transparent; color: inherit; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 :focus:not(:focus-visible) { outline: none; }
 h3, h4 { margin: 0; }
@@ -632,59 +641,106 @@ img.pic.fit { background: transparent; }
 .ds-main > .ch-label { line-height: var(--change-row-height); }
 .ds-main > .ds-line { width: var(--select-width); min-height: var(--change-row-height); }
 :not(.ds-main) > .ds-line select.select { height: var(--stat-height); font-size: var(--size-stat); }
-/* Discset, the whole page scrolling: the two sets and the level, the six discs, and the rolls added up. */
+/* Loadout, the whole page scrolling: the four boxes to pick from, the rolls beside the stats and the buttons, and
+   the six discs, folded until they're opened. */
 .ds { display: flex; flex-direction: column; gap: var(--gap-ds); padding: var(--pad-change); min-width: 0; flex-shrink: 0; }
-.ds-top { display: flex; gap: var(--gap-ds-top); align-items: stretch; }
+.ds-top { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--gap-ds-top); }
 .ds-set {
-  flex: 1 1 0; min-width: 0; display: flex; gap: var(--gap-buttons); align-items: center; background: var(--card);
+  min-width: 0; min-height: var(--ds-set-height); display: flex; gap: var(--gap-buttons); align-items: center; text-align: left; background: var(--card);
   border: 1.5px solid var(--line); border-radius: var(--radius-card); padding: var(--pad-ds-set);
   transition: transform var(--ease) ease, box-shadow var(--ease) ease;
 }
-.ds-set:hover { transform: var(--float); box-shadow: var(--shadow-float); }
+.ds-set:hover:not(.off) { transform: var(--float); box-shadow: var(--shadow-float); }
+.ds-set.off { opacity: .55; cursor: default; }
 .ds-text { min-width: 0; }
 .ds-text .pc { font-weight: var(--weight-bold); font-size: var(--size-small); }
 .ds-text b { font-weight: var(--weight-semi); line-height: 1.2; }
-.ds-bonus { margin-top: 2px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+.ds-bonus { margin-top: 2px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.lo-under { display: block; margin-top: 2px; }
+.lo-where { white-space: nowrap; }
+/* Beside each other while there's room for "Anomaly Proficiency" in the main stats' drop-downs. */
+.lo-mid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: var(--gap-ds-top); }
+.lo-right { display: flex; flex-direction: column; gap: var(--gap-buttons); min-width: 0; }
+@media (max-width: 1180px) {
+  .ds-top { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lo-mid { grid-template-columns: minmax(0, 1fr); }
+}
 .ds-side {
-  width: var(--ds-side-width); flex-shrink: 0; display: flex; flex-direction: column; gap: var(--gap-ds-side); justify-content: center;
+  display: flex; flex-direction: column; gap: var(--gap-ds-side); justify-content: center;
   background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-card); padding: var(--pad-ds-side);
 }
 .ds-side .btn { justify-content: center; }
 .ds-side .btn.primary { height: var(--ds-create-height); }
-.ds-board { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap-change); }
-.ds-disc {
-  min-width: 0; display: flex; flex-direction: column; gap: var(--gap-tight); background: var(--card);
-  border: 1px solid var(--line); border-radius: var(--radius-card); padding: var(--pad-ds-disc);
-}
-.ds-disc h4 { display: flex; align-items: center; gap: var(--gap-stat); font-size: var(--size-body); font-weight: var(--weight-bold); white-space: nowrap; }
-.ds-disc small { font-weight: 400; font-size: var(--size-ds-set); color: var(--grey-text); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-/* Narrower than this, a set's name of some 22 letters has no room beside Clear and Create: it gets a line of its own. */
-@media (max-width: 1180px) {
-  .ds-disc h4 { flex-wrap: wrap; row-gap: 0; }
-  .ds-disc small { order: 1; flex: 1 0 100%; }
-}
-.ds-acts { margin-left: auto; display: flex; gap: var(--gap-tight); flex-shrink: 0; }
-.ds-acts .btn { height: var(--button-height-card); padding: var(--pad-button-card); font-size: var(--size-ds-set); }
-.ds-fixed { height: var(--stat-height); display: flex; align-items: center; font-weight: var(--weight-semi); font-size: var(--size-small); }
-.ds-disc > [data-key$=".main"] select.select { font-weight: var(--weight-semi); }
-.ds-disc .ch-step button { width: var(--step-button-card); }
-.ds-rolls {
-  display: flex; flex-wrap: wrap; gap: var(--gap-rolls); align-content: flex-start; min-height: var(--rolls-height);
-  margin-top: 2px; padding-top: 4px; border-top: 1px solid var(--line); font-size: var(--size-note); color: var(--grey-text);
-}
-.ds-rolls b { color: var(--text); font-weight: var(--weight-semi); }
-.ds-disc .ch-link { align-self: flex-end; margin-top: auto; }
+/* What putting it on would do: always a line high, so the buttons under it stay put. */
+.lo-note { text-align: center; min-height: 1.35em; }
+.lo-two { display: grid; grid-template-columns: 1fr 1fr; gap: var(--gap-stat); }
 .ds-total {
   display: flex; flex-direction: column; gap: var(--gap-small); background: var(--card);
   border: 1px solid var(--line); border-radius: var(--radius-card); padding: var(--pad-ds-total);
 }
 .ds-total h4 { display: flex; font-size: var(--size-body); font-weight: var(--weight-bold); }
 .ds-total h4 .push { font-weight: var(--weight-semi); font-size: var(--size-under); }
-.ds-sums { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--gap-sums); font-size: var(--size-under); }
-.ds-sums div { display: flex; justify-content: space-between; gap: var(--gap); }
-.ds-sums span { color: var(--grey-text); }
-.ds-sums b { font-weight: var(--weight-bold); }
-.ds-sums .zero b { color: var(--grey-text); font-weight: 400; }
+/* The W-Engine's line, and the main stats' under it. */
+.lo-line { display: flex; align-items: center; gap: var(--gap-lo-line); min-height: var(--change-row-height); font-size: var(--size-under); }
+.lo-line > b { font-size: var(--size-body); white-space: nowrap; }
+.lo-line .ch-row { gap: var(--gap); }
+.lo-line .ch-row .ch-label { white-space: nowrap; }
+.lo-line > .ch-note { white-space: nowrap; }
+.lo-mains { align-items: flex-start; gap: var(--gap-question); padding-bottom: var(--gap); margin-bottom: 2px; border-bottom: 1px solid var(--line); }
+.lo-mains > b, .lo-main > span { line-height: var(--stat-height); }
+.lo-main { display: flex; flex: 1 1 0; gap: var(--gap-stat); min-width: 0; color: var(--grey-text); white-space: nowrap; }
+.lo-main > .ds-line { flex: 1 1 0; min-width: 0; }
+.lo-main select.select { min-width: 0; font-weight: var(--weight-semi); }
+.lo-bar { height: 4px; border-radius: var(--radius-small); background: var(--track); overflow: hidden; }
+.lo-bar i { display: block; height: 100%; background: var(--fill); }
+.lo-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--gap-lo-grid); font-size: var(--size-under); }
+.lo-roll { display: flex; align-items: center; gap: var(--gap); }
+.lo-roll > span:first-child { flex: 1; min-width: 0; white-space: nowrap; }
+.lo-roll em { font-style: normal; font-weight: var(--weight-semi); text-align: right; }
+.lo-roll small { width: var(--lo-limit); font-size: var(--size-note); color: var(--grey-text); white-space: nowrap; }
+.lo-roll small.lo-low { color: var(--text); font-weight: var(--weight-semi); }
+.lo-over, .lo-roll small.lo-over, .ds-total h4 .push.lo-over { color: var(--over); font-weight: var(--weight-semi); }
+.lo-foot { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gap-lo-foot); min-height: var(--change-row-height); }
+.lo-foot > .lo-over { font-size: var(--size-note); }
+.lo-pick { display: inline-flex; gap: var(--gap-small); align-items: center; font-size: var(--size-under); white-space: nowrap; }
+.lo-pick select.select { height: var(--stat-height); font-size: var(--size-stat); }
+.lo-sheet { flex: 1; }
+.lo-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--gap-lo-stats); font-size: var(--size-under); }
+.lo-stats div { display: flex; justify-content: space-between; gap: var(--gap); white-space: nowrap; }
+.lo-stats span { color: var(--grey-text); }
+.lo-stats b { font-weight: var(--weight-bold); }
+/* One that another stat adds to says how much on hover. */
+.lo-stats .more { cursor: help; }
+.lo-stats .more b { text-decoration: underline dotted; text-underline-offset: 2px; }
+.lo-heading { display: flex; align-items: center; justify-content: space-between; padding: 4px 2px 0; }
+.lo-heading .ch-link { align-self: center; }
+.ds-board { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap-change); align-items: start; }
+@media (max-width: 960px) {
+  .ds-board { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.ds-disc { min-width: 0; display: flex; flex-direction: column; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-card); }
+.ds-disc:hover { border-color: color-mix(in srgb, var(--grey-text) 45%, var(--line)); }
+/* A disc's head: the whole line opens it. */
+.lo-fold { display: flex; align-items: center; gap: var(--gap-small); padding: var(--pad-lo-fold); text-align: left; width: 100%; min-width: 0; }
+.lo-fold > b { font-weight: var(--weight-bold); white-space: nowrap; }
+.lo-fold small { flex: 1; font-size: var(--size-ds-set); color: var(--grey-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.lo-fold .tag.mini { margin-left: 0; white-space: nowrap; }
+.lo-is { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: var(--weight-semi); font-size: var(--size-small); white-space: nowrap; }
+.lo-fold .arr { font-size: var(--size-dialog); width: 12px; }
+.lo-disc.open .arr { transform: rotate(90deg); }
+.lo-sum {
+  display: flex; flex-wrap: wrap; gap: var(--gap-rolls); align-content: flex-start; min-height: var(--lo-sum-height);
+  padding: var(--pad-lo-sum); font-size: var(--size-note); color: var(--grey-text);
+}
+.lo-sum b { color: var(--text); font-weight: var(--weight-semi); }
+.lo-disc .ds-line { padding: 2px var(--pad-lo-in); }
+.ds-disc .ch-step button { width: var(--step-button-card); }
+.ds-acts { display: flex; gap: var(--gap-tight); }
+.ds-acts .btn { height: var(--button-height-card); padding: var(--pad-button-card); font-size: var(--size-ds-set); }
+.lo-acts { justify-content: flex-end; margin: 4px 0 9px; padding: 0 var(--pad-lo-in); }
+/* The W-Engine box's chips, under its heading. */
+.lo-chips { display: flex; gap: var(--gap-stat); align-items: center; }
+.lo-chips .ch-note { margin-left: var(--gap); }
 /* Shiyu Defense / Deadly Assault: the left panel, and on the right a card for each rotation, whose row
    opens it. Both sides scroll on their own. */
 .da-panel {
@@ -722,6 +778,7 @@ img.pic.fit { background: transparent; }
 .da-title small { font-size: var(--size-da-when); font-weight: 400; color: var(--grey-text); margin: 0 5px 0 4px; }
 .da-when { font-size: var(--size-da-when); color: var(--grey-text); white-space: nowrap; }
 .da-used { font-size: var(--size-da-when); font-weight: var(--weight-bold); }
+.da-absent { font-size: var(--size-da-when); font-weight: var(--weight-bold); color: var(--grey-text); }
 .da-pill { display: inline-block; font-size: var(--size-tag); font-weight: var(--weight-bold); border-radius: var(--radius-pill); padding: var(--pad-da-pill); }
 .da-pill.live, .da-pill.latest { background: var(--fill); color: var(--on-fill); text-shadow: var(--on-fill-shadow); }
 .da-pill.testing, .da-pill.soon { box-shadow: inset 0 0 0 1px var(--grey-text); }

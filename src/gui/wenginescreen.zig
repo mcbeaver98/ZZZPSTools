@@ -6,6 +6,7 @@
 const std = @import("std");
 const ctl = @import("../ctl.zig");
 const gameinfo = @import("../gameinfo.zig");
+const items_mod = @import("../items.zig");
 const names_mod = @import("../names.zig");
 const battlecard = @import("battlecard.zig");
 const changeparts = @import("changeparts.zig");
@@ -98,9 +99,14 @@ pub fn view(look: worker.Look, args: std.json.Value) anyerror![]const u8 {
 }
 
 /// Every W-Engine the build lists, each ID once, lowest first.
-fn gridIds(a: std.mem.Allocator, build: changeparts.Build) ![]const u32 {
+pub fn gridIds(a: std.mem.Allocator, build: changeparts.Build) ![]const u32 {
+    return idsIn(a, build.tables);
+}
+
+/// The W-Engines the server's `tables` have, lowest ID first.
+pub fn idsIn(a: std.mem.Allocator, tables: items_mod.Lists) ![]const u32 {
     var out: std.ArrayList(u32) = .empty;
-    for (build.tables.w_engines) |item| {
+    for (tables.w_engines) |item| {
         if (std.mem.indexOfScalar(u32, out.items, item.id) == null) try out.append(a, item.id);
     }
     std.mem.sort(u32, out.items, {}, std.sort.asc(u32));

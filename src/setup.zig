@@ -30,6 +30,7 @@ const system_mod = @import("system.zig");
 const toolchain = @import("toolchain.zig");
 const unlock = @import("unlock.zig");
 const voiceimport = @import("voiceimport.zig");
+const heldvoices = @import("heldvoices.zig");
 const words = @import("words.zig");
 const events_mod = @import("events.zig");
 const Events = events_mod.Events;
@@ -65,7 +66,7 @@ pub fn run(ctx: Context) !void {
     var root = try std.Io.Dir.cwd().openDir(io, ctx.layout.root, .{ .iterate = true });
     defer root.close(io);
     var current = try state_mod.load(ctx.allocator, io, root);
-    try servers.takeLock(lockContext(ctx, current), root, .setup);
+    try servers.takeLockFor(lockContext(ctx, current), root, &current, .setup);
     defer lock.release(ctx.allocator, io, root, ctx.program.pid);
     // The beta's own audio back, and no second names for an update to meet (live-audio spec 3.6, 3.7).
     try livesetup.settle(ctx.allocator, io, ctx.events, ctx.system, current);
@@ -81,14 +82,14 @@ pub fn run(ctx: Context) !void {
         _ = try python.find(ctx.allocator, io, ctx.system, ctx.runner, ctx.layout.root) orelse return python.refuseMissing(ctx.events, source);
     }
     var pick = try pickVersion(ctx, commit_ctx, listing, source);
-    var folder = try pickGame(ctx, current, pick.entry);
+    var folder = try pickGame(ctx, root, &current, pick.entry);
     const update = while (true) {
         switch (try checkClient(ctx, commit_ctx, listing, folder, pick.entry, pick.from)) {
             .ready => |ready| {
                 if (ready.entry) |entry| pick = .{ .entry = entry, .from = .commit };
                 break ready.files;
             },
-            .other_folder => folder = try pickGame(ctx, current, pick.entry),
+            .other_folder => folder = try pickGame(ctx, root, &current, pick.entry),
             .other_pick => {
                 const entry = pick.entry;
                 pick = switch (pick.from) {
@@ -98,7 +99,7 @@ pub fn run(ctx: Context) !void {
                     },
                     .version => try pickVersion(ctx, commit_ctx, listing, entry.source),
                 };
-                if (!try isGameFolder(ctx, folder, pick.entry)) folder = try pickGame(ctx, current, pick.entry);
+                if (!try isGameFolder(ctx, folder, pick.entry)) folder = try pickGame(ctx, root, &current, pick.entry);
             },
         }
     };
@@ -106,8 +107,13 @@ pub fn run(ctx: Context) !void {
     // Asked with the other questions, before the builds; copied after them (live-audio spec 3.1).
     ctx.events.hint(.{ .step = .extras });
     const live = try livesetup.ask(ctx, current, .{ .folder = folder, .exe_name = selection.exe_name }, selection.source, true);
-    // Battle-stats only: the other server writes no battle files for the logger to match.
-    const logger_wanted: loggersetup.Wanted = if (sourcetable.of(selection.source).logger.keepsPlayerDll()) try loggersetup.ask(loggerContext(ctx), current, folder, selection.client_version) else .nothing;
+    // Battle-stats asks about the player's own logger. Kaysanrooms' is part of its patch, so only
+    // Node.js is asked about. Upstream writes no battle files for a logger to match.
+    const logger_wanted: loggersetup.Wanted = switch (sourcetable.of(selection.source).logger) {
+        .player_dll => try loggersetup.ask(loggerContext(ctx), current, folder, selection.client_version, selection.source),
+        .bundled => .{ .keep = try loggersetup.askNode(loggerContext(ctx), folder, selection.source) },
+        .none => .nothing,
+    };
     ctx.events.hint(.{ .step = .install });
     // Upstream never uses it (gui-design spec 10): `finish` puts the normal thaumiel.dll in, so the
     // logger's copy is made sure of first, before anything changes.
@@ -127,21 +133,28 @@ pub fn run(ctx: Context) !void {
         kept.on = false;
     };
     const folder_before: ?[]const u8 = if (current.active) |active| active.folder else null;
+    const server_before: ?catalog.Source = if (current.active) |active| active.selection.source else null;
     // The question above has already settled what happens to a logger that's gone.
     _ = try finish(ctx, root, &current, selection, built, folder, pick.from == .commit and !catalog.isNewest(listing.heads, selection));
+    // At once: a Stop can end any step after this one, and without the mark this leaves, the next
+    // Play on Kaysanrooms lets go of the voices that the other server's session deleted.
+    try heldvoices.leave(ctx, server_before, current);
     if (logger_out) loggersetup.sayUpstream(loggerContext(ctx));
-    if (livesetup.importsVoices(current)) {
-        // Kaysanrooms gets the live game's voice files instead of live audio's swap: the beta's own
-        // audio is already back (`settle`), and live audio stays off.
-        try voiceimport.offer(ctx, root, &current, current.game.?, true);
-    } else if (live) |wanted| try livesetup.turnOn(ctx, root, &current, current.game.?, wanted);
-    try loggersetup.apply(loggerContext(ctx), root, &current, .{
+    if (live) |wanted| try livesetup.turnOn(ctx, root, &current, current.game.?, wanted);
+    const node_wanted = try loggersetup.apply(loggerContext(ctx), root, &current, .{
         .game = current.game.?,
         .game_version = selection.client_version,
         .patch_dir = try ctx.layout.path(ctx.allocator, &.{ "builds", built.folder, "patch" }),
     }, logger_wanted);
     try namesCheck(ctx);
     try offerNewCharacters(ctx, folder_before, built.folder, selection);
+    // Only now: a Stop at the download ends setup, and the next one has the same build, so it
+    // wouldn't ask about the new characters again. It does ask about Node.js again.
+    _ = try loggersetup.getNode(loggerContext(ctx), folder, selection.source, node_wanted);
+    // Kaysanrooms gets the live game's voice files instead of live audio's swap: the beta's own
+    // audio is already back (`settle`), and live audio stays off. Last, because it can copy for
+    // minutes: stopping it costs nothing else, and every setup offers it again.
+    if (livesetup.importsVoices(current)) try voiceimport.offer(ctx, root, &current, current.game.?, .setup);
     ctx.events.say(.success, "Setup complete. Run `ZZZPSTools run`.", .{});
 }
 
@@ -185,7 +198,7 @@ pub fn stepsContext(ctx: Context) steps.Context {
 
 /// What the combat logger's questions and swaps need.
 pub fn loggerContext(ctx: Context) loggersetup.Context {
-    return .{ .allocator = ctx.allocator, .io = ctx.io, .layout = ctx.layout, .events = ctx.events, .system = ctx.system };
+    return .{ .allocator = ctx.allocator, .io = ctx.io, .layout = ctx.layout, .net = ctx.net, .events = ctx.events, .system = ctx.system };
 }
 
 /// What `servers.takeLock` needs, for any command that changes the install.
@@ -459,24 +472,58 @@ fn pickVersion(ctx: Context, commit_ctx: commits.Context, listing: catalog.Listi
     return .{ .entry = try older.pick(commit_ctx, listing, source, null), .from = .commit };
 }
 
-/// The game folder to use: the current one, another one, or a full client unpacked now.
-fn pickGame(ctx: Context, current: state_mod.State, selection: catalog.Entry) ![]const u8 {
+/// The game folder to use: one that was being unpacked, the current one, another one, or a full client
+/// unpacked now.
+fn pickGame(ctx: Context, root: std.Io.Dir, current: *state_mod.State, selection: catalog.Entry) ![]const u8 {
     ctx.events.hint(.{ .step = .game });
-    var choices: std.ArrayList([]const u8) = .empty;
-    if (current.game) |known| try choices.append(ctx.allocator, try std.fmt.allocPrint(ctx.allocator, "Keep the current game folder ({s})", .{known.folder}));
-    try choices.append(ctx.allocator, "A game folder I already have");
-    try choices.append(ctx.allocator, "A full-client archive (.zip or .tar.zst) to unpack");
-    const offset: usize = if (current.game != null) 0 else 1;
+    const Choice = enum { carry_on, keep, have, unpack };
     while (true) {
-        const picked = try ctx.events.prompter.choose("Game", choices.items, 0) + offset;
-        const folder = switch (picked) {
-            0 => current.game.?.folder,
-            1 => try askPath(ctx, "Game folder (type it, or drag it here)", folder_hint),
-            else => try unpackClient(ctx) orelse continue,
+        var labels: std.ArrayList([]const u8) = .empty;
+        var means: std.ArrayList(Choice) = .empty;
+        const left = try halfUnpacked(ctx, root, current);
+        if (left) |stopped| {
+            try labels.append(ctx.allocator, try std.fmt.allocPrint(ctx.allocator, "Carry on unpacking {s} into {s}", .{ std.fs.path.basename(stopped.archive), current.unpacking.? }));
+            try means.append(ctx.allocator, .carry_on);
+        }
+        if (current.game) |known| {
+            try labels.append(ctx.allocator, try std.fmt.allocPrint(ctx.allocator, "Keep the current game folder ({s})", .{known.folder}));
+            try means.append(ctx.allocator, .keep);
+        }
+        try labels.append(ctx.allocator, "A game folder I already have");
+        try means.append(ctx.allocator, .have);
+        try labels.append(ctx.allocator, "A full-client archive (.zip or .tar.zst) to unpack");
+        try means.append(ctx.allocator, .unpack);
+
+        const choice = means.items[try ctx.events.prompter.choose("Game", labels.items, 0)];
+        const picked: Unpacked = switch (choice) {
+            .carry_on => .{ .folder = try unpackFreeing(ctx, root, current, selection, left.?.archive, current.unpacking.?) orelse continue },
+            .keep => .{ .folder = current.game.?.folder },
+            .have => .{ .folder = try askPath(ctx, "Game folder (type it, or drag it here)", folder_hint) },
+            .unpack => try unpackClient(ctx, root, current, selection) orelse continue,
         };
-        if (try isGameFolder(ctx, folder, selection)) return folder;
+        if (try isGameFolder(ctx, picked.folder, selection)) {
+            if (picked.then_delete) |archive| sayDeleted(ctx, archive, if (std.Io.Dir.cwd().deleteFile(ctx.io, archive)) |_| null else |err| err);
+            // A later step can still refuse this version, and the archive may be gone by then.
+            if (choice == .carry_on or choice == .unpack) ctx.events.say(.info, "The game is unpacked in {s}. If Setup stops before it's done, pick that folder next time, with \"A game folder I already have\".", .{picked.folder});
+            return picked.folder;
+        }
         if (try ctx.events.prompter.choose("What now?", &.{ "Pick another game folder", "Cancel setup" }, 0) != 0) return error.Aborted;
     }
+}
+
+/// What's left of unpacking into `state.unpacking`, or null. When the folder is there and nothing is
+/// left, that's forgotten. A folder that isn't there, on a drive that's unplugged say, may come back.
+fn halfUnpacked(ctx: Context, root: std.Io.Dir, current: *state_mod.State) !?zift.UnpackStopped {
+    const folder = current.unpacking orelse return null;
+    if (zift.unpackStopped(ctx.allocator, ctx.io, folder) catch |err| {
+        if (err == error.OutOfMemory or err == error.Canceled) return err;
+        return null;
+    }) |left| return left;
+    var there = std.Io.Dir.cwd().openDir(ctx.io, folder, .{}) catch return null;
+    there.close(ctx.io);
+    current.unpacking = null;
+    try state_mod.save(ctx.io, root, current.*);
+    return null;
 }
 
 /// A folder question.
@@ -495,22 +542,124 @@ pub fn askPath(ctx: Context, label: []const u8, hint: zift.PathHint) ![]const u8
     return layout_mod.cleanPath(ctx.allocator, ctx.io, try ctx.events.prompter.path(label, null, hint));
 }
 
-/// Unpacks a full client and returns its folder, or null when Zift explained a problem.
-fn unpackClient(ctx: Context) !?[]const u8 {
+/// A game folder, and the archive to delete once the folder turned out to hold a game.
+const Unpacked = struct { folder: []const u8, then_delete: ?[]const u8 = null };
+
+/// Unpacks a full client, or returns null when that didn't work out, which was explained. On yes, the
+/// archive is used up on the way where that's possible (`zift.lookFreeing`), and otherwise deleted by
+/// `pickGame`. A folder that's half unpacked already is carried on in.
+fn unpackClient(ctx: Context, root: std.Io.Dir, current: *state_mod.State, selection: catalog.Entry) !?Unpacked {
     const archive = try askPath(ctx, "Full-client archive (type it, or drag it here)", archive_hint);
     const folder = try askPath(ctx, "Empty or new folder to unpack it into", folder_hint);
+    const seen = try zift.lookFreeing(ctx.allocator, ctx.io, archive, folder);
+    if (zift.unpackStopped(ctx.allocator, ctx.io, folder) catch null) |left| {
+        // Only a whole archive is asked about: the part-used one is good for nothing else.
+        if (seen == .can or seen == .cant) {
+            ctx.events.say(.info, "{s} holds part of a game already ({d} of {d} files). Carrying on there uses this archive up, and it can't be brought back.", .{ folder, left.done, left.files });
+            if (!try ctx.events.prompter.yesNo("Delete the archive while unpacking?", false)) return null;
+        }
+        return .{ .folder = try unpackFreeing(ctx, root, current, selection, archive, folder) orelse return null };
+    }
+    const delete = ask: switch (seen) {
+        .can => |space| {
+            try sayFreeing(ctx, archive, space);
+            if (try ctx.events.prompter.yesNo("Delete the archive while unpacking?", false))
+                return .{ .folder = try unpackFreeing(ctx, root, current, selection, archive, folder) orelse return null };
+            break :ask false;
+        },
+        .cant => break :ask try ctx.events.prompter.yesNo("Delete the archive once the game is unpacked?", false),
+        .busy => {
+            ctx.events.say(.info, "Another program has the archive open, so it can't be deleted now. If you want it deleted, close that program (a download or a copy, for example), then pick the archive again.", .{});
+            if (!try ctx.events.prompter.yesNo("Unpack it and keep the archive?", true)) return null;
+            break :ask false;
+        },
+        .part_used => {
+            ctx.events.say(.failure, "Part of {s} is used up already, because it was being unpacked into another folder.", .{archive});
+            ctx.events.say(.info, "Don't delete it: the rest of that game is in it. Pick \"Carry on unpacking\", or give the same folder as before.", .{});
+            return null;
+        },
+        // Unpacking says what's wrong with it.
+        .unreadable => break :ask false,
+    };
     // Files are about to appear in the player's folder, so a stop from here on isn't "nothing installed".
     ctx.events.hint(.changing);
     zift.extractArchive(ctx.allocator, ctx.io, .{ .archive_path = archive, .destination = folder, .out = ctx.events.zift_out }) catch |err| switch (err) {
         error.Reported => return null,
         else => |e| return e,
     };
+    return .{ .folder = folder, .then_delete = if (delete) archive else null };
+}
+
+fn sayFreeing(ctx: Context, archive: []const u8, space: zift.FreeingSpace) !void {
+    var needed: [32]u8 = undefined;
+    var unpacked: [32]u8 = undefined;
+    var has: [32]u8 = undefined;
+    // The archive's drive is the folder's too, and the folder may not be there yet.
+    const free = ctx.free_space(ctx.io, std.fs.path.dirname(archive) orelse ".") catch null;
+    const room = if (free) |bytes| try std.fmt.allocPrint(ctx.allocator, "; {s} has {s}", .{ std.fs.path.diskDesignator(archive), words.size(&has, bytes) }) else "";
+    ctx.events.say(.info, "The archive's space can be freed while the game comes out. That needs about {s} free instead of {s}{s}. The archive is used up on the way and can't be brought back.", .{ words.size(&needed, space.needed), words.size(&unpacked, space.unpacked), room });
+}
+
+fn sayDeleted(ctx: Context, archive: []const u8, trouble: ?anyerror) void {
+    const err = trouble orelse return ctx.events.say(.success, "The archive is deleted.", .{});
+    ctx.events.note("Deleting the archive: {s}", .{@errorName(err)});
+    ctx.events.say(.warning, "The archive couldn't be deleted. The game doesn't need it, so you can delete it yourself: {s}", .{archive});
+}
+
+/// Unpacks `archive` into `folder` and uses it up, or carries on with that. Null when it didn't start,
+/// which was explained. While it isn't done, `state.unpacking` keeps the folder; one it kept before is
+/// kept again after that.
+fn unpackFreeing(ctx: Context, root: std.Io.Dir, current: *state_mod.State, selection: catalog.Entry, archive: []const u8, folder: []const u8) !?[]const u8 {
+    const before: ?[]const u8 = if (current.unpacking) |kept| (if (std.ascii.eqlIgnoreCase(kept, folder)) null else kept) else null;
+    const fresh = (zift.unpackStopped(ctx.allocator, ctx.io, folder) catch null) == null;
+    current.unpacking = folder;
+    try state_mod.save(ctx.io, root, current.*);
+    ctx.events.hint(.changing);
+    const result = zift.extractFreeing(ctx.allocator, ctx.io, .{
+        .archive_path = archive,
+        .destination = folder,
+        // The client this version needs, before its archive is used up. What's begun is finished.
+        .needs_one_of = if (fresh) &.{selection.exe_name} else &.{},
+        .out = ctx.events.zift_out,
+        .free_space = ctx.free_space,
+    }) catch |err| {
+        switch (err) {
+            error.OutOfMemory => return err,
+            error.ArchiveMissing => ctx.events.say(.failure, "The archive isn't there any more: {s}", .{archive}),
+            error.DifferentArchive => ctx.events.say(.failure, "{s} isn't the archive this folder was being unpacked from.", .{archive}),
+            else => {
+                const left = (zift.unpackStopped(ctx.allocator, ctx.io, folder) catch null) orelse {
+                    current.unpacking = before;
+                    try state_mod.save(ctx.io, root, current.*);
+                    return if (err == error.Reported) null else err;
+                };
+                if (left.done == 0)
+                    ctx.events.say(.warning, "Unpacking stopped. None of the archive is used up yet. Run `ZZZPSTools setup` again to carry on.", .{})
+                else if (left.done == left.files)
+                    ctx.events.say(.warning, "Unpacking stopped at the very end: all {d} files are out. Run `ZZZPSTools setup` again to finish.", .{left.files})
+                else
+                    ctx.events.say(.warning, "Unpacking stopped: {d} of {d} files are out. Part of the archive is used up, so don't delete either. Run `ZZZPSTools setup` again to carry on.", .{ left.done, left.files });
+                return err;
+            },
+        }
+        ctx.events.say(.info, "Put the right one back, then carry on. Without it, delete the folder and download the game again.", .{});
+        return error.Reported;
+    };
+    current.unpacking = before;
+    try state_mod.save(ctx.io, root, current.*);
+    sayDeleted(ctx, archive, result.delete_error);
     return folder;
 }
 
 /// Whether `folder` holds the client `selection` needs: Zenless Zone Zero, and the same
 /// client (CN Beta or global), since no `.ziff` turns one into the other.
 fn isGameFolder(ctx: Context, folder: []const u8, selection: catalog.Entry) !bool {
+    game.refuseHalfUnpacked(ctx.io, ctx.events, folder) catch |err| switch (err) {
+        error.Reported => return false,
+        error.OutOfMemory, error.Canceled => return err,
+        // The look below explains a folder that can't be opened.
+        else => {},
+    };
     const identity = zift.detectIdentity(ctx.allocator, ctx.io, folder) catch |err| {
         if (err == error.OutOfMemory) return err;
         ctx.events.say(.failure, "Can't open the game folder {s}.", .{folder});
@@ -1537,18 +1686,38 @@ fn needUpdate(ctx: Context, likely: []const []const u8, from: []const u8, to: []
     return error.Reported;
 }
 
-/// Copies `data/Persistent` to `backups/Persistent-<date>/`, when there is one.
+/// Copies `data/Persistent` to `backups/Persistent-<date>/`, when there is one. Saves that haven't
+/// changed since the newest backup aren't copied again: tries that fail one after another would
+/// otherwise push the older, different backups out.
 pub fn backupSaves(ctx: Context, root: std.Io.Dir) !void {
     var data = root.openDir(ctx.io, "data", .{}) catch |err| switch (err) {
         error.FileNotFound => return,
         else => |e| return e,
     };
     defer data.close(ctx.io);
-    var backups = try root.createDirPathOpen(ctx.io, "backups", .{});
+    var backups = try root.createDirPathOpen(ctx.io, "backups", .{ .open_options = .{ .iterate = true } });
     defer backups.close(ctx.io);
+    if (try players.currentBackup(ctx.allocator, ctx.io, data, backups)) |name|
+        return ctx.events.say(.info, "The saves are in backups\\{s} already, and haven't changed since.", .{name});
     var buffer: [19]u8 = undefined;
     if (try players.backupPersistent(ctx.allocator, ctx.io, data, backups, players.stamp(&buffer, ctx.now))) |name|
         ctx.events.say(.info, "Saves backed up to backups\\{s}.", .{name});
+}
+
+/// `backupSaves`, then keeps only `players.kept_backups` backups (`players.pruneBackups` says which
+/// go first): what `update` and `rollback` do before they change the build.
+pub fn backupSavesAndTidy(ctx: Context, root: std.Io.Dir) !void {
+    try backupSaves(ctx, root);
+    var backups = root.openDir(ctx.io, "backups", .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => |e| return e,
+    };
+    defer backups.close(ctx.io);
+    // Like setup's tidying up: one that fails only warns.
+    _ = players.pruneBackups(ctx.allocator, ctx.io, backups, players.kept_backups) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        ctx.events.say(.warning, "Couldn't remove all the old save backups in backups\\, so more than {d} are kept for now. You can delete the oldest Persistent-<date> folders yourself.", .{players.kept_backups});
+    };
 }
 
 /// Whether getting `selection` ready downloads or builds anything: always when its build isn't
@@ -2449,9 +2618,13 @@ test "a full-client archive is unpacked and used" {
     });
     const unpacked = try world.at("Games");
 
-    var recorder: Recorder = .init(allocator, &.{ .{ .choose = 0 }, .{ .choose = 0 }, .{ .choose = 1 }, .{ .text = archive }, .{ .text = unpacked }, .{ .yes_no = false }, .{ .yes_no = false } });
+    // No to deleting the archive, then the two questions about extras.
+    var recorder: Recorder = .init(allocator, &.{ .{ .choose = 0 }, .{ .choose = 0 }, .{ .choose = 1 }, .{ .text = archive }, .{ .text = unpacked }, .{ .yes_no = false }, .{ .yes_no = false }, .{ .yes_no = false } });
     try world.setup(&recorder);
     try std.testing.expect(recorder.finished());
+    try std.testing.expect(world.exists("client.zip"));
+    try std.testing.expect(!recorder.saw("The archive is deleted."));
+    try std.testing.expect(recorder.saw(try std.fmt.allocPrint(allocator, "info: The game is unpacked in {s}. If Setup stops before it's done, pick that folder next time, with \"A game folder I already have\".\n", .{try layout_mod.cleanPath(allocator, io, unpacked)})));
     try std.testing.expect(recorder.asked("Full-client archive (type it, or drag it here) []\n  = file .zip .tar.zst\n"));
     try std.testing.expect(recorder.asked("Empty or new folder to unpack it into []\n  = folder\n"));
     try std.testing.expect(world.exists("Games/ZenlessZoneZeroBeta.exe"));
@@ -4168,6 +4341,386 @@ test "setup warns when Node.js is missing" {
     try std.testing.expect((try world.state()).combat_logger);
 }
 
+const node_question = "The combat logger needs Node.js to make its files, and it isn't on this PC. Download Node.js 26.15.1 (about 40 MB) from nodejs.org into the game's Combat Logs folder?";
+const node_warning = "warning: The combat logger needs Node.js";
+
+/// A world whose PC has no Node.js and can download it, with a pretend game folder `game` and a
+/// logger file that fits it.
+const NodeWorld = struct {
+    world: *World,
+    game_path: []const u8,
+    file: []const u8,
+
+    fn init(allocator: std.mem.Allocator) !NodeWorld {
+        const world = try World.init(allocator);
+        world.system.no_node = true;
+        world.fake.record_urls = true;
+        try testing.addNode(allocator, std.testing.io, &world.fake, try world.at("scratch"), &testing.node_files);
+        const game_path = try world.at("game");
+        try testing.writeGame(allocator, std.testing.io, game_path, "CNBetaWin3.3.4");
+        return .{ .world = world, .game_path = game_path, .file = try loggerFile(world, "good.dll", "CNBetaWin3.3.4", "a") };
+    }
+
+    /// Setup from nothing, with the logger from `file` and `answer` to the Node.js question.
+    fn install(self: NodeWorld, recorder_answer: bool) !Recorder {
+        const answers = try self.world.allocator.dupe(zift.ScriptedPrompter.Answer, &(untilLogger(self.game_path) ++ [_]zift.ScriptedPrompter.Answer{ .{ .yes_no = true }, .{ .text = self.file }, .{ .yes_no = recorder_answer } }));
+        var recorder: Recorder = .init(self.world.allocator, answers);
+        try self.world.setup(&recorder);
+        return recorder;
+    }
+};
+
+/// How many requests went to nodejs.org, and how many of them were for a zip.
+fn nodeRequests(world: *World) struct { all: usize, zips: usize } {
+    var all: usize = 0;
+    var zips: usize = 0;
+    for (world.fake.urls.items) |url| {
+        if (!std.mem.startsWith(u8, url, "https://nodejs.org/")) continue;
+        all += 1;
+        if (std.mem.endsWith(u8, url, ".zip")) zips += 1;
+    }
+    return .{ .all = all, .zips = zips };
+}
+
+test "setup offers Node.js for a logger, and downloads it once the logger is in" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setting = try NodeWorld.init(arena.allocator());
+    const world = setting.world;
+    defer world.deinit();
+    var recorder = try setting.install(true);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.asked(node_question ++ " [yes]"));
+    const said = recorder.log.written();
+    const patch = try whereSaid(said, "info: Installing the patch into the game folder...");
+    const installed = try whereSaid(said, "info: The combat logger is installed.");
+    const download = try whereSaid(said, "info: Downloading Node.js 26.15.1 (about 40 MB)...");
+    const in = try whereSaid(said, "info: Node.js 26.15.1 is in the game's Combat Logs folder now, so the combat logger can make its files.");
+    try std.testing.expect(patch < installed and installed < download and download < in);
+    try std.testing.expect(world.exists("game/Combat Logs/.tools/node/node.exe"));
+    try std.testing.expect(world.exists("game/Combat Logs/.tools/node/LICENSE"));
+    try std.testing.expect(world.exists("ZZZPSTools/toolchain/node/v26.15.1/node.exe"));
+    try std.testing.expect(!recorder.saw(node_warning));
+    try std.testing.expect(!recorder.hinted("cancel_is_no"));
+}
+
+test "a No to Node.js leaves the logger in, with one warning and no download" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setting = try NodeWorld.init(arena.allocator());
+    const world = setting.world;
+    defer world.deinit();
+    var recorder = try setting.install(false);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expectEqual(@as(usize, 0), nodeRequests(world).zips);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, recorder.log.written(), node_warning));
+    try std.testing.expect(recorder.saw("info: Until then, battle files also stay loose in data\\logs, so the logger can catch up later."));
+    try std.testing.expect((try world.state()).combat_logger);
+    try std.testing.expect(!world.exists("game/Combat Logs/.tools/node"));
+}
+
+test "nodejs.org out of reach: nothing is asked, and setup still finishes with the logger" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const setting = try NodeWorld.init(allocator);
+    const world = setting.world;
+    defer world.deinit();
+    try world.fake.failWith("https://nodejs.org/", .{ .status = 403 }, 9);
+    var recorder: Recorder = .init(allocator, &(untilLogger(setting.game_path) ++ [_]zift.ScriptedPrompter.Answer{ .{ .yes_no = true }, .{ .text = setting.file } }));
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(!recorder.asked("Download Node.js"));
+    const said = recorder.log.written();
+    const failed = try whereSaid(said, "warning: Node.js couldn't be downloaded.\n");
+    const why = std.mem.indexOfPos(u8, said, failed + "warning: Node.js couldn't be downloaded.\n".len, "warning: ").?;
+    const needs = try whereSaid(said, node_warning);
+    try std.testing.expect(why < needs);
+    try std.testing.expect(std.mem.indexOf(u8, said[why..needs], "nodejs.org") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, node_warning));
+    try std.testing.expect(recorder.saw("Setup complete."));
+    try std.testing.expect((try world.state()).combat_logger);
+}
+
+test "a Node.js download that's refused before it starts still has its line first" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setting = try NodeWorld.init(arena.allocator());
+    const world = setting.world;
+    defer world.deinit();
+    try world.fake.failWith("https://nodejs.org/dist/v26.15.1/SHASUMS256.txt", .{ .status = 403 }, 9);
+    var recorder = try setting.install(true);
+    try std.testing.expect(recorder.finished());
+    const said = recorder.log.written();
+    try std.testing.expect(try whereSaid(said, "info: Downloading Node.js 26.15.1 (about 40 MB)...") < try whereSaid(said, "warning: Node.js couldn't be downloaded."));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, node_warning));
+    try std.testing.expectEqual(@as(usize, 0), nodeRequests(world).zips);
+    try std.testing.expect(recorder.saw("Setup complete."));
+}
+
+test "a damaged Node.js download is said, and setup still finishes with the logger" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setting = try NodeWorld.init(arena.allocator());
+    const world = setting.world;
+    defer world.deinit();
+    try world.fake.put("https://nodejs.org/dist/v26.15.1/node-v26.15.1-win-x64.zip", "not the zip");
+    var recorder = try setting.install(true);
+    try std.testing.expect(recorder.finished());
+    const said = recorder.log.written();
+    try std.testing.expect(try whereSaid(said, "warning: Node.js couldn't be downloaded.") < try whereSaid(said, "A download arrived damaged."));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, node_warning));
+    try std.testing.expect(recorder.saw("Setup complete."));
+    try std.testing.expect((try world.state()).combat_logger);
+    try std.testing.expect(!world.exists("ZZZPSTools/toolchain/node/v26.15.1"));
+    try std.testing.expect(!world.exists("game/Combat Logs/.tools/node"));
+}
+
+test "node.exe removed by antivirus is said with the advice, and setup still finishes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const setting = try NodeWorld.init(allocator);
+    const world = setting.world;
+    defer world.deinit();
+    // A folder of its own: the zip that `NodeWorld` built is still in `scratch`.
+    try world.tmp.dir.createDirPath(std.testing.io, "without");
+    try testing.addNode(allocator, std.testing.io, &world.fake, try world.at("without"), testing.node_files[1..]);
+    var recorder = try setting.install(true);
+    try std.testing.expect(recorder.finished());
+    const said = recorder.log.written();
+    const gone = try whereSaid(said, "node.exe disappeared straight after it was put in place.");
+    const advice = try whereSaid(said, "Add exclusions for the ZZZPSTools folder");
+    const needs = try whereSaid(said, node_warning);
+    try std.testing.expect(gone < advice and advice < needs);
+    try std.testing.expect(recorder.saw("Setup complete."));
+}
+
+test "Node.js that can't be put in the game folder is said" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setting = try NodeWorld.init(arena.allocator());
+    const world = setting.world;
+    defer world.deinit();
+    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "game/Combat Logs", .data = "in the way" });
+    var recorder = try setting.install(true);
+    try std.testing.expect(recorder.finished());
+    // It was downloaded, so neither "it isn't on this PC" nor "Setup can download it" is true.
+    const said = recorder.log.written();
+    const not_put = try whereSaid(said, "warning: Node.js couldn't be put in the game's Combat Logs folder.");
+    try std.testing.expect(not_put < try whereSaid(said, "warning: The combat logger can't make its files until it's there. The next start tries again.\ninfo: Until then, battle files also stay loose in data\\logs, so the logger can catch up later.\n"));
+    try std.testing.expect(!recorder.saw(node_warning));
+    try std.testing.expect(!recorder.saw("is in the game's Combat Logs folder now"));
+    try std.testing.expect(recorder.saw("Setup complete."));
+}
+
+test "a kept Node.js goes in with no question and no request" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const setting = try NodeWorld.init(allocator);
+    const world = setting.world;
+    defer world.deinit();
+    try world.tmp.dir.createDirPath(io, "ZZZPSTools/toolchain/node/v26.15.1");
+    for ([_][]const u8{ "node.exe", "LICENSE" }) |name| {
+        try world.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "ZZZPSTools/toolchain/node/v26.15.1/{s}", .{name}), .data = "kept" });
+    }
+    var recorder: Recorder = .init(allocator, &(untilLogger(setting.game_path) ++ [_]zift.ScriptedPrompter.Answer{ .{ .yes_no = true }, .{ .text = setting.file } }));
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(!recorder.asked("Download Node.js"));
+    try std.testing.expectEqual(@as(usize, 0), nodeRequests(world).all);
+    try std.testing.expect(!recorder.saw("Looking up the newest Node.js"));
+    try std.testing.expect(!recorder.saw(node_warning));
+    try std.testing.expect(recorder.saw("info: Node.js 26.15.1 is in the game's Combat Logs folder now"));
+    try std.testing.expect(world.exists("game/Combat Logs/.tools/node/node.exe"));
+}
+
+test "Keep it offers Node.js too" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const setting = try NodeWorld.init(allocator);
+    const world = setting.world;
+    defer world.deinit();
+    var first = try setting.install(false);
+    try std.testing.expect(first.finished());
+    var recorder: Recorder = .init(allocator, &(againUntilLogger() ++ [_]zift.ScriptedPrompter.Answer{ .{ .choose = 0 }, .{ .yes_no = true } }));
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.asked(node_question ++ " [yes]"));
+    try std.testing.expect(recorder.saw("info: Node.js 26.15.1 is in the game's Combat Logs folder now"));
+    try std.testing.expect(world.exists("game/Combat Logs/.tools/node/node.exe"));
+}
+
+test "Turn it on offers Node.js when it's missing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const setting = try NodeWorld.init(allocator);
+    const world = setting.world;
+    defer world.deinit();
+    var first = try setting.install(false);
+    try std.testing.expect(first.finished());
+    var off: Recorder = .init(allocator, &(againUntilLogger() ++ [_]zift.ScriptedPrompter.Answer{.{ .choose = 2 }}));
+    try world.setup(&off);
+    try std.testing.expect(!(try world.state()).combat_logger);
+
+    var on: Recorder = .init(allocator, &(againUntilLogger() ++ [_]zift.ScriptedPrompter.Answer{ .{ .choose = 1 }, .{ .yes_no = true } }));
+    try world.setup(&on);
+    try std.testing.expect(on.finished());
+    try std.testing.expect(on.asked("Combat logger [Leave it off]"));
+    try std.testing.expect(on.asked(node_question ++ " [yes]"));
+    try std.testing.expect(world.exists("game/Combat Logs/.tools/node/node.exe"));
+}
+
+test "Keep it offers Node.js when the logger has to come back from the copy" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const setting = try NodeWorld.init(allocator);
+    const world = setting.world;
+    defer world.deinit();
+    var first = try setting.install(false);
+    try std.testing.expect(first.finished());
+    try world.tmp.dir.deleteFile(std.testing.io, "game/thaumiel.dll");
+
+    var recorder: Recorder = .init(allocator, &(againUntilLogger() ++ [_]zift.ScriptedPrompter.Answer{ .{ .choose = 0 }, .{ .yes_no = true } }));
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.saw("info: The combat logger is installed."));
+    try std.testing.expect(recorder.asked(node_question ++ " [yes]"));
+    try std.testing.expect(world.exists("game/Combat Logs/.tools/node/node.exe"));
+}
+
+test "Enter at the newer logger's file keeps a logger that's in place, and offers Node.js" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const setting = try NodeWorld.init(allocator);
+    const world = setting.world;
+    defer world.deinit();
+    var first = try setting.install(false);
+    try std.testing.expect(first.finished());
+
+    var recorder: Recorder = .init(allocator, &(againUntilLogger() ++ [_]zift.ScriptedPrompter.Answer{ .{ .choose = 1 }, .{ .text = "skip" }, .{ .yes_no = true } }));
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.asked(node_question ++ " [yes]"));
+    try std.testing.expect((try world.state()).combat_logger);
+    try std.testing.expect(world.exists("game/Combat Logs/.tools/node/node.exe"));
+}
+
+test "Enter at the newer logger's file asks nothing about Node.js when the logger isn't in place" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const setting = try NodeWorld.init(allocator);
+    const world = setting.world;
+    defer world.deinit();
+    var first = try setting.install(false);
+    try std.testing.expect(first.finished());
+    // Kept, but gone from the game folder, with the copy still there.
+    try world.tmp.dir.deleteFile(std.testing.io, "game/thaumiel.dll");
+
+    var recorder: Recorder = .init(allocator, &(againUntilLogger() ++ [_]zift.ScriptedPrompter.Answer{ .{ .choose = 1 }, .{ .text = "skip" } }));
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(!recorder.asked("Download Node.js"));
+}
+
+test "a Stop during the Node.js download stops setup, with the logger in and no warning" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const setting = try NodeWorld.init(allocator);
+    const world = setting.world;
+    defer world.deinit();
+    try world.fake.failWith("https://nodejs.org/dist/v26.15.1/SHASUMS256.txt", .{ .err = error.Interrupted }, 1);
+    var recorder: Recorder = .init(allocator, &(untilLogger(setting.game_path) ++ [_]zift.ScriptedPrompter.Answer{ .{ .yes_no = true }, .{ .text = setting.file }, .{ .yes_no = true } }));
+    try std.testing.expectError(error.Interrupted, world.setup(&recorder));
+    try std.testing.expect((try world.state()).combat_logger);
+    try std.testing.expect(!recorder.saw("Node.js couldn't"));
+    try std.testing.expect(!recorder.saw(node_warning));
+}
+
+test "a Stop while Node.js is looked up stops setup" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const setting = try NodeWorld.init(allocator);
+    const world = setting.world;
+    defer world.deinit();
+    try world.fake.failWith("https://nodejs.org/", .{ .err = error.Interrupted }, 1);
+    var recorder: Recorder = .init(allocator, &(untilLogger(setting.game_path) ++ [_]zift.ScriptedPrompter.Answer{ .{ .yes_no = true }, .{ .text = setting.file } }));
+    try std.testing.expectError(error.Interrupted, world.setup(&recorder));
+    const said = recorder.log.written();
+    const after = said[try whereSaid(said, "info: Looking up the newest Node.js for the combat logger...\n") + "info: Looking up the newest Node.js for the combat logger...\n".len ..];
+    try std.testing.expect(std.mem.indexOf(u8, after, "Node.js") == null);
+}
+
+test "Setup on Kaysanrooms offers Node.js for its own logger" {
+    const Case = struct { answers: []const zift.ScriptedPrompter.Answer, imports_voices: bool };
+    for ([_]Case{
+        .{ .answers = &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 } }, .imports_voices = true },
+        .{ .answers = &.{ .{ .choose = 2 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = false } }, .imports_voices = false },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const world = try kaysanWorld(allocator);
+        defer world.deinit();
+        _ = try kaysanAfterBattlestats(world);
+        world.system.no_node = true;
+        try testing.addNode(allocator, std.testing.io, &world.fake, try world.at("scratch"), &testing.node_files);
+
+        var no: Recorder = .init(allocator, try std.mem.concat(allocator, zift.ScriptedPrompter.Answer, &.{ case.answers, &.{.{ .yes_no = false }} }));
+        try world.setup(&no);
+        try std.testing.expect(no.finished());
+        const asked = no.questions.written();
+        try std.testing.expect(try whereSaid(asked, "Game") < try whereSaid(asked, node_question ++ " [yes]"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, no.log.written(), node_warning));
+        try std.testing.expect(no.saw("info: Until then, battle files also stay loose in data\\battlestats, so the logger can catch up later."));
+        try std.testing.expect(!world.exists("game/Combat Logs/.tools/node"));
+
+        var yes: Recorder = .init(allocator, try std.mem.concat(allocator, zift.ScriptedPrompter.Answer, &.{ case.answers, &.{.{ .yes_no = true }} }));
+        try world.setup(&yes);
+        try std.testing.expect(yes.finished());
+        const said = yes.log.written();
+        try std.testing.expect(try whereSaid(said, "Installing the patch into the game folder...") < try whereSaid(said, "Downloading Node.js 26.15.1"));
+        // Still last: putting the voices in can take minutes.
+        if (case.imports_voices) try std.testing.expect(try whereSaid(said, "Node.js 26.15.1 is in the game's Combat Logs folder now") < try whereSaid(said, voiceimport.words.voices_note));
+        try std.testing.expect(world.exists("game/Combat Logs/.tools/node/node.exe"));
+    }
+}
+
+test "with Node.js on PATH, setup asks and requests nothing about it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const setting = try NodeWorld.init(allocator);
+    defer setting.world.deinit();
+    setting.world.system.no_node = false;
+    var battlestats: Recorder = .init(allocator, &(untilLogger(setting.game_path) ++ [_]zift.ScriptedPrompter.Answer{ .{ .yes_no = true }, .{ .text = setting.file } }));
+    try setting.world.setup(&battlestats);
+    try std.testing.expect(battlestats.finished());
+    try std.testing.expect(!battlestats.asked("Node.js"));
+    try std.testing.expect(!battlestats.saw("Node.js"));
+    try std.testing.expectEqual(@as(usize, 0), nodeRequests(setting.world).all);
+
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    world.fake.record_urls = true;
+    _ = try kaysanAfterBattlestats(world);
+    var kaysan: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 } });
+    try world.setup(&kaysan);
+    try std.testing.expect(kaysan.finished());
+    try std.testing.expect(!kaysan.asked("Node.js"));
+    try std.testing.expect(!kaysan.saw("Node.js"));
+    try std.testing.expectEqual(@as(usize, 0), nodeRequests(world).all);
+}
+
 test "setup with a logger kept offers keep, newer, off" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -5483,11 +6036,11 @@ test "no live game found asks for its folder" {
     try testing.writeGame(allocator, io, game_path, "CNBetaWin3.3.4");
     const not_live = try world.at("NotLive");
     try std.Io.Dir.cwd().createDirPath(io, not_live);
-    var recorder: Recorder = .init(allocator, &(untilLiveAudio(game_path) ++ [_]zift.ScriptedPrompter.Answer{ .{ .yes_no = true }, .{ .text = not_live }, .{ .text = "" }, .{ .yes_no = false } }));
+    var recorder: Recorder = .init(allocator, &(untilLiveAudio(game_path) ++ [_]zift.ScriptedPrompter.Answer{ .{ .yes_no = true }, .{ .text = not_live }, .{ .text = "skip" }, .{ .yes_no = false } }));
     try world.setup(&recorder);
     try std.testing.expect(recorder.finished());
-    try std.testing.expect(recorder.asked("Live game folder (the one with ZenlessZoneZero.exe) []\n  = folder\n"));
-    try std.testing.expect(recorder.asked("Live game folder (the one with ZenlessZoneZero.exe)"));
+    // Enter in the terminal gives the default, "skip".
+    try std.testing.expect(recorder.asked("Live game folder (the one with ZenlessZoneZero.exe), or Enter to skip [skip]\n  = folder\n"));
     try std.testing.expect(recorder.saw("has no ZenlessZoneZero_Data\\StreamingAssets\\Audio, so it isn't the live game."));
     try std.testing.expect(recorder.saw("info: Live audio stays off."));
     try std.testing.expect(recorder.saw("success: Setup complete."));
@@ -5683,6 +6236,27 @@ fn worldWithNewCharacter(allocator: std.mem.Allocator) !*World {
     try players.writeSample(io, data, &.{1}, &.{"tester"});
     try data.writeFile(io, .{ .sub_path = "Persistent/LocalStorage/USD_666.bin", .data = try savefile.sample(allocator, .{ .characters = &.{1011} }) });
     return world;
+}
+
+test "new characters are asked about before Node.js is downloaded, so a Stop there doesn't lose the question" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try worldWithNewCharacter(allocator);
+    defer world.deinit();
+    // A newer patch is a new build folder. The next setup would have the same one, and not ask.
+    try testing.addNewerBattlestats(allocator, &world.fake, testing.battlestats_commit, step_patch, "CNBetaWin3.3.4");
+    world.system.no_node = true;
+    try testing.addNode(allocator, io, &world.fake, try world.at("scratch"), &testing.node_files);
+    try world.fake.failWith("https://nodejs.org/dist/v26.15.1/", .{ .err = error.Interrupted }, 1);
+    const file = try loggerFile(world, "good.dll", "CNBetaWin3.3.4", "a");
+    var recorder: Recorder = .init(allocator, &(againUntilLogger() ++ [_]zift.ScriptedPrompter.Answer{ .{ .yes_no = true }, .{ .text = file }, .{ .yes_no = true }, .{ .yes_no = true } }));
+    try std.testing.expectError(error.Interrupted, world.setup(&recorder));
+    const said = recorder.log.written();
+    try std.testing.expect(try whereSaid(said, "Added Character 1991 to UID 666's save.") < try whereSaid(said, "info: Downloading Node.js 26.15.1"));
+    const save = try savefile.parse(allocator, try world.tmp.dir.readFileAlloc(io, "ZZZPSTools/data/Persistent/LocalStorage/USD_666.bin", allocator, .unlimited));
+    try std.testing.expect(save.character(1991) != null);
 }
 
 /// Tests: the recorder's events, noting whether progress for rotations and pictures was shown.
@@ -6067,6 +6641,9 @@ test "Setup offers the live voices on Kaysanrooms" {
     try std.testing.expect(recorder.saw("info: " ++ voiceimport.words.voices_note ++ "\n"));
     try std.testing.expect(recorder.saw("info: The live game on this PC has 20 bytes of them, which can be put in first so only the rest is downloaded.\n"));
     try std.testing.expect(recorder.saw("success: Put in 2 voice files (20 bytes) from the live game. The game downloads the rest at the login screen.\n"));
+    // The voices come last: stopping a long copy mustn't cost the names or the new characters question.
+    const said = recorder.log.written();
+    try std.testing.expect(std.mem.lastIndexOf(u8, said, " names").? < std.mem.indexOf(u8, said, voiceimport.words.voices_note).?);
     try std.testing.expect(recorder.saw("Setup complete."));
     try std.testing.expect(world.exists(voice_target));
     try std.testing.expect(world.exists("game/ZenlessZoneZeroBeta_Data/Persistent/Audio/Windows/Full/En/SoundBank_En_0.pck"));
@@ -6232,6 +6809,77 @@ test "Setup finishes when a voice file can't be put in" {
     try std.testing.expect(recorder.saw("Setup complete."));
     try std.testing.expect(world.exists("game/ZenlessZoneZeroBeta_Data/Persistent/Audio/Windows/Full/En/SoundBank_En_0.pck"));
     try std.testing.expect(!world.exists(voice_target));
+}
+
+test "the voices command with no live game found asks for its folder, and says when there's none" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    const live = try liveGame(world);
+    _ = try kaysanAfterBattlestats(world);
+    world.system.registry = &.{};
+    var first: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 } });
+    try world.setup(&first);
+
+    // No folder given: that's said, not left at the line about the download.
+    var none: Recorder = .init(allocator, &.{.{ .text = "" }});
+    try voiceimport.command(world.context(&none), null);
+    try std.testing.expect(none.finished());
+    try std.testing.expect(none.saw("info: No live game to take voices from, so nothing was put in.\n"));
+    // `voices yes` asks nothing, so it says how to give the folder.
+    var yes: Recorder = .init(allocator, &.{});
+    try std.testing.expectError(error.Reported, voiceimport.command(world.context(&yes), "yes"));
+    try std.testing.expect(yes.saw("failure: No live game was found on this PC. Run `ZZZPSTools voices` to give its folder.\n"));
+    try std.testing.expect(!world.exists(voice_target));
+    // The folder typed.
+    var typed: Recorder = .init(allocator, &.{ .{ .text = live }, .{ .yes_no = true } });
+    try voiceimport.command(world.context(&typed), null);
+    try std.testing.expect(typed.finished());
+    try std.testing.expect(world.exists(voice_target));
+}
+
+test "the voices command doesn't copy from a live game of another version" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    const live = try liveGame(world);
+    _ = try kaysanAfterBattlestats(world);
+    const registry = world.system.registry;
+    world.system.registry = &.{};
+    var first: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 } });
+    try world.setup(&first);
+    world.system.registry = registry;
+    const selection = (try world.state()).active.?.selection;
+    const source = try (layout_mod.Layout{ .root = world.root }).serverSource(allocator, io, selection);
+    try liveaudio.writeAt(allocator, io, source, "scripts\\audio_cdn_352.json", "{\"beta\":{},\"audio\":{\"base_revision\":\"20542020_ad7e38a145\",\"patch_files\":[]}}");
+    const data = try std.fs.path.join(allocator, &.{ live, "ZenlessZoneZero_Data" });
+    try liveaudio.writeAt(allocator, io, data, "Persistent\\base_revision", "21900000_0123456789");
+    try liveaudio.writeAt(allocator, io, data, "StreamingAssets\\audio_revision", "21900000");
+
+    // Newer: the game would download every file again, so nothing is copied or asked.
+    var newer: Recorder = .init(allocator, &.{.{ .yes_no = true }});
+    try voiceimport.command(world.context(&newer), null);
+    try std.testing.expect(newer.finished());
+    try std.testing.expect(newer.saw("info: The live game on this PC is newer than the voices Kaysanrooms uses, so its files wouldn't fit. Nothing was put in, and the game downloads them at the login screen.\n"));
+    try std.testing.expect(!newer.asked(voiceimport.words.question));
+    // Older: updating it helps.
+    try liveaudio.writeAt(allocator, io, data, "Persistent\\base_revision", "19316624_6fdf21fa4c");
+    try liveaudio.writeAt(allocator, io, data, "StreamingAssets\\audio_revision", "19316624");
+    var behind: Recorder = .init(allocator, &.{.{ .yes_no = true }});
+    try voiceimport.command(world.context(&behind), null);
+    try std.testing.expect(behind.saw("info: The live game on this PC is older than the voices Kaysanrooms uses, so its files wouldn't fit. Nothing was put in: update the live game first, open it once, and put its voices in then.\n"));
+    try std.testing.expect(!world.exists(voice_target));
+    // The version it uses.
+    try liveaudio.writeAt(allocator, io, data, "Persistent\\base_revision", "20542020_ad7e38a145");
+    try liveaudio.writeAt(allocator, io, data, "StreamingAssets\\audio_revision", "20542020");
+    var fits: Recorder = .init(allocator, &.{});
+    try voiceimport.command(world.context(&fits), "yes");
+    try std.testing.expect(world.exists(voice_target));
 }
 
 test "the voices command clears a leftover live-audio on" {
@@ -6426,4 +7074,496 @@ test "Setup says plainly when Kaysanrooms' newest commit can't be installed" {
     try std.testing.expect(!recorder.asked("  - 2026-12-15"));
     try std.testing.expect(!recorder.asked("  - 2026-11-28"));
     try std.testing.expect(!recorder.asked("  - 2026-11-20"));
+}
+
+test "Setup says the voices are kept when Kaysanrooms is left" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    _ = try kaysanAfterBattlestats(world);
+    var there: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 } });
+    try world.setup(&there);
+    _ = try heldvoices.pretendHeld(allocator, std.testing.io, (try world.state()).game.?.folder);
+    const line = "info: Kaysanrooms' voices (12 bytes) are kept in the game folder for when you come back. `ZZZPSTools voices delete` removes them.\n";
+    var away: Recorder = .init(allocator, &.{ .{ .choose = 2 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = false } });
+    try world.setup(&away);
+    try std.testing.expect(away.finished());
+    const said = away.log.written();
+    try std.testing.expect(std.mem.indexOf(u8, said, line).? < std.mem.indexOf(u8, said, "Setup complete.").?);
+    // Only when it's left, not at every setup afterwards.
+    var again: Recorder = .init(allocator, &.{ .{ .choose = 2 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = false } });
+    try world.setup(&again);
+    try std.testing.expect(!again.saw("are kept in the game folder"));
+}
+
+/// Kaysanrooms installed, about to make way for Kaysanrooms (no voices), which has a logger too.
+const Leaving = struct {
+    world: *World,
+    p: liveaudio.Paths,
+
+    fn init(allocator: std.mem.Allocator) !Leaving {
+        const io = std.testing.io;
+        const world = try kaysanWorld(allocator);
+        _ = try kaysanAfterBattlestats(world);
+        var there: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 } });
+        try world.setup(&there);
+        const p = try heldvoices.pretendHeld(allocator, io, (try world.state()).game.?.folder);
+        // Downloaded in the game after that session's file check, so it isn't held yet.
+        try liveaudio.writeAt(allocator, io, p.persistent, "Windows\\Full\\En\\New.pck", "a whole new language");
+        return .{ .world = world, .p = p };
+    }
+
+    /// The other server is in, and every voice is held and marked to go back.
+    fn expectKept(self: Leaving) !void {
+        const allocator = self.world.allocator;
+        const io = std.testing.io;
+        try std.testing.expectEqual(catalog.Source.kaysanrooms_no_voices, (try self.world.state()).active.?.selection.source);
+        try std.testing.expect(heldvoices.waiting(allocator, io, self.p));
+        try std.testing.expectEqualStrings("a whole new language", try liveaudio.readAt(allocator, io, try heldvoices.folder(allocator, self.p), "Full\\En\\New.pck"));
+    }
+};
+
+test "a Stop at the Node.js download still keeps the voices when Kaysanrooms is left" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const leaving = try Leaving.init(allocator);
+    const world = leaving.world;
+    defer world.deinit();
+    world.system.no_node = true;
+    try testing.addNode(allocator, std.testing.io, &world.fake, try world.at("scratch"), &testing.node_files);
+    try world.fake.failWith("https://nodejs.org/dist/v26.15.1/", .{ .err = error.Interrupted }, 1);
+    var away: Recorder = .init(allocator, &.{ .{ .choose = 2 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = false }, .{ .yes_no = true } });
+    try std.testing.expectError(error.Interrupted, world.setup(&away));
+    try std.testing.expect(away.saw("info: Downloading Node.js 26.15.1"));
+    try leaving.expectKept();
+}
+
+test "a Stop during the live audio copy still keeps the voices when Kaysanrooms is left" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const leaving = try Leaving.init(allocator);
+    const world = leaving.world;
+    defer world.deinit();
+    _ = try liveGame(world);
+    var away: Recorder = .init(allocator, &.{ .{ .choose = 2 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = true }, .{ .yes_no = true } });
+    const stopping = struct {
+        fn progress(_: ?*anyopaque, label: []const u8, _: u64, _: u64, _: events_mod.Unit) void {
+            if (std.mem.eql(u8, label, "Copying live audio")) zift.requestStop();
+        }
+    };
+    var ctx = world.context(&away);
+    var vtable = ctx.events.vtable.*;
+    vtable.progress = stopping.progress;
+    ctx.events.vtable = &vtable;
+    defer zift.clearStop();
+    try std.testing.expectError(error.Interrupted, run(ctx));
+    try std.testing.expect(!away.saw("Live audio is on."));
+    try leaving.expectKept();
+}
+
+test "Setup back to Kaysanrooms puts the held voices back instead of asking to copy them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    _ = try liveGame(world);
+    _ = try kaysanAfterBattlestats(world);
+    var there: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = true }, .{ .yes_no = true } });
+    try world.setup(&there);
+    // Never played there: leaving holds what's in the game by then.
+    var away: Recorder = .init(allocator, &.{ .{ .choose = 2 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = false } });
+    try world.setup(&away);
+    try std.testing.expect(away.saw("info: Kaysanrooms' voices (20 bytes) are kept"));
+    // A session on the other server deletes them.
+    const g = (try world.state()).game.?;
+    const p = try liveaudio.paths(allocator, g.folder, g.exe_name);
+    try std.Io.Dir.cwd().deleteTree(io, try std.fs.path.join(allocator, &.{ p.persistent, "Windows" }));
+    var back: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = true } });
+    try world.setup(&back);
+    try std.testing.expect(!back.asked(voiceimport.words.question));
+    try std.testing.expect(back.saw("info: Put 2 voice files back from the last time on Kaysanrooms.\n"));
+    try std.testing.expect(world.exists(voice_target));
+    try std.testing.expectEqual(@as(u64, 0), (try heldvoices.sizes(allocator, io, p)).own);
+}
+
+test "a voice language added in the last session is held when Kaysanrooms is left" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try kaysanWorld(allocator);
+    defer world.deinit();
+    _ = try kaysanAfterBattlestats(world);
+    var there: Recorder = .init(allocator, &.{ .{ .choose = 1 }, .{ .choose = 0 }, .{ .choose = 0 } });
+    try world.setup(&there);
+    const p = try heldvoices.pretendHeld(allocator, io, (try world.state()).game.?.folder);
+    // Downloaded in the game after that session's file check.
+    try liveaudio.writeAt(allocator, io, p.persistent, "Windows\\Full\\En\\New.pck", "a whole new language");
+    var away: Recorder = .init(allocator, &.{ .{ .choose = 2 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = false } });
+    try world.setup(&away);
+    try std.testing.expectEqualStrings("a whole new language", try liveaudio.readAt(allocator, io, try heldvoices.folder(allocator, p), "Full\\En\\New.pck"));
+}
+
+/// A made-up full client of `version`, three files, as an archive in the world.
+fn clientArchive(world: *World, name: []const u8, version: []const u8) ![]const u8 {
+    const archive = try world.at(name);
+    const files = [_]zift.testing.File{
+        .{ .path = "ZZZ/ZenlessZoneZeroBeta.exe", .data = "pretend game" },
+        .{ .path = "ZZZ/ZenlessZoneZeroBeta_Data/resources.assets", .data = try testing.resources(world.allocator, version) },
+        .{ .path = "ZZZ/ZenlessZoneZeroBeta_Data/last.bin", .data = "the last file" },
+    };
+    if (std.mem.endsWith(u8, name, ".zip")) try zift.testing.writeZip(world.allocator, std.testing.io, archive, &files) else try zift.testing.writeTarZst(world.allocator, std.testing.io, archive, &files);
+    return archive;
+}
+
+fn eightyFiveGb(_: std.Io, _: []const u8) anyerror!?u64 {
+    return 85_000_000_000;
+}
+
+/// Unpacks `archive` into `folder` and stops once `done` files are out, as a power cut would.
+fn stopUnpacking(archive: []const u8, folder: []const u8, done: usize) !void {
+    const Stop = struct {
+        var left: usize = 0;
+        fn at(_: ?*anyopaque, step: zift.FreeingStep) anyerror!void {
+            if (step != .freed) return;
+            left -= 1;
+            if (left == 0) return error.TestCrash;
+        }
+    };
+    Stop.left = done;
+    var output: std.Io.Writer.Discarding = .init(&.{});
+    try std.testing.expectError(error.TestCrash, zift.extractFreeing(std.testing.allocator, std.testing.io, .{
+        .archive_path = archive,
+        .destination = folder,
+        .out = &output.writer,
+        .hooks = .{ .at = Stop.at, .batch = 1 },
+    }));
+}
+
+test "a ZIP is used up while it's unpacked, on yes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.init(allocator);
+    defer world.deinit();
+    world.free_space = eightyFiveGb;
+    const archive = try clientArchive(world, "client.zip", "CNBetaWin3.3.4");
+    var recorder: Recorder = .init(allocator, &.{ .{ .choose = 0 }, .{ .choose = 0 }, .{ .choose = 1 }, .{ .text = archive }, .{ .text = try world.at("Games") }, .{ .yes_no = true }, .{ .yes_no = false }, .{ .yes_no = false } });
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    const drive = std.fs.path.diskDesignator(try layout_mod.cleanPath(allocator, std.testing.io, archive));
+    try std.testing.expect(recorder.saw(try std.fmt.allocPrint(allocator, "info: The archive's space can be freed while the game comes out. That needs about 1.0 GB free instead of 81 bytes; {s} has 85.0 GB. The archive is used up on the way and can't be brought back.\n", .{drive})));
+    try std.testing.expect(recorder.asked("Delete the archive while unpacking? [no]"));
+    try std.testing.expect(recorder.saw("success: The archive is deleted.\n"));
+    try std.testing.expect(!world.exists("client.zip"));
+    try std.testing.expect(world.exists("Games/ZenlessZoneZeroBeta_Data/last.bin"));
+    try std.testing.expect(world.exists("Games/thaumiel.dll"));
+    try std.testing.expect((try world.state()).unpacking == null);
+}
+
+test "a .tar.zst is deleted once the game is unpacked, and only when it is one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.init(allocator);
+    defer world.deinit();
+    const other = try world.at("other.tar.zst");
+    try zift.testing.writeTarZst(allocator, std.testing.io, other, &.{.{ .path = "readme.txt", .data = "no game" }});
+    const archive = try clientArchive(world, "client.tar.zst", "CNBetaWin3.3.4");
+    var recorder: Recorder = .init(allocator, &.{
+        .{ .choose = 0 },     .{ .choose = 0 },
+        .{ .choose = 1 },     .{ .text = other },
+        .{ .text = try world.at("Other") }, .{ .yes_no = true },
+        // It isn't a game: pick another one.
+        .{ .choose = 0 },     .{ .choose = 1 },
+        .{ .text = archive }, .{ .text = try world.at("Games") },
+        .{ .yes_no = true },  .{ .yes_no = false },
+        .{ .yes_no = false },
+    });
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.asked("Delete the archive once the game is unpacked? [no]"));
+    try std.testing.expect(!recorder.saw("The archive's space can be freed"));
+    try std.testing.expect(world.exists("other.tar.zst"));
+    try std.testing.expect(!world.exists("client.tar.zst"));
+    try std.testing.expect(world.exists("Games/ZenlessZoneZeroBeta.exe"));
+}
+
+test "Setup carries on unpacking that was stopped" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    const archive = try layout_mod.cleanPath(allocator, io, try clientArchive(world, "client.zip", "CNBetaWin3.3.4"));
+    const folder = try layout_mod.cleanPath(allocator, io, try world.at("Games"));
+    const whole = try std.Io.Dir.cwd().readFileAlloc(io, archive, allocator, .unlimited);
+    try stopUnpacking(archive, folder, 1);
+    const hollow = try std.Io.Dir.cwd().readFileAlloc(io, archive, allocator, .unlimited);
+    // As Setup leaves it.
+    {
+        var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+        defer root.close(io);
+        try state_mod.save(io, root, .{ .unpacking = folder });
+    }
+    const carry_on = try std.fmt.allocPrint(allocator, "Carry on unpacking client.zip into {s}", .{folder});
+
+    // The last file is damaged: it stops again, and says so.
+    const damaged = try allocator.dupe(u8, hollow);
+    const at_data = std.mem.indexOf(u8, whole, "ZZZ/ZenlessZoneZeroBeta_Data/last.bin").? + "ZZZ/ZenlessZoneZeroBeta_Data/last.bin".len;
+    damaged[at_data + 2] ^= 0xff;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = archive, .data = damaged });
+    var again: Recorder = .init(allocator, &.{ .{ .choose = 0 }, .{ .choose = 0 }, .{ .choose = 0 } });
+    try std.testing.expectError(error.Reported, world.setup(&again));
+    try std.testing.expect(again.asked(carry_on));
+    try std.testing.expect(again.saw("warning: Unpacking stopped: 1 of 3 files are out. Part of the archive is used up, so don't delete either. Run `ZZZPSTools setup` again to carry on.\n"));
+    try std.testing.expectEqualStrings(folder, (try world.state()).unpacking.?);
+
+    // Gone, then another one of that name.
+    try std.Io.Dir.cwd().deleteFile(io, archive);
+    var gone: Recorder = .init(allocator, &.{ .{ .choose = 0 }, .{ .choose = 0 }, .{ .choose = 0 } });
+    try std.testing.expectError(error.Reported, world.setup(&gone));
+    try std.testing.expect(gone.saw(try std.fmt.allocPrint(allocator, "failure: The archive isn't there any more: {s}\ninfo: Put the right one back, then carry on. Without it, delete the folder and download the game again.\n", .{archive})));
+    _ = try clientArchive(world, "client.zip", "CNBetaWin3.3.3");
+    var swapped: Recorder = .init(allocator, &.{ .{ .choose = 0 }, .{ .choose = 0 }, .{ .choose = 0 } });
+    try std.testing.expectError(error.Reported, world.setup(&swapped));
+    try std.testing.expect(swapped.saw(try std.fmt.allocPrint(allocator, "failure: {s} isn't the archive this folder was being unpacked from.\n", .{archive})));
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = archive, .data = hollow });
+    var recorder: Recorder = .init(allocator, &.{ .{ .choose = 0 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = false }, .{ .yes_no = false } });
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(!world.exists("client.zip"));
+    try std.testing.expect(world.exists("Games/ZenlessZoneZeroBeta_Data/last.bin"));
+    try std.testing.expect((try world.state()).unpacking == null);
+    var after: Recorder = .init(allocator, &.{ .{ .choose = 0 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .yes_no = false }, .{ .yes_no = false } });
+    try world.setup(&after);
+    try std.testing.expect(!after.asked("Carry on unpacking"));
+    // Said once, when it was unpacked.
+    try std.testing.expect(recorder.saw("The game is unpacked in ") and !after.saw("The game is unpacked in "));
+}
+
+test "a half-unpacked folder isn't taken for a game" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    const archive = try layout_mod.cleanPath(allocator, io, try clientArchive(world, "client.zip", "CNBetaWin3.3.4"));
+    const folder = try layout_mod.cleanPath(allocator, io, try world.at("Games"));
+    // The exe and the version file are out, so it looks like a game.
+    try stopUnpacking(archive, folder, 2);
+    const refused = try std.fmt.allocPrint(allocator, "failure: {s} holds only part of a game: unpacking stopped after 2 of 3 files.\ninfo: Run `ZZZPSTools setup` and pick \"Carry on unpacking\", or \"A full-client archive\" with the same archive and folder.\n", .{folder});
+    var picked: Recorder = .init(allocator, &.{ .{ .choose = 0 }, .{ .choose = 0 }, .{ .choose = 0 }, .{ .text = folder }, .{ .choose = 1 } });
+    try std.testing.expectError(error.Aborted, world.setup(&picked));
+    try std.testing.expect(picked.saw(refused));
+    var quiet: Recorder = .init(allocator, &.{});
+    try std.testing.expectError(error.Reported, game.refuseUnfinished(io, quiet.events(), folder));
+    try std.testing.expect(quiet.saw(refused));
+
+    // The same archive and folder carry on, without another question, whoever stopped it.
+    var recorder: Recorder = .init(allocator, &.{ .{ .choose = 0 }, .{ .choose = 0 }, .{ .choose = 1 }, .{ .text = archive }, .{ .text = folder }, .{ .yes_no = false }, .{ .yes_no = false } });
+    try world.setup(&recorder);
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(world.exists("Games/ZenlessZoneZeroBeta_Data/last.bin"));
+    try std.testing.expect(!world.exists("client.zip"));
+}
+
+const Stops = struct {
+    fn noRoom(_: std.Io, _: []const u8) anyerror!?u64 {
+        return 1000;
+    }
+    /// Presses Stop when the free space is looked at, right before files are read or written.
+    fn stop(_: std.Io, _: []const u8) anyerror!?u64 {
+        zift.requestStop();
+        return null;
+    }
+};
+
+/// A world with a client ZIP; `archive` and `folder` as Setup writes them.
+const Unpacking = struct {
+    world: *World,
+    allocator: std.mem.Allocator,
+    archive: []const u8,
+    folder: []const u8,
+
+    fn init(allocator: std.mem.Allocator) !Unpacking {
+        const world = try World.init(allocator);
+        const archive = try layout_mod.cleanPath(allocator, std.testing.io, try clientArchive(world, "client.zip", "CNBetaWin3.3.4"));
+        return .{ .world = world, .allocator = allocator, .archive = archive, .folder = try layout_mod.cleanPath(allocator, std.testing.io, try world.at("Games")) };
+    }
+
+    /// Stopped after `done` files, and kept by Setup.
+    fn half(self: Unpacking, done: usize) !void {
+        try stopUnpacking(self.archive, self.folder, done);
+        var root = try std.Io.Dir.cwd().openDir(std.testing.io, self.world.root, .{});
+        defer root.close(std.testing.io);
+        try state_mod.save(std.testing.io, root, .{ .unpacking = self.folder });
+    }
+
+    /// `setup`, which asks the Game question again once `answers` are used up.
+    fn asksAgain(self: Unpacking, answers: []const zift.ScriptedPrompter.Answer) !*Recorder {
+        const recorder, const result = try self.setup(answers);
+        try std.testing.expectError(error.UnexpectedPrompt, result);
+        try std.testing.expect(recorder.finished());
+        return recorder;
+    }
+
+    /// Setup up to the Game question, then `answers`.
+    fn setup(self: Unpacking, answers: []const zift.ScriptedPrompter.Answer) !struct { *Recorder, anyerror!void } {
+        const recorder = try self.allocator.create(Recorder);
+        recorder.* = .init(self.allocator, try std.mem.concat(self.allocator, zift.ScriptedPrompter.Answer, &.{ &.{ .{ .choose = 0 }, .{ .choose = 0 } }, answers }));
+        return .{ recorder, self.world.setup(recorder) };
+    }
+};
+
+test "an archive of the other client, one that isn't there and one that's open aren't used up" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try Unpacking.init(a);
+    defer t.world.deinit();
+    const global = try t.world.at("global.zip");
+    try zift.testing.writeZip(a, std.testing.io, global, &.{
+        .{ .path = "ZZZ/ZenlessZoneZero.exe", .data = "pretend game" },
+        .{ .path = "ZZZ/ZenlessZoneZero_Data/resources.assets", .data = try testing.resources(a, "OSPRODWin3.2.0") },
+    });
+    const refused = try t.asksAgain(&.{ .{ .choose = 1 }, .{ .text = global }, .{ .text = t.folder }, .{ .yes_no = true } });
+    try std.testing.expect(!refused.saw("The archive is deleted."));
+    try std.testing.expect(t.world.exists("global.zip") and !t.world.exists("Games"));
+    try std.testing.expect((try t.world.state()).unpacking == null);
+
+    // Not asked about deleting first.
+    const missing = try t.asksAgain(&.{ .{ .choose = 1 }, .{ .text = try t.world.at("typo.zip") }, .{ .text = t.folder } });
+    try std.testing.expect(!missing.asked("Delete the archive"));
+
+    const handle = try testing.holdLikeGame(a, t.archive);
+    defer std.os.windows.CloseHandle(handle);
+    const busy, const held = try t.setup(&.{ .{ .choose = 1 }, .{ .text = t.archive }, .{ .text = t.folder }, .{ .yes_no = true }, .{ .yes_no = false }, .{ .yes_no = false } });
+    try held;
+    try std.testing.expect(busy.saw("info: Another program has the archive open, so it can't be deleted now."));
+    try std.testing.expect(busy.asked("Unpack it and keep the archive? [yes]"));
+    try std.testing.expect(t.world.exists("client.zip") and t.world.exists("Games/ZenlessZoneZeroBeta.exe"));
+}
+
+test "Setup keeps a half-unpacked folder in mind" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const t = try Unpacking.init(a);
+    defer t.world.deinit();
+    try t.half(1);
+    const offer = "Carry on unpacking client.zip into ";
+
+    // Another archive that doesn't work out: its folder has files in it.
+    const other = try clientArchive(t.world, "other.zip", "CNBetaWin3.3.4");
+    try t.world.tmp.dir.createDirPath(io, "Full");
+    try t.world.tmp.dir.writeFile(io, .{ .sub_path = "Full/mine.txt", .data = "mine" });
+    _ = try t.asksAgain(&.{ .{ .choose = 2 }, .{ .text = other }, .{ .text = try t.world.at("Full") }, .{ .yes_no = true } });
+    try std.testing.expectEqualStrings(t.folder, (try t.world.state()).unpacking.?);
+
+    // Its drive unplugged for one Setup.
+    try t.world.tmp.dir.rename("Games", t.world.tmp.dir, "Away", io);
+    const away = try t.asksAgain(&.{});
+    try std.testing.expect(!away.asked(offer));
+    try t.world.tmp.dir.rename("Away", t.world.tmp.dir, "Games", io);
+
+    // Another one that does work out.
+    _, const worked = try t.setup(&.{ .{ .choose = 2 }, .{ .text = other }, .{ .text = try t.world.at("Second") }, .{ .yes_no = true }, .{ .yes_no = false }, .{ .yes_no = false } });
+    try worked;
+    const back = try t.asksAgain(&.{});
+    try std.testing.expect(back.asked(offer));
+}
+
+test "the part-used archive, and a whole second one, are met with the right words" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const t = try Unpacking.init(a);
+    defer t.world.deinit();
+    try t.world.tmp.dir.copyFile("client.zip", t.world.tmp.dir, "fresh.zip", io, .{});
+    try t.half(1);
+    const new = try t.asksAgain(&.{ .{ .choose = 2 }, .{ .text = t.archive }, .{ .text = try t.world.at("New") } });
+    try std.testing.expect(!new.asked("Delete the archive"));
+    try std.testing.expect(new.saw(try std.fmt.allocPrint(a, "failure: Part of {s} is used up already, because it was being unpacked into another folder.\ninfo: Don't delete it: the rest of that game is in it. Pick \"Carry on unpacking\", or give the same folder as before.\n", .{t.archive})));
+
+    // A copy downloaded again is only used up after a yes.
+    const fresh = try t.world.at("fresh.zip");
+    const no = try t.asksAgain(&.{ .{ .choose = 2 }, .{ .text = fresh }, .{ .text = t.folder }, .{ .yes_no = false } });
+    try std.testing.expect(no.saw(try std.fmt.allocPrint(a, "info: {s} holds part of a game already (1 of 3 files). Carrying on there uses this archive up, and it can't be brought back.\n", .{t.folder})));
+    try std.testing.expect(t.world.exists("fresh.zip"));
+    _, const yes = try t.setup(&.{ .{ .choose = 2 }, .{ .text = fresh }, .{ .text = t.folder }, .{ .yes_no = true }, .{ .yes_no = false }, .{ .yes_no = false } });
+    try yes;
+    try std.testing.expect(!t.world.exists("fresh.zip") and t.world.exists("Games/ZenlessZoneZeroBeta_Data/last.bin"));
+}
+
+test "stopping, too little space and an archive that can't be deleted are said as they are" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try Unpacking.init(a);
+    defer t.world.deinit();
+    const fresh: []const zift.ScriptedPrompter.Answer = &.{ .{ .choose = 1 }, .{ .text = t.archive }, .{ .text = t.folder }, .{ .yes_no = true } };
+    const carry_on: []const zift.ScriptedPrompter.Answer = &.{.{ .choose = 0 }};
+
+    // Before anything was freed: as if it never began.
+    t.world.free_space = Stops.noRoom;
+    _ = try t.asksAgain(fresh);
+    t.world.free_space = Stops.stop;
+    _, const stopped = try t.setup(fresh);
+    zift.clearStop();
+    try std.testing.expectError(error.Interrupted, stopped);
+    try std.testing.expect(t.world.exists("client.zip") and !t.world.exists("Games"));
+    try std.testing.expect((try t.world.state()).unpacking == null);
+
+    try t.half(1);
+    const again, const part_way = try t.setup(carry_on);
+    zift.clearStop();
+    try std.testing.expectError(error.Interrupted, part_way);
+    try std.testing.expect(again.saw("warning: Unpacking stopped: 1 of 3 files are out. Part of the archive is used up"));
+    t.world.free_space = plentyOfSpace;
+    _, const finished = try t.setup(&.{ .{ .choose = 0 }, .{ .yes_no = false }, .{ .yes_no = false } });
+    try finished;
+
+    // Someone reads the .tar.zst: it's unpacked, and stays.
+    const tar = try clientArchive(t.world, "client.tar.zst", "CNBetaWin3.3.4");
+    const handle = try testing.holdLikeGame(a, tar);
+    defer std.os.windows.CloseHandle(handle);
+    // A game is set up now, so the Game question has one more choice.
+    const held, const unpacked = try t.setup(&.{ .{ .choose = 2 }, .{ .text = tar }, .{ .text = try t.world.at("Third") }, .{ .yes_no = true }, .{ .yes_no = false }, .{ .yes_no = false } });
+    try unpacked;
+    try std.testing.expect(held.saw("warning: The archive couldn't be deleted. The game doesn't need it, so you can delete it yourself: "));
+}
+
+test "a power cut in the first batch isn't called part used up" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try Unpacking.init(a);
+    defer t.world.deinit();
+    const Cut = struct {
+        fn at(_: ?*anyopaque, step: zift.FreeingStep) anyerror!void {
+            if (step == .file_written) return error.TestCrash;
+        }
+    };
+    var output: std.Io.Writer.Discarding = .init(&.{});
+    try std.testing.expectError(error.TestCrash, zift.extractFreeing(a, std.testing.io, .{ .archive_path = t.archive, .destination = t.folder, .out = &output.writer, .hooks = .{ .at = Cut.at } }));
+    t.world.free_space = Stops.noRoom;
+    const recorder, const result = try t.setup(&.{ .{ .choose = 1 }, .{ .text = t.archive }, .{ .text = t.folder }, .{ .yes_no = true } });
+    try std.testing.expectError(error.Reported, result);
+    try std.testing.expect(recorder.saw("warning: Unpacking stopped. None of the archive is used up yet. Run `ZZZPSTools setup` again to carry on.\n"));
+    t.world.free_space = plentyOfSpace;
+    _, const finished = try t.setup(&.{ .{ .choose = 0 }, .{ .yes_no = false }, .{ .yes_no = false } });
+    try finished;
+    try std.testing.expect(!t.world.exists("client.zip"));
 }

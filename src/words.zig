@@ -27,6 +27,7 @@ pub fn text(err: anyerror) ?[]const u8 {
         error.NoCopyFolder => "ZZZPSTools has no folder to keep its copy of a repo in. Try again. If it keeps happening, send ZZZPSTools.log when asking for help.",
         error.ZigVersionNotFound => "The Zig version this source needs isn't available from ziglang.org.",
         error.ToolchainIncomplete => "Zig was unpacked but zig.exe is missing. Antivirus software may have removed it.",
+        error.NodeGone => "node.exe disappeared straight after it was put in place. Antivirus software, such as Windows Security, usually does this.",
         error.StateDamaged => "ZZZPSTools' settings file, state.zon, is damaged. Rename it, then run `ZZZPSTools setup` again.",
         error.SaveDataDamaged => "The server's account list (data\\Persistent\\LocalStorage\\GENERAL_DATA.bin) is damaged.",
         error.InvalidExpectedState => "The game's own file list (pkg_version) is damaged, so the update can't be checked. Installing the game again fixes the list.",
@@ -254,4 +255,8 @@ test "the reason as text is what reason says" {
     defer std.testing.allocator.free(limited_line);
     try std.testing.expect(recorder.saw(limited_line));
     try std.testing.expect((try reasonText(std.testing.allocator, error.Reported, null)) == null);
+}
+
+test "a node.exe that went missing is put down to antivirus" {
+    try std.testing.expectEqualStrings("node.exe disappeared straight after it was put in place. Antivirus software, such as Windows Security, usually does this.", text(error.NodeGone).?);
 }

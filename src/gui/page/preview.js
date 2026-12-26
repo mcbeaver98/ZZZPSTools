@@ -39,6 +39,8 @@
     game: false,              // the game is running
     logger: "on",             // "on" | "off" | "gone" | "unasked" | "none"
     live: "off",              // "on" | "off" | "none"
+    held: flags.indexOf("held") >= 0 ? "10.9 GB" : null, // Kaysanrooms' held voices that take space
+    unpacking: flags.indexOf("unpacking") >= 0, // a full client is part unpacked, its archive part used up
     folder: flags.indexOf("programfiles") >= 0 ? "program_files" : "ok", // the ZZZPSTools folder
     site: flags.indexOf("blocked") >= 0 ? "blocked" : "ok",               // a download site
     build: flags.indexOf("buildfails") >= 0 ? "fails" : "ok",             // the server's build
@@ -57,11 +59,12 @@
 
   // The Change lane (src/gui/changes.zig): one change at a time, beside Play. The facts' `sending`,
   // and what the made-up server refuses (the Preview control changes these): the player is logged
-  // out, or their bag is full.
-  const lane = { busy: false, loggedOut: false, bagFull: false };
+  // out, or their bag is full; and whether it's an older one, without the loadout command.
+  const lane = { busy: false, loggedOut: false, bagFull: false, oldServer: false };
   // The Character screen's made-up saves (the Preview control changes this): "ready", "none" (no
   // save yet) or "writing" (being written).
-  const charWorld = { save: "ready" };
+  // `noStats`: the build's stat tables can't be read, for Loadout.
+  const charWorld = { save: "ready", noStats: false };
 
   // The update reminder was closed: hidden until the next launch.
   let reminderClosed = false;
@@ -132,7 +135,7 @@
     { id: "character", label: "Character", group: "change", needs: "servers", script: "screens/character.js" },
     { id: "wengine", label: "W-Engine", group: "change", needs: "servers", script: "screens/wengine.js" },
     { id: "drivedisc", label: "Drive disc", group: "change", needs: "servers", script: "screens/drivedisc.js" },
-    { id: "discset", label: "Discset", group: "change", needs: "servers", script: "screens/discset.js" },
+    { id: "loadout", label: "Loadout", group: "change", needs: "servers", script: "screens/loadout.js" },
     { id: "rotations", label: "Shiyu Defense / Deadly Assault", group: "change", needs: "servers", script: "screens/rotations.js" },
     { id: "update", label: "Update", group: "manage", script: "screens/update.js" },
     { id: "setup", label: "Setup", group: "manage", script: "screens/setup.js" },
@@ -246,7 +249,7 @@
       theme: cfg.theme, show_updates: cfg.show_updates, other_updates: cfg.other_updates,
       others_usable: cfg.show_updates, version: version,
       newer: world.newer ? { text: "ZZZPSTools " + world.newer + " is available.", button: "Update ZZZPSTools", call: "update.tool" } : null,
-      busy: busyReason(), logger: loggerPart(), live_audio: livePart(),
+      busy: busyReason(), logger: loggerPart(), live_audio: livePart(), held: world.held,
     };
   }
 
@@ -933,6 +936,19 @@
         api.say("success", "Put in 2 voice files (14.2 GB) from the live game. The game downloads the rest at the login screen.");
       },
     },
+    "voices.delete": {
+      name: "voices.delete", title: "Deleting the held voices",
+      run: async function (api) {
+        if (!world.held) {
+          api.say("failure", "There are no held voices to delete.");
+          throw REPORTED;
+        }
+        if (!(await api.ask({ kind: "yes_no", label: "Delete Kaysanrooms' held voices (" + world.held + ")? The game downloads them again when you go back to Kaysanrooms.", default: false }))) return;
+        await api.sleep(1200);
+        world.held = null;
+        api.say("success", "Kaysanrooms' held voices are deleted.");
+      },
+    },
   };
 
   // Setup's words, as the engine's rows give them (src/gui/commands.zig).
@@ -996,26 +1012,59 @@
     return typed.trim().replace(/^"|"$/g, "");
   }
 
-  // pickGame: the current folder, another one, or a full client unpacked now.
+  // unpackFreeing: the archive is used up while the game comes out.
+  async function unpackFreeing(api, archive) {
+    const carrying = world.unpacking;
+    world.unpacking = true;
+    if (!carrying) {
+      await api.work("Checking the archive", 78300000000, "bytes", 2500, { files: 12133, speed: 900000000 });
+    }
+    await api.work("Unpacking", carrying ? 45000000000 : 78300000000, "bytes", 3500, { files: carrying ? 7013 : 12133, speed: 420000000 });
+    if (/full/i.test(archive) && !carrying) {
+      api.say("warning", "Unpacking stopped: 5120 of 12133 files are out. Part of the archive is used up, so don't delete either. Set up again to carry on.");
+      throw REPORTED;
+    }
+    world.unpacking = false;
+    api.say("success", "The archive is deleted.");
+    return "D:\\Games\\ZZZ Unpacked";
+  }
+
+  // pickGame: one that was being unpacked, the current folder, another one, or a full client unpacked now.
   async function pickGame(api, hasCurrent, version) {
     api.step("game");
     for (;;) {
       const choices = [];
-      if (hasCurrent) choices.push("Keep the current game folder (" + gameFolder + ")");
+      const means = [];
+      if (world.unpacking) { choices.push("Carry on unpacking CNBetaWin3.5.3.zip into D:\\Games\\ZZZ Unpacked"); means.push("carry_on"); }
+      if (hasCurrent) { choices.push("Keep the current game folder (" + gameFolder + ")"); means.push("keep"); }
       choices.push("A game folder I already have", "A full-client archive (.zip or .tar.zst) to unpack");
-      const picked = (await api.ask({ kind: "choose", label: "Game", choices: choices, default: 0 })) + (hasCurrent ? 0 : 1);
+      means.push("have", "unpack");
+      const picked = means[await api.ask({ kind: "choose", label: "Game", choices: choices, default: 0 })];
       let folder;
-      if (picked === 0) {
+      if (picked === "carry_on") {
+        folder = await unpackFreeing(api, "CNBetaWin3.5.3.zip");
+      } else if (picked === "keep") {
         folder = gameFolder;
-      } else if (picked === 1) {
+      } else if (picked === "have") {
         folder = await askPath(api, "Game folder (type it, or drag it here)", "folder");
       } else {
         const archive = await askPath(api, "Full-client archive (type it, or drag it here)", "file", [".zip", ".tar.zst"]);
-        api.say("info", "Unpacking " + archive + "...");
-        await api.work("Unpacking", 17400000000, "bytes", 3000, { files: 14200, speed: 240000000 });
-        folder = "D:\\Games\\ZZZ Unpacked";
+        folder = await askPath(api, "Empty or new folder to unpack it into", "folder");
+        const zip = !/\.tar\.zst$/i.test(archive);
+        if (zip) api.say("info", "The archive's space can be freed while the game comes out. That needs about 3.1 GB free instead of 78.3 GB; D: has 85.0 GB. The archive is used up on the way and can't be brought back.");
+        const remove = await api.ask({ kind: "yes_no", label: zip ? "Delete the archive while unpacking?" : "Delete the archive once the game is unpacked?", default: false });
+        if (zip && remove) {
+          folder = await unpackFreeing(api, archive);
+        } else {
+          api.say("info", "Unpacking " + archive + "...");
+          await api.work("Unpacking", 17400000000, "bytes", 3000, { files: 14200, speed: 240000000 });
+          if (remove && !/wrong/i.test(folder)) api.say("success", "The archive is deleted.");
+        }
       }
-      if (!/wrong/i.test(folder)) return folder;
+      if (!/wrong/i.test(folder)) {
+        if (picked === "carry_on" || picked === "unpack") api.say("info", "The game is unpacked in " + folder + ". If Setup stops before it's done, pick that folder next time, with \"A game folder I already have\".");
+        return folder;
+      }
       api.say("failure", folder + " isn't a Zenless Zone Zero game folder: it has no ZenlessZoneZeroBeta.exe or ZenlessZoneZero.exe.");
       if ((await api.ask({ kind: "choose", label: "What now?", choices: ["Pick another game folder", "Cancel setup"], default: 0 })) !== 0) throw ABORTED;
     }
@@ -2447,6 +2496,10 @@
   function formOf(blank, sent) {
     if (sent === undefined) sent = blank;
     if (blank === null && sent === null) return null;
+    if (typeof blank === "boolean") {
+      if (typeof sent !== "boolean") throw notUnderstood();
+      return sent;
+    }
     if (blank === null || typeof blank !== "object") {
       if (typeof blank === "string" ? typeof sent !== "string" : !(Number.isInteger(sent) && sent >= 0)) throw notUnderstood();
       return sent;
@@ -2527,111 +2580,460 @@
     });
   }
 
-  // ---- The Discset screen, made up (src/gui/discsetscreen.zig) ----
+  // ---- The Loadout screen, made up (src/gui/rollrules.zig, loadoutform.zig, loadoutscreen.zig and
+  // loadoutactions.zig, and src/sheet.zig and puton.zig) ----
+  // The rules for rolls, for loading and for what putting it on needs are the engine's. The characters are
+  // the Character screen's, with gear by specialty, and their stats are made up and worked out more simply.
 
-  const noSix = { four: null, two: null, level: 15, discs: [1, 2, 3, 4, 5, 6].map(function () { return blankDisc.disc; }) };
-  const setBoxes = [
-    { half: "four", pc: "4pc", where: "Discs 1 to 4", title: "Choose the 4-piece set" },
-    { half: "two", pc: "2pc", where: "Discs 5 and 6", title: "Choose the 2-piece set" },
-  ];
-  // The totals' order (names.json's roll_order); any other stat comes after these.
+  const setBoxes = {
+    four: { pc: "4pc", where: "Discs 1 to 4", title: "Choose the 4-piece set", first: "Choose the 4-piece set first.", from: 0, to: 4 },
+    two: { pc: "2pc", where: "Discs 5 and 6", title: "Choose the 2-piece set", first: "Choose the 2-piece set first.", from: 4, to: 6 },
+  };
+  // names.json's roll_order.
   const rollOrder = ["52", "53", "22", "51", "12", "32", "21", "11", "31", "41"];
-  const blankMainOption = { value: "", label: "(choose a main stat)" };
+  const six = [0, 1, 2, 3, 4, 5];
+  const noLoadout = {
+    who: null, four: null, two: null, own: [null, null, null, null, null, null], level: 15, discs: six.map(function () { return blankDisc.disc; }),
+    standard: true, effective: 3, plus: null,
+  };
 
-  function halfOf(n) { return n <= 4 ? "four" : "two"; }
-
+  function halfOf(i) { return i < 4 ? "four" : "two"; }
+  function setOf(f, i) { return f[halfOf(i)] !== null ? f[halfOf(i)] : f.own[i]; }
+  function setNameOf(id) { return (discSet(id) || { name: "Disc set " + id }).name; }
   // The one main stat a disc can have (1 to 3), or null.
   function fixedMain(n) { return n <= 3 ? mainOptions(n)[0] : null; }
+  function statName(key) { return (discStats.filter(function (s) { return s[0] === key; })[0] || [0, "Stat " + key])[1]; }
+  // The stat a main stat or a substat is; a Custom… one by its ID, "" while there's none.
+  function keyOf(s) { return s.pick !== "custom" ? s.pick : within(s.id, 1, 65535) ? String(Number(s.id)) : ""; }
+  function mainKey(disc, n) { return keyOf(disc.main) || (fixedMain(n) && !disc.main.pick ? fixedMain(n).value : ""); }
 
-  function checkSets(f) {
-    [f.four, f.two].forEach(function (id) { if (id !== null && !isSet(id)) throw notUnderstood(); });
-    return f;
+  // ---- The rolls (rollrules.zig) ----
+
+  function rollsOn(f, key) {
+    return f.discs.reduce(function (sum, disc) { return disc.subs.reduce(function (n, s) { return keyOf(s) === key ? n + s.rolls : n; }, sum); }, 0);
+  }
+  function mostOf(f, key) {
+    if (!f.standard) return null;
+    const less = [3, 4, 5].filter(function (i) { return mainKey(f.discs[i], i + 1) === key; }).length * 2;
+    return Math.min(14, 14 - less + (f.effective === 2 && String(f.plus) === key ? 2 : 0));
+  }
+  function addedOf(f) { return rollOrder.reduce(function (n, key) { return n + Math.max(0, rollsOn(f, key) - 2); }, 0); }
+  function totalOf(f) { return rollOrder.reduce(function (n, key) { return n + rollsOn(f, key); }, 0); }
+  function whyAtMost(f, key) {
+    const most = mostOf(f, key);
+    if (most === null) return null;
+    if (rollsOn(f, key) >= most) return statName(key) + " is at its most, " + most + (most < 14 ? ": it's also a main stat, which takes 2 off for each." : ".");
+    return rollsOn(f, key) >= 2 && addedOf(f) >= 28 ? "All 28 added rolls are used. Take one off another substat first." : null;
+  }
+  // Where one more roll goes: a line with room, else a new one, on a disc whose main stat it is last.
+  function placeFor(f, key) {
+    let found = null;
+    f.discs.forEach(function (disc) { disc.subs.forEach(function (s) { if (!found && s.pick === key && s.rolls < 6) found = s; }); });
+    [false, true].forEach(function (same) {
+      f.discs.forEach(function (disc, i) {
+        if (found || (mainKey(disc, i + 1) === key) !== same || disc.subs.some(function (s) { return keyOf(s) === key; })) return;
+        found = disc.subs.filter(function (s) { return !s.pick; })[0] || null;
+      });
+    });
+    return found;
+  }
+  function whyNotMore(f, key) { return whyAtMost(f, key) || (placeFor(f, key) ? null : "No disc has a free line for it."); }
+  function rollMore(f, key) {
+    const s = placeFor(f, key);
+    if (!s) return;
+    s.rolls = s.pick ? s.rolls + 1 : 1;
+    s.pick = key;
+  }
+  function rollLess(f, key) {
+    const lines = [];
+    f.discs.forEach(function (disc) { disc.subs.forEach(function (s) { if (s.pick === key) lines.push(s); }); });
+    const last = lines.pop();
+    if (!last) return false;
+    if (last.rolls > 1) last.rolls -= 1;
+    else Object.assign(last, blankSub);
+    return true;
+  }
+  function overSaid(f) {
+    if (!f.standard) return null;
+    const over = rollOrder.filter(function (key) { return rollsOn(f, key) > mostOf(f, key); })[0];
+    if (over) return statName(over) + " has " + rollsOn(f, over) + " rolls and the most is " + mostOf(f, over) + ". Take " + (rollsOn(f, over) - mostOf(f, over)) + " off.";
+    return addedOf(f) > 28 ? addedOf(f) + " rolls are added and the most is 28. Take " + (addedOf(f) - 28) + " off." : null;
   }
 
-  function discsetView(args) {
-    const a = checkSets(formOf({ uid: "", four: null, two: null }, args));
-    if (world.installed === "none") throw refused("ZZZPSTools isn't set up yet.");
-    const uid = uidNumber(a.uid);
-    return {
-      uid: uidLine(uid), no_uid: uid === null ? noUid : null, tiles: setTiles(), empty: null,
-      sets: setBoxes.map(function (box) {
-        const s = a[box.half] === null ? null : discSet(a[box.half]);
-        return Object.assign({}, box, {
-          id: s ? s.id : null, pic: s ? s.pic : null, name: s ? s.name : "Choose a set", two: s ? s.two : [], four: s && box.half === "four" ? s.four : [],
-          hover: s ? "Click to choose another set" + bonusLines(s) : "Click to choose a set",
-        });
-      }),
-    };
+  // ---- What the made-up characters have on ----
+
+  // By specialty: the 4-piece and the 2-piece set, the main stats of discs 4 to 6, and each disc's substats as "stat rolls".
+  const madeGear = {
+    Attack: [403, 410, ["53", "61", "22"], ["52 6, 53 6, 22 6, 21 2", "52 6, 53 3, 22 5, 12 2", "52 2, 11 2, 32 2, 31 2", "41 2, 51 2", "", ""]],
+    Stun: [408, 407, ["53", "61", "72"], ["52 6, 53 6, 22 6, 21 2", "52 6, 53 4, 22 6, 12 2", "11 2, 32 2, 31 2, 41 2", "51 2", "", ""]],
+    Anomaly: [405, 403, ["51", "62", "71"], ["51 6, 22 6, 21 6, 52 2", "51 6, 22 6, 12 2, 53 2", "51 2, 22 2, 11 2, 32 2", "31 2, 41 2", "", ""]],
+    Support: [406, 401, ["12", "12", "71"], ["22 6, 12 6, 51 6, 52 2", "22 6, 12 4, 51 4, 53 2", "22 2, 21 2, 11 2, 32 2", "31 2, 41 2", "", ""]],
+    Defense: [401, 407, ["53", "32", "32"], ["52 6, 53 6, 32 6, 22 2", "52 6, 53 4, 32 4, 12 2", "52 2, 21 2, 11 2, 51 2", "31 2, 41 2", "", ""]],
+    Rupture: [406, 407, ["53", "12", "12"], ["52 6, 53 6, 12 6, 22 2", "52 6, 53 4, 12 4, 21 2", "52 2, 11 2, 32 2, 51 2", "31 2, 41 2", "", ""]],
+    Armorer: [401, 407, ["53", "62", "32"], ["52 6, 32 6, 53 6, 22 2", "52 6, 32 6, 53 2, 12 2", "52 2, 21 2, 11 2, 51 2", "31 2, 41 2", "", ""]],
+  };
+  // Whose each W-Engine is.
+  const signatures = { 1811: 17003, 1791: 17006, 1771: 17005, 1751: 17001, 1731: 16004, 1711: 16002, 1691: 17007, 1671: 16001, 1651: 17002, 1631: 16003, 1611: 16005, 1591: 17004 };
+
+  function starFor(level) { return Math.max(1, Math.floor((level - 1) / 10)); }
+  function copyOf(value) { return JSON.parse(JSON.stringify(value)); }
+
+  // {engine, discs: [{set, level, disc} or null ×6]}. Hollis's sets are laid out another way, Kit has a stat
+  // names.json doesn't, and Bramble has nothing on.
+  function madeWorn(agent) {
+    const gear = madeGear[agent.specialty];
+    if (agent.name === "Bramble") return { engine: null, discs: six.map(function () { return null; }) };
+    const discs = six.map(function (i) {
+      const subs = gear[3][i].split(", ").filter(Boolean).map(function (s) { return Object.assign({}, blankSub, { pick: s.split(" ")[0], rolls: Number(s.split(" ")[1]) }); });
+      while (subs.length < 4) subs.push(Object.assign({}, blankSub));
+      return { set: i < 4 ? gear[0] : gear[1], level: 15, disc: { main: Object.assign({}, blankMain, { pick: i < 3 ? "" : gear[2][i - 3] }), subs: subs } };
+    });
+    if (agent.name === "Hollis") [2, 4].forEach(function (i) { discs[i].set = i === 2 ? gear[1] : gear[0]; });
+    if (agent.name === "Kit") discs[4].disc.subs[0] = { pick: "custom", id: "777", value: "5", rolls: 2 };
+    return { engine: { id: signatures[agent.id], level: 60, star: 5, phase: 1 }, discs: discs };
   }
 
-  // The six discs, the level and the sets, with every pick checked (discsetscreen.verdicts).
-  function sixOf(sent) {
-    const f = checkSets(formOf(noSix, sent));
-    if (f.level > 15) throw notUnderstood();
+  // What each player's characters have on, and what lies in their bag, by UID: kept from when it's first asked.
+  const wornBy = {};
+  function gearOf(uid) {
+    if (!wornBy[uid]) {
+      wornBy[uid] = { on: {}, bag: [] };
+      madeAgents.forEach(function (agent) { wornBy[uid].on[agent.id] = madeWorn(agent); });
+    }
+    return wornBy[uid];
+  }
+
+  // One disc or W-Engine as the server compares them: the order of the substats and lines with nothing don't count.
+  function discMark(slot, worn) {
+    if (!worn) return null;
+    const line = function (s) { return keyOf(s) + "/" + (s.pick === "custom" ? s.value : "") + "/" + (s.rolls || 0); };
+    return JSON.stringify([slot, worn.set, worn.level, mainKey(worn.disc, slot), worn.disc.subs.filter(function (s) { return s.pick; }).map(line).sort()]);
+  }
+  function engineMark(e) { return e ? JSON.stringify([e.id, e.level, e.star || starFor(e.level), e.phase]) : null; }
+
+  // ---- The form (loadoutform.zig) ----
+
+  function loadoutOf(sent) {
+    const own = sent && typeof sent === "object" && !Array.isArray(sent) ? Object.assign({}, sent) : sent;
+    const engine = own && own.engine !== undefined ? own.engine : null;
+    if (own) delete own.engine;
+    const f = Object.assign({ who: null, engine: null }, formOf(noLoadout, own));
+    if (engine !== null) f.engine = Object.assign({ star: null }, formOf({ id: 0, level: 60, star: null, phase: 1 }, engine));
+    const e = f.engine;
+    if (e && (e.id < engineLow || e.id > engineHigh || e.level < 1 || e.level > 60 || e.phase < 1 || e.phase > 5 || (e.star !== null && e.star > 5))) throw notUnderstood();
+    if (f.level > 15 || (f.effective !== 2 && f.effective !== 3) || (f.plus !== null && rollOrder.indexOf(String(f.plus)) < 0)) throw notUnderstood();
+    f.own.concat(f.four, f.two).forEach(function (id) { if (id !== null && !isSet(id)) throw notUnderstood(); });
     f.discs.forEach(function (disc, i) {
-      const fixed = fixedMain(i + 1);
-      if (!offers([blankMainOption].concat(fixed || mainOptions(i + 1)), disc.main.pick)) throw notUnderstood();
+      if (disc.main.pick && !offers(mainOptions(i + 1), disc.main.pick)) throw notUnderstood();
       checkSubs(disc);
     });
     return f;
+  }
+  function newLoadout(f) {
+    f.discs = copyOf(noLoadout.discs);
+    if (f.standard) rollOrder.forEach(function (key) { rollMore(f, key); rollMore(f, key); });
+    return Object.assign(f, { four: null, two: null, own: copyOf(noLoadout.own), level: 15 });
+  }
+  function loadGear(f, on) {
+    newLoadout(f);
+    f.engine = copyOf(on.engine);
+    if (!on.discs.some(Boolean)) return;
+    f.discs = on.discs.map(function (d) { return d ? copyOf(d.disc) : copyOf(blankDisc.disc); });
+    f.own = on.discs.map(function (d) { return d ? d.set : null; });
+    const levels = on.discs.filter(Boolean).map(function (d) { return d.level; });
+    f.level = levels.every(function (n) { return n === levels[0]; }) ? levels[0] : 15;
+    Object.keys(setBoxes).forEach(function (half) {
+      const own = f.own.slice(setBoxes[half].from, setBoxes[half].to);
+      if (own[0] === null || own.some(function (id) { return id !== own[0]; })) return;
+      f[half] = own[0];
+      for (let i = setBoxes[half].from; i < setBoxes[half].to; i++) f.own[i] = null;
+    });
+    if (f.effective !== 2 || !overSaid(f)) return;
+    const before = f.plus;
+    f.plus = Number(rollOrder.filter(function (key) { f.plus = Number(key); return !overSaid(f); })[0]) || before;
+  }
+  function clickOn(f, uid, act) {
+    const a = formOf({ do: "", id: null, key: null, disc: null }, act);
+    const save = uid === null ? null : charSaveOf(uid).save;
+    const onNow = function (id) { return save && save.chars[id] ? gearOf(uid).on[id] : null; };
+    if (a.do === "who") {
+      const on = onNow(a.id);
+      if (!on) return;
+      f.who = a.id;
+      f.effective = ["Support", "Anomaly", "Defense"].indexOf(charAgent(a.id).specialty) >= 0 ? 2 : 3;
+      f.plus = null;
+      loadGear(f, on);
+    } else if (a.do === "clear" && a.disc) {
+      f.discs[a.disc - 1] = copyOf(blankDisc.disc);
+    } else if (a.do === "clear") {
+      newLoadout(f);
+      f.engine = f.who !== null && onNow(f.who) ? copyOf(onNow(f.who).engine) : null;
+    } else if ((a.do === "more" || a.do === "less") && rollOrder.indexOf(String(a.key)) >= 0) {
+      const key = String(a.key);
+      if (a.do === "less") rollLess(f, key);
+      else if (!whyNotMore(f, key)) rollMore(f, key);
+    } else if (a.do === "engine" && a.id !== null) {
+      if (f.who !== null) f.engine = { id: a.id, level: 60, star: null, phase: 1 };
+    } else throw notUnderstood();
   }
 
   // Why disc `n` can't be sent yet, or null.
   function sixWaits(f, n) {
     const disc = f.discs[n - 1];
-    if (f[halfOf(n)] === null) return n <= 4 ? "Choose the 4-piece set first." : "Choose the 2-piece set first.";
+    if (setOf(f, n - 1) === null) return setBoxes[halfOf(n - 1)].first;
     if (!disc.main.pick && !fixedMain(n)) return "Choose disc " + n + "'s main stat first.";
     const why = customWaits(disc);
     return why ? "Disc " + n + "'s " + why : null;
   }
-
-  // Why all six can't be sent yet, or null: what's still to choose, then the first disc's own.
-  function allWait(f) {
-    const missing = f.four === null || f.two === null || f.discs.some(function (disc, i) { return !disc.main.pick && !fixedMain(i + 1); });
-    if (missing) return "Choose both sets and the main stats for discs 4 to 6 first.";
-    return [1, 2, 3, 4, 5, 6].map(function (n) { return sixWaits(f, n); }).filter(Boolean)[0] || null;
+  // Why the whole set can't be yet, or null: what's still to choose, then the first disc's own.
+  function setWaits(f) {
+    if (six.some(function (i) { return setOf(f, i) === null || (!f.discs[i].main.pick && !fixedMain(i + 1)); })) return "Choose both sets and the main stats for discs 4 to 6 first.";
+    return six.map(function (i) { return sixWaits(f, i + 1); }).filter(Boolean)[0] || null;
   }
 
-  // The discs' rolls per stat, {id: rolls}, in the order they first appear; a Custom… one counts by its stat ID.
-  function rollsOf(discs) {
-    const out = new Map();
-    discs.forEach(function (disc) {
-      disc.subs.forEach(function (s) {
-        const id = s.pick !== "custom" ? s.pick : within(s.id, 1, 65535) ? String(Number(s.id)) : "";
-        if (id) out.set(id, (out.get(id) || 0) + s.rolls);
-      });
+  // ---- What putting it on needs (puton.zig) ----
+
+  // {why, needs: [6 discs then the W-Engine, each "on", "spare", "new" or null], allOn}.
+  function putOf(f, uid) {
+    if (f.who === null) return { why: "Choose a character first.", needs: null, allOn: false };
+    const waits = setWaits(f);
+    if (waits) return { why: waits, needs: null, allOn: false };
+    const found = uid === null ? { kind: "typed" } : charSaveOf(uid);
+    const over = overSaid(f);
+    if (found.kind !== "ready") return { why: over || (found.kind === "typed" ? noUid : noSaveSaid(found.kind, uid)), needs: null, allOn: false };
+    const all = gearOf(uid);
+    const on = all.on[f.who];
+    const need = function (now, wanted) { return wanted === null ? null : now === wanted ? "on" : all.bag.indexOf(wanted) >= 0 ? "spare" : "new"; };
+    const wanted = six.map(function (i) { return { set: setOf(f, i), level: f.level, disc: f.discs[i] }; });
+    const needs = wanted.map(function (d, i) { return need(discMark(i + 1, on.discs[i]), discMark(i + 1, d)); }).concat(need(engineMark(on.engine), engineMark(f.engine)));
+    const odd = isKaysan() && f.discs.some(function (disc, i) {
+      const keys = disc.subs.map(keyOf).filter(Boolean);
+      return needs[i] !== "on" && (disc.main.pick === "custom" || disc.subs.some(function (s) { return s.pick === "custom"; }) || keys.some(function (key, k) { return keys.indexOf(key) !== k; }));
     });
-    return out;
-  }
-  function countOf(id, count) {
-    const stat = discStats.filter(function (s) { return s[0] === id; })[0];
-    return { label: stat ? stat[1] : "Stat " + id, count: count };
-  }
-
-  function discsetForm(args) {
-    const f = formArg(args, sixOf);
-    const rolled = rollsOf(f.discs);
-    const others = Array.from(rolled.keys()).filter(function (id) { return rollOrder.indexOf(id) < 0; });
-    const totals = rollOrder.concat(others).map(function (id) { return countOf(id, rolled.get(id) || 0); });
+    const allOn = needs.every(function (n) { return n === null || n === "on"; });
     return {
-      form: f, row: { key: "level", label: "Level, all six", kind: "step", min: 0, max: 15, start: 15 },
-      stats: subOptions, rolls: { min: 1, max: 6 },
-      discs: f.discs.map(function (disc, i) {
-        const n = i + 1;
-        const id = f[halfOf(n)];
-        const set = id === null ? null : discSet(id);
-        const fixed = fixedMain(n);
-        return {
-          disc: n, title: "Disc " + n, half: halfOf(n), set: id === null ? "No set yet" : set ? set.name : "Disc set " + id,
-          main: fixed ? fixed.label : null, mains: fixed ? null : [blankMainOption].concat(mainOptions(n)),
-          lines: Array.from(rollsOf([disc])).map(function (e) { return countOf(e[0], e[1]); }), none: "No substats yet", why: sixWaits(f, n),
-        };
-      }),
-      all: { button: "Create all six", why: allWait(f) },
-      totals: totals, total: totals.reduce(function (sum, c) { return sum + c.count; }, 0) + " in total",
-      note: "Counts include each substat's first roll. A substat set to 1 has only that first roll. 1 is the lowest you can set, because the game shows 0 for a substat with no rolls.",
+      why: over || (odd ? "This server won't put on a Custom… stat, or a disc with the same substat twice. Create the discs instead, and put them on in the game." : allOn ? charName(f.who) + " has all of this on already." : null),
+      needs: needs, allOn: allOn && !over && !odd,
     };
   }
+  function noSaveSaid(kind, uid) {
+    return kind === "none" ? "UID " + uid + " has no save on this server yet. Log in to the game, then Kick to save." : "UID " + uid + "'s save is being written. It shows again in a moment.";
+  }
+  function countNeeds(needs, which) { return needs.filter(function (n) { return n === which; }).length; }
+  function noteOf(needs) {
+    const engine = { spare: "W-Engine from your inventory", new: "New W-Engine" }[needs[6]];
+    const discs = needs.slice(0, 6);
+    if (!engine && countNeeds(discs, "on") === 6) return "All of this is on already";
+    const parts = engine ? [engine] : [];
+    let noun = true;
+    [["new", " new", ""], ["spare", "", " from your inventory"], ["on", "", " unchanged"]].forEach(function (w) {
+      const n = countNeeds(discs, w[0]);
+      if (!n) return;
+      parts.push(n + w[1] + (noun ? (n === 1 ? " disc" : " discs") : "") + w[2]);
+      noun = false;
+    });
+    return parts.join(", ");
+  }
+
+  // ---- The stats, made up (sheet.zig) ----
+
+  // At level 60 with nothing on: HP, ATK, DEF, Impact, Crit Rate, Crit DMG, Anomaly Mastery and Proficiency, and Energy Regen.
+  const madeStats = {
+    Attack: [7600, 930, 610, 93, 19.4, 50, 94, 93, 1.2], Stun: [7700, 750, 600, 119, 5, 50, 92, 94, 1.2], Anomaly: [7600, 860, 610, 86, 5, 50, 150, 118, 1.2],
+    Support: [7900, 760, 600, 84, 5, 50, 95, 96, 1.2], Defense: [8000, 730, 720, 95, 5, 50, 90, 90, 1.2],
+    Rupture: [8300, 870, 440, 93, 19.4, 50, 92, 90, 0], Armorer: [5700, 630, 720, 93, 19.4, 50, 78, 77, 0],
+  };
+  // What one roll gives, and a main stat at level 15.
+  const rollGives = { 11: 112, 12: 3, 21: 19, 22: 3, 31: 15, 32: 4.8, 41: 9, 51: 9, 52: 4.8, 53: 2.4 };
+  const mainGives = { 11: 2200, 12: 30, 21: 316, 22: 30, 31: 184, 32: 48, 51: 92, 52: 48, 53: 24, 61: 24, 62: 30, 71: 60, 72: 18 };
+  // The 2-piece bonuses that are plain stats: [stat, amount], or an attribute's DMG Bonus.
+  const setGives = { 343: ["Fire", 8], 401: ["32", 14], 402: ["Ice", 8], 403: ["22", 9], 404: ["Wind", 8], 405: ["51", 25], 406: ["12", 9], 407: ["53", 7], 408: ["72", 5], 409: ["Fire", 8], 410: ["61", 7] };
+  // A W-Engine's first stat, and its second by specialty.
+  const engineGives = { Attack: ["53", 24], Stun: ["72", 18], Anomaly: ["22", 30], Support: ["71", 60], Defense: ["32", 48], Rupture: ["12", 30], Armorer: ["32", 48] };
+
+  function grouped(n) { return Math.floor(n + 1e-6).toLocaleString("en-US"); }
+  function percentOf(n) { return (Math.round(n * 10) / 10).toFixed(1).replace(/\.0$/, "") + "%"; }
+  const wholeStats = ["11", "21", "31", "41", "51"];
+  function amountOf(key, n) { return wholeStats.indexOf(key) >= 0 ? grouped(n) : percentOf(n); }
+  function engineStats(e) {
+    const known = madeEngine(e.id) || {};
+    const second = engineGives[known.specialty] || ["22", 30];
+    const star = e.star || starFor(e.level);
+    const top = known.specialty === "Armorer" ? 448 : { S: 713, A: 624, B: 475 }[known.rarity] || 713;
+    return { of: known.specialty === "Armorer" ? "DEF" : "ATK", first: Math.floor(top * (0.06 + 0.94 * e.level / 60)), key: second[0], second: second[1] * (1 + 0.3 * star) / 2.5 };
+  }
+  function engineSaid(e) {
+    const g = engineStats(e);
+    return g.of + " " + grouped(g.first) + " · " + statName(g.key).replace(/%$/, "") + " " + percentOf(g.second);
+  }
+  function madeSheet(f, entry) {
+    const agent = charAgent(f.who);
+    const b = madeStats[agent.specialty];
+    const scale = 0.3 + 0.7 * entry.level / 60;
+    const base = { HP: b[0] * scale, ATK: b[1] * scale, DEF: b[2] * scale };
+    const a = {};
+    const add = function (key, n) { a[key] = (a[key] || 0) + n; };
+    const of = function (key) { return a[key] || 0; };
+    if (f.engine) {
+      const g = engineStats(f.engine);
+      base[g.of] += g.first;
+      add(g.key, g.second);
+    }
+    const counts = {};
+    f.discs.forEach(function (disc, i) {
+      const set = setOf(f, i);
+      if (set === null && !disc.main.pick && !disc.subs.some(function (s) { return s.pick; })) return;
+      if (set !== null) counts[set] = (counts[set] || 0) + 1;
+      const main = mainKey(disc, i + 1);
+      if (mainGives[main]) add(main, mainGives[main] * (1 + 0.2 * f.level) / 4);
+      disc.subs.forEach(function (s) { if (rollGives[keyOf(s)]) add(keyOf(s), rollGives[keyOf(s)] * s.rolls); });
+    });
+    Object.keys(counts).forEach(function (set) { if (counts[set] >= 2 && setGives[set]) add(setGives[set][0], setGives[set][1]); });
+
+    const hp = base.HP + Math.ceil(base.HP * of("12") / 100) + of("11");
+    const atk = base.ATK + Math.floor(base.ATK * of("22") / 100) + of("21");
+    const rows = [["HP", grouped(hp)], ["ATK", grouped(atk)], ["DEF", grouped(base.DEF * (1 + of("32") / 100) + of("31"))], ["Impact", grouped(b[3] * (1 + of("72") / 100))]];
+    const dmg = b[5] + of("52");
+    const from = agent.specialty === "Armorer" ? Math.floor(dmg * 35 + 1e-6) / 100 : 0;
+    rows.push(["Crit Rate", percentOf(b[4] + of("53") + from), from ? "Includes " + percentOf(from) + " from Crit DMG: 0.35% for every 1%." : null], ["Crit DMG", percentOf(dmg)]);
+    if (agent.specialty === "Armorer") rows.push(["Laceration DMG", "150%"]);
+    rows.push(["Anomaly Mastery", grouped(b[6])], ["Anomaly Proficiency", grouped(b[7] + of("51"))]);
+    if (agent.specialty === "Rupture") {
+      rows.push(["Sheer Force", grouped(Math.floor(atk * 0.3) + Math.floor(hp * 0.1)), "Includes " + grouped(atk * 0.3) + " from ATK: 30% of it.\nIncludes " + grouped(hp * 0.1) + " from HP: 10% of it."]);
+    } else rows.push(["PEN Ratio", percentOf(of("61"))], ["Flat PEN", grouped(of("41"))]);
+    if (of("62")) add("Electric", of("62"));
+    rows.push([agent.attribute + " DMG Bonus", percentOf(of(agent.attribute))]);
+    ["Physical", "Fire", "Ice", "Electric", "Wind", "Ether"].forEach(function (name) { if (name !== agent.attribute && of(name)) rows.push([name + " DMG Bonus", percentOf(of(name))]); });
+    if (b[8]) rows.push(["Energy Regen", (b[8] * (1 + of("71") / 100)).toFixed(2).replace(/\.?0+$/, "")]);
+    return rows.map(function (r) { return { label: r[0], value: r[1], hover: r[2] || null }; });
+  }
+
+  // ---- The looks (loadoutscreen.zig) ----
+
+  function loadoutView(args) {
+    const a = args === null ? {} : args;
+    if (typeof a !== "object" || Array.isArray(a) || Object.keys(a).some(function (key) { return ["uid", "who", "all"].indexOf(key) < 0; })) throw notUnderstood();
+    if (typeof (a.uid || "") !== "string" || !(a.who === undefined || a.who === null || Number.isInteger(a.who)) || ["undefined", "boolean"].indexOf(typeof a.all) < 0) throw notUnderstood();
+    if (world.installed === "none") throw refused("ZZZPSTools isn't set up yet.");
+    const uid = uidNumber(a.uid || "");
+    const found = uid === null ? { kind: "typed", save: null } : charSaveOf(uid);
+    const kind = Number.isInteger(a.who) && charAgent(a.who) ? charAgent(a.who).specialty : null;
+    const own = signatures[a.who];
+    const all = !!a.all || kind === null;
+    const engines = madeEngines.filter(function (e) { return all || e.specialty === kind; }).sort(function (x, y) { return (y.id === own) - (x.id === own) || y.id - x.id; });
+    return {
+      uid: uidLine(uid), no_uid: uid === null ? noUid : null,
+      who: {
+        title: "Choose a character", empty: found.kind === "none" || found.kind === "writing" ? noSaveSaid(found.kind, uid) : null,
+        tiles: found.save ? madeAgents.filter(function (x) { return found.save.chars[x.id]; }).map(function (x) {
+          return { id: x.id, pic: letterPic(x.name), sub: "M" + rowValue(uid, x.id, found.save, "mindscape"), locked: false, hover: null };
+        }) : [],
+      },
+      engines: {
+        title: "Choose a W-Engine" + (kind ? " for " + charName(a.who) : ""), empty: null,
+        tiles: engines.map(function (e) { return { id: e.id, pic: e.pic, sub: e.id === own ? "Signature" : null, locked: false, hover: e.name }; }),
+        chips: (kind ? [{ value: "own", label: kind, icon: null, on: !all }] : []).concat({ value: "all", label: "All", icon: null, on: all }),
+        note: all && kind ? "Any character can wear any W-Engine, but its effect only works for its own specialty." : null,
+      },
+      sets: { four: setBoxes.four.title, two: setBoxes.two.title, tiles: setTiles(), empty: null },
+    };
+  }
+
+  function setBoxOf(f, half) {
+    const spec = setBoxes[half];
+    const s = f[half] === null ? null : discSet(f[half]);
+    const own = !s && f.own.slice(spec.from, spec.to).some(function (id) { return id !== null; });
+    return {
+      id: s ? s.id : null, pic: s ? s.pic : null, name: s ? s.name : own ? "Different sets" : "Choose a set", lines: [], pc: spec.pc, where: spec.where,
+      two: s ? s.two : [], four: s && half === "four" ? s.four : [], off: false,
+      hover: s ? "Click to choose another set" + bonusLines(s) : own ? "Click to choose one set for them" : "Click to choose a set",
+    };
+  }
+  function plainBox(name, lines, hover, off) {
+    return { id: null, pic: null, name: name, lines: lines, pc: null, where: null, two: [], four: [], hover: hover, off: !!off };
+  }
+
+  function loadoutForm(args) {
+    const a = args === null ? {} : args;
+    if (typeof a !== "object" || Array.isArray(a) || Object.keys(a).some(function (key) { return ["uid", "form", "acts"].indexOf(key) < 0; }) || typeof (a.uid || "") !== "string") throw notUnderstood();
+    if (a.acts !== undefined && !Array.isArray(a.acts)) throw notUnderstood();
+    const f = a.form === undefined || a.form === null ? newLoadout(loadoutOf(null)) : loadoutOf(a.form);
+    if (world.installed === "none") throw refused("ZZZPSTools isn't set up yet.");
+    const uid = uidNumber(a.uid || "");
+    const found = uid === null ? { kind: "typed", save: null } : charSaveOf(uid);
+    // Only a save that was read says they aren't in it: a slip in the UID box loses nothing.
+    if (f.who !== null && found.save && !found.save.chars[f.who]) f.who = null;
+    if (f.who === null) f.engine = null;
+    (a.acts || []).forEach(function (act) { clickOn(f, uid, act); });
+
+    const agent = f.who === null ? null : charAgent(f.who);
+    const name = f.who === null ? null : charName(f.who);
+    const entry = f.who !== null && found.save ? Object.assign({}, found.save.chars[f.who], { level: rowValue(uid, f.who, found.save, "level"), core_skill: rowValue(uid, f.who, found.save, "core_skill") }) : null;
+    const engine = f.engine ? madeEngine(f.engine.id) || { name: "W-Engine " + f.engine.id, pic: letterPic("W-Engine") } : null;
+    const put = putOf(f, uid);
+    const over = overSaid(f);
+    const again = "Click to choose another one";
+    const theirs = "Click to choose someone else, or the same one again to put back what they have on." +
+      (entry ? "\n\nFrom UID " + uid + "'s save, last saved " + savedWhen(found.save.at) + ". Kick saves it, so this catches up." : "");
+    return {
+      form: f,
+      who: !agent ? plainBox("Choose a character", ["To see their stats, and to put gear on them"], "Click to choose a character", uid === null)
+        : Object.assign(plainBox(name, [agent.attribute + " · " + agent.specialty].concat(entry ? "Level " + entry.level + " · Core Skill " + entry.core_skill : []), theirs), { id: f.who, pic: letterPic(name) }),
+      engine: !agent ? plainBox("W-Engine", ["Choose a character first"], "Choose a character first.", true) : !engine ? plainBox("No W-Engine", ["Click to choose one"], "Click to choose a W-Engine")
+        : Object.assign(plainBox(engine.name, [(signatures[f.who] === f.engine.id ? "Signature · " : "") + "Phase " + f.engine.phase, engineSaid(f.engine)], again), { id: f.engine.id, pic: engine.pic }),
+      four: setBoxOf(f, "four"), two: setBoxOf(f, "two"),
+      engine_rows: f.engine ? { level: engineRows[0], phase: engineRows[2], modification: "Modification " + (f.engine.star || starFor(f.engine.level)) } : null,
+      no_engine: f.engine ? null : agent ? "Choose a W-Engine first." : "Choose a character to change their W-Engine.",
+      mains: [4, 5, 6].map(function (n) { return { disc: n, label: "Disc " + n, options: [{ value: "", label: "(choose)" }].concat(mainOptions(n)) }; }),
+      stats: subOptions, line_rolls: { min: 1, max: 6 },
+      rolled: { title: "Rolls for the whole set", text: (f.standard ? addedOf(f) + " of 28 added · " : "") + totalOf(f) + " in total", part: Math.min(100, Math.floor(addedOf(f) * 100 / 28)), over: !!over },
+      rolls: rollOrder.map(function (key) {
+        const count = rollsOn(f, key);
+        const most = mostOf(f, key);
+        return { key: Number(key), label: statName(key), sum: count ? amountOf(key, rollGives[key] * count) : "", count: count, limit: most, low: most !== null && most < 14, over: most !== null && count > most, more: whyNotMore(f, key) };
+      }),
+      standard: {
+        label: "TC standard", hover: "28 added rolls, 48 in total, and at most 14 on one substat, as on ZZZ Combat Analytics. Off, every line can have 6.",
+        effective: { label: "Effective substats", options: [{ value: "3", label: "3 or more" }, { value: "2", label: "2" }] },
+        plus: f.standard && f.effective === 2 ? {
+          label: "+2 rolls on", hover: "Adds 2 to the most this substat can have, up to 14. It only helps one that is also a main stat.",
+          options: [{ value: "", label: "(none)" }].concat(rollOrder.map(function (key) { return { value: key, label: statName(key) }; })),
+        } : null,
+        over: over,
+      },
+      sheet: !agent ? { title: "Stats with this gear", rows: [], note: "Choose a character to see their stats, as the game shows them.", wait: false }
+        : !entry ? { title: name + "'s stats with this gear", rows: [], note: null, wait: true }
+          : {
+            title: name + "'s stats with this gear", rows: charWorld.noStats ? [] : madeSheet(f, entry), note: charWorld.noStats ? "This build's stats couldn't be read, so they can't be shown." : null, wait: false,
+          },
+      level: { key: "level", label: "Disc level, all six", kind: "step", min: 0, max: 15, start: 15 },
+      put: { label: "Put on " + (name || "a character"), why: put.why, note: put.needs && (!put.why || put.allOn) ? noteOf(put.needs) : "" },
+      all: { label: "Create all six", why: setWaits(f) || over },
+      discs: f.discs.map(function (disc, i) {
+        const set = setOf(f, i);
+        const lines = {};
+        const order = [];
+        disc.subs.forEach(function (s) {
+          const key = keyOf(s);
+          if (!key) return;
+          if (!(key in lines)) order.push(key);
+          lines[key] = (lines[key] || 0) + s.rolls;
+        });
+        return {
+          disc: i + 1, title: "Disc " + (i + 1), set: set === null ? "No set yet" : setNameOf(set), pic: set === null ? null : (discSet(set) || { pic: letterPic("Disc") }).pic,
+          main: mainKey(disc, i + 1) ? statName(mainKey(disc, i + 1)) : "No main stat yet",
+          mark: put.needs ? { spare: "From inventory", new: "New" }[put.needs[i]] || null : null,
+          lines: order.map(function (key) { return { label: statName(key), count: lines[key] }; }), none: "No substats", why: sixWaits(f, i + 1),
+          more: disc.subs.map(function (s) {
+            if (!s.pick) return null;
+            return s.rolls >= 6 ? "6 is the most on one line: with more, the game shows 0." : rollOrder.indexOf(keyOf(s)) >= 0 ? whyAtMost(f, keyOf(s)) : null;
+          }),
+        };
+      }),
+    };
+  }
+
+  // ---- Create, and Put on (loadoutactions.zig) ----
 
   // What stops Create all six part-way, or null: the Preview control's switches and servers.
   function stopsPartWay(uid) {
@@ -2641,24 +3043,71 @@
   }
 
   // One disc, or all six one by one with a pause before disc 4, so a refusal can be switched on while
-  // they're sent: it stops there, and the card says which discs exist (discsetscreen.createRun).
-  function discsetCreate(args) {
+  // they're sent: it stops there, and the card says which discs exist.
+  function loadoutCreate(args) {
     if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length !== 3 || !("form" in args)) throw notUnderstood();
     const which = args.which;
     if (!Number.isInteger(which) || which < 0 || which > 6) throw notUnderstood();
-    const f = sixOf(args.form);
+    const f = loadoutOf(args.form);
     const uid = changeUid(args);
     const loggedOut = lane.loggedOut;
     const bagFull = lane.bagFull;
-    return startChange("discset", async function (say) {
-      const why = which ? sixWaits(f, which) : allWait(f);
+    return startChange("loadout", async function (say) {
+      const why = which ? sixWaits(f, which) : setWaits(f) || overSaid(f);
       if (why) return say("warning", why);
-      if (!serversAnswer(say) || (loggedOut && !loggedIn(say, uid)) || (bagFull && !roomFor(say, uid))) return;
-      if (which) return say("success", "Created disc " + which + " for UID " + uid + ".");
+      if (!serversAnswer(say) || (loggedOut && !loggedIn(say, uid)) || (bagFull && !roomFor(say, uid))) return undefined;
+      const made = function (i) { gearOf(uid).bag.push(discMark(i + 1, { set: setOf(f, i), level: f.level, disc: f.discs[i] })); };
+      if (which) {
+        made(which - 1);
+        return say("success", "Created disc " + which + " for UID " + uid + ".");
+      }
+      [0, 1, 2].forEach(made);
       await wait(3000);
       const reason = stopsPartWay(uid);
       if (reason) return say("warning", "Discs 1 to 3 were created for UID " + uid + ", but discs 4 to 6 weren't: use Create on each of those, so none is added twice. " + reason);
-      say("success", "Created all six discs for UID " + uid + ".");
+      [3, 4, 5].forEach(made);
+      return say("success", "Created all six discs for UID " + uid + ".");
+    });
+  }
+
+  function loadoutPutOn(args) {
+    if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length !== 2 || !("form" in args)) throw notUnderstood();
+    const f = loadoutOf(args.form);
+    const uid = changeUid(args);
+    return startChange("loadout", async function (say) {
+      const put = putOf(f, uid);
+      if (put.why) return say("warning", put.why);
+      if (!serversAnswer(say)) return undefined;
+      const all = gearOf(uid);
+      const name = charName(f.who);
+      const inSave = lane.loggedOut || lane.oldServer;
+      if (inSave) {
+        say("info", lane.loggedOut ? "UID " + uid + " isn't logged in, so it goes into the save file." : "This server version can't put gear on while you play, so it goes into the save file. That kicks you from the game.");
+        await wait(1200);
+      }
+      if (countNeeds(put.needs, "new") && !roomFor(say, uid)) return undefined;
+      // What comes off goes into the bag, and what was spare comes out of it.
+      const on = all.on[f.who];
+      const swap = function (now, wanted, need) {
+        if (need === null || need === "on") return;
+        if (now !== null) all.bag.push(now);
+        if (need === "spare") all.bag.splice(all.bag.indexOf(wanted), 1);
+      };
+      six.forEach(function (i) {
+        const wanted = { set: setOf(f, i), level: f.level, disc: copyOf(f.discs[i]) };
+        swap(discMark(i + 1, on.discs[i]), discMark(i + 1, wanted), put.needs[i]);
+        on.discs[i] = wanted;
+      });
+      swap(engineMark(on.engine), engineMark(f.engine), put.needs[6]);
+      if (f.engine) on.engine = copyOf(f.engine);
+      const counts = [["new", "new"], ["spare", "from the inventory"], ["on", "unchanged"]].map(function (w) {
+        const n = countNeeds(put.needs, w[0]);
+        return n ? n + " " + w[1] : "";
+      }).filter(Boolean).join(", ");
+      if (!inSave) return say("success", name + " has it on now: " + counts + ".");
+      const d = new Date();
+      const backup = "USD_" + uid + "-" + d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + "_" + pad2(d.getHours()) + "-" + pad2(d.getMinutes()) + "-" + pad2(d.getSeconds()) + ".bin";
+      return say("success", name + " has it on in UID " + uid + "'s save: " + counts + ". Log in to see it. The save before this is in backups\\" + backup + ".");
     });
   }
 
@@ -2783,6 +3232,8 @@
     98037: listed("shiyu", -341, -330, true, { floor: { number: 7, shared: madeBuffs(zoneBuffs, ["tide", "lamps"]), sides: [floorSide([foe("heron", 52, 27757594), foe("rat", 52, 5856739), foe("imp", 52, 280565)], []), floorSide([foe("colossus", 52, 53935853)], [])] } }),
     98036: listed("shiyu", -354, -343, true, { floor: { number: 7, shared: madeBuffs(zoneBuffs, ["crowd"]), sides: [floorSide([foe("duchess", 52, 12489734)], []), floorSide([foe("warden", 52, 63415519), foe("sentry", 52, 9518996)], [])] } }),
     98030: listed("shiyu", null, null, true, null),
+    // Only the sites have it.
+    98042: listed("shiyu", -40, -26, true, { floor: { number: 7, shared: madeBuffs(zoneBuffs, ["crowd"]), sides: [floorSide([foe("warden", 52, 63415519), foe("imp", 52, 9518996)], []), floorSide([foe("heron", 52, 12489734)], [])] } }),
   };
 
   // What the server's file has for each entry's number, and what was sent to the servers running now.
@@ -2860,6 +3311,9 @@
       if (r[which] !== null) return;
       if (!hard || r.normal === null) r.names = z.names;
       r[which] = rotationOf(z.id);
+    });
+    Object.keys(rotListed).forEach(function (id) {
+      if (!rows[id] && rotListed[id].kind === kind) rows[id] = { id: Number(id), rotation: rotListed[id], normal: null, hard: null, names: [], absent: true };
     });
     return Object.keys(rows).sort().reverse().map(function (id) { return rows[id]; });
   }
@@ -3042,10 +3496,11 @@
       id: r.id, name: r.rotation ? r.rotation.name : tab.label, latest: false, status: status,
       dates: status ? r.rotation.begin.slice(0, 10) + " ~ " + r.rotation.end.slice(5, 10) : null,
       in_use: users.length ? "In use: " + users.map(function (e) { return e.short; }).join(", ") : null,
+      absent: r.absent ? "Not in this game version" : null,
       bosses: bosses.slice(0, 3), hard: hardBoss,
       note: details ? null : serverNames.length ? "No details for this one yet, so these names come from the server." : "No details for this one yet.",
       open: want.open.indexOf(r.id) < 0 ? null : {
-        uses: use(r.normal, false, "Use for", "Use this rotation").concat(use(r.hard, true, "Hard mode for", "Use hard mode")), note: useNote(), parts: inside,
+        uses: use(r.normal, false, "Use for", "Use this rotation").concat(use(r.hard, true, "Hard mode for", "Use hard mode")), note: r.absent ? "The server doesn't have this rotation, so you can look at it but not use it." : useNote(), parts: inside,
       },
     };
   }
@@ -3585,6 +4040,7 @@
     "logger.file": function () { return startTaskNamed("logger.file"); },
     "liveaudio.delete": function () { return startTaskNamed("liveaudio.delete"); },
     "voices.import": function () { return startTaskNamed("voices.import"); },
+    "voices.delete": function () { return startTaskNamed("voices.delete"); },
     "setup": function () { return startTaskNamed("setup"); },
     "verify": function () { return startTaskNamed("verify"); },
     "clean": function () { return startTaskNamed("clean"); },
@@ -3675,10 +4131,12 @@
     "drivedisc.view": function (args) { return discView(args); },
     "drivedisc.form": function (args) { return discForm(args); },
     "drivedisc.add": function (args) { return discAdd(args); },
-    // The Discset screen: its facts, its form, and Create for one disc or all six (on the made-up lane).
-    "discset.view": function (args) { return discsetView(args); },
-    "discset.form": function (args) { return discsetForm(args); },
-    "discset.create": function (args) { return discsetCreate(args); },
+    // The Loadout screen: what its boxes hold, its form, Create for one disc or all six, and Put on (both on
+    // the made-up lane).
+    "loadout.view": function (args) { return loadoutView(args); },
+    "loadout.form": function (args) { return loadoutForm(args); },
+    "loadout.create": function (args) { return loadoutCreate(args); },
+    "loadout.puton": function (args) { return loadoutPutOn(args); },
     // The Shiyu Defense / Deadly Assault screen: its facts, and Use from a row or by ID (on the made-up lane).
     "rotations.view": function (args) { return rotationsView(args); },
     "rotations.use": function (args) { return rotationsUse(args, false); },
@@ -3916,7 +4374,7 @@
   function reshow() {
     const app = window.app;
     const screen = app && app.state ? app.state.screen : null;
-    if (["play", "settings", "setup", "update", "saves", "battles", "character", "wengine", "drivedisc", "discset", "rotations"].indexOf(screen) < 0) return;
+    if (["play", "settings", "setup", "update", "saves", "battles", "character", "wengine", "drivedisc", "loadout", "rotations"].indexOf(screen) < 0) return;
     app.go(screen === "play" ? "settings" : "play");
     app.go(screen);
   }
@@ -4087,6 +4545,10 @@
       switches("The Change screens: what's sent", [
         { label: "Logged out (refused)", get: function () { return lane.loggedOut; }, set: function (on) { lane.loggedOut = on; } },
         { label: "Bag full (refused)", get: function () { return lane.bagFull; }, set: function (on) { lane.bagFull = on; } },
+      ]),
+      switches("Loadout", [
+        { label: "An older server (Put on goes into the save)", get: function () { return lane.oldServer; }, set: function (on) { lane.oldServer = on; } },
+        { label: "The build's stats can't be read", get: function () { return charWorld.noStats; }, set: function (on) { charWorld.noStats = on; reshow(); } },
       ]),
       choice("Saved rotations", [["saved", "Saved"], ["not_yet", "Not yet"], ["unreadable", "Can't be read"]],
         function () { return rotWorld.saved; },

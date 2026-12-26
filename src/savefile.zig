@@ -5,8 +5,8 @@ const protobuf = @import("protobuf.zig");
 const players = @import("players.zig");
 
 /// What the server adds to a W-Engine's uid and a disc's uid when a character wears them.
-const weapon_uid_offset = 0x10000;
-const equipment_uid_offset = 0x20000;
+pub const weapon_uid_offset = 0x10000;
+pub const equipment_uid_offset = 0x20000;
 
 pub const Character = struct {
     id: u32 = 0,
@@ -238,9 +238,12 @@ fn readCharacters(allocator: std.mem.Allocator, bytes: []const u8, unknown: *?u3
     return list.toOwnedSlice(allocator);
 }
 
-/// The bytes of a player's save in the servers' working folder `data_dir`, up to 64 MiB.
+/// The most of a save that's read; real ones are under 1 MiB.
+pub const max_bytes = 64 * 1024 * 1024;
+
+/// The bytes of a player's save in the servers' working folder `data_dir`, up to `max_bytes`.
 pub fn load(allocator: std.mem.Allocator, io: std.Io, data_dir: std.Io.Dir, uid: u32) ![]u8 {
-    return data_dir.readFileAlloc(io, try players.savePath(allocator, uid), allocator, .limited(64 * 1024 * 1024));
+    return data_dir.readFileAlloc(io, try players.savePath(allocator, uid), allocator, .limited(max_bytes));
 }
 
 /// Reads a save. Never writes, and a bad file is `error.Malformed`, never a crash.
@@ -283,6 +286,35 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) error{ Malformed, 
     return save;
 }
 
+/// Character `id`'s entry in the character section `payload`: `payload[start..end]` is the whole
+/// field, its tag and length included, and `fields` what it holds. The first, if there are two.
+pub fn entryIn(payload: []const u8, id: u32) !?struct { start: usize, end: usize, fields: []const u8 } {
+    var reader: protobuf.Reader = .{ .bytes = payload };
+    while (true) {
+        const start = reader.at;
+        const item = (try reader.next()) orelse return null;
+        if (item.number != 1 or item.value != .bytes) continue;
+        var fields: protobuf.Reader = .{ .bytes = item.value.bytes };
+        while (try fields.next()) |field| {
+            if (field.number == 1 and field.value == .varint) {
+                if (field.value.varint == id) return .{ .start = start, .end = reader.at, .fields = item.value.bytes };
+                break;
+            }
+        }
+    }
+}
+
+/// Whether `bytes` can be read as a player's save: they parse, and hold one of a save's first four
+/// sections. The servers' other files (CALENDAR.bin, GENERAL_DATA.bin, passwd) don't.
+pub fn isSave(allocator: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool {
+    _ = parse(allocator, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Malformed => return false,
+    };
+    const sections = topFields(bytes) catch return false;
+    return sections & 0b11110 != 0;
+}
+
 /// A bit per top-level field number below 64 that `bytes` holds (bit 2 = the character section).
 pub fn topFields(bytes: []const u8) error{Malformed}!u64 {
     var fields: u64 = 0;
@@ -291,6 +323,25 @@ pub fn topFields(bytes: []const u8) error{Malformed}!u64 {
         if (item.number < 64) fields |= @as(u64, 1) << @intCast(item.number);
     }
     return fields;
+}
+
+test "a save is told from the servers' other files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect(try isSave(a, try sample(a, .{})));
+    // A player's first save, before the server has filled the characters in.
+    try std.testing.expect(try isSave(a, try sample(a, .{ .characters = null })));
+    try std.testing.expect(!try isSave(a, ""));
+    try std.testing.expect(!try isSave(a, "a text file"));
+    // CALENDAR.bin: a version of 0, then a zone for each entry (here all empty: it still reads as
+    // numbered fields, but none of a save's).
+    try std.testing.expect(!try isSave(a, &(@as([24]u8, @splat(0)))));
+    // GENERAL_DATA.bin: the account IDs.
+    try std.testing.expect(!try isSave(a, &.{ 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0 }));
+    // Cut short.
+    const whole = try sample(a, .{});
+    try std.testing.expect(!try isSave(a, whole[0 .. whole.len - 1]));
 }
 
 pub const Sample = struct {
@@ -353,6 +404,84 @@ pub fn sample(allocator: std.mem.Allocator, options: Sample) ![]u8 {
     try out.appendSlice(allocator, &.{ 0x9A, 0x06, 0x01, 0x7F }); // field 99, which no reader knows
     try out.appendSlice(allocator, options.extra_top);
     return out.toOwnedSlice(allocator);
+}
+
+/// For tests: one character entry as the server writes it. `weapon_uid` and `discs` are the numbers with
+/// the server's offsets, one for each slot, 0 for none.
+pub const Who = struct {
+    id: u32,
+    level: u32 = 60,
+    rank: u32 = 6,
+    talents: u32 = 0,
+    favorite: bool = false,
+    skills: [7]u32 = .{ 12, 12, 12, 12, 12, 7, 12 },
+    skin: u32 = 0,
+    weapon_uid: u32 = 0,
+    discs: []const u32 = &.{},
+    /// Potential is on when both are; `awake_id` is its level's row.
+    awake_available: bool = false,
+    awake_enabled: bool = false,
+    awake_id: u32 = 0,
+};
+
+/// For tests: a disc: uid, id (set × 100 + rarity × 10 + slot), then lines of key, base and add.
+pub const DiscIn = struct { uid: u32, id: u32, level: u32 = 15, star: u32 = 5, lines: []const [3]u32 };
+
+pub const Made = struct {
+    who: []const Who,
+    engines: []const WEngine = &.{.{ .uid = 1, .id = 14164, .level = 60, .star = 5, .refine = 1 }},
+    discs: []const DiscIn = &.{},
+    /// The worn discs' numbers in one packed field, instead of one field each as the servers write them.
+    packed_worn: bool = false,
+};
+
+/// Made-up save bytes for tests, with who wears what.
+pub fn made(a: std.mem.Allocator, what: Made) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try protobuf.appendMessage(&out, a, 1, &.{ 0x08, 0x01 });
+    var section: std.ArrayList(u8) = .empty;
+    for (what.who) |w| {
+        var entry: std.ArrayList(u8) = .empty;
+        try protobuf.appendNumber(&entry, a, 1, w.id);
+        try protobuf.appendNumber(&entry, a, 2, w.level);
+        try protobuf.appendNumber(&entry, a, 4, w.rank);
+        try protobuf.appendNumber(&entry, a, 5, w.talents);
+        try protobuf.appendNumber(&entry, a, 7, @intFromBool(w.favorite));
+        for (w.skills) |level| try protobuf.appendNumber(&entry, a, 8, level);
+        try protobuf.appendNumber(&entry, a, 9, w.skin);
+        try protobuf.appendNumber(&entry, a, 10, w.weapon_uid);
+        if (what.packed_worn) {
+            var worn: std.ArrayList(u8) = .empty;
+            for (w.discs) |uid| try protobuf.appendVarint(&worn, a, uid);
+            try protobuf.appendMessage(&entry, a, 11, worn.items);
+        } else for (w.discs) |uid| try protobuf.appendNumber(&entry, a, 11, uid);
+        try protobuf.appendNumber(&entry, a, 12, @intFromBool(w.awake_available));
+        try protobuf.appendNumber(&entry, a, 13, @intFromBool(w.awake_enabled));
+        try protobuf.appendNumber(&entry, a, 14, w.awake_id);
+        try protobuf.appendNumber(&entry, a, 15, 255);
+        try protobuf.appendMessage(&section, a, 1, entry.items);
+    }
+    try protobuf.appendMessage(&out, a, 2, section.items);
+    var engines: std.ArrayList(u8) = .empty;
+    for (what.engines) |e| {
+        var engine: std.ArrayList(u8) = .empty;
+        for ([_]u64{ e.uid, e.id, e.level, e.star, e.refine }, 1..) |value, number| try protobuf.appendNumber(&engine, a, @intCast(number), value);
+        try protobuf.appendMessage(&engines, a, 1, engine.items);
+    }
+    try protobuf.appendMessage(&out, a, 3, engines.items);
+    var disc_section: std.ArrayList(u8) = .empty;
+    for (what.discs) |d| {
+        var entry: std.ArrayList(u8) = .empty;
+        for ([_]u64{ d.uid, d.id, d.level, d.star }, 1..) |value, number| try protobuf.appendNumber(&entry, a, @intCast(number), value);
+        for (d.lines) |fields| {
+            var line: std.ArrayList(u8) = .empty;
+            for (fields, 1..) |value, number| if (value != 0) try protobuf.appendNumber(&line, a, @intCast(number), value);
+            try protobuf.appendMessage(&entry, a, 5, line.items);
+        }
+        try protobuf.appendMessage(&disc_section, a, 1, entry.items);
+    }
+    try protobuf.appendMessage(&out, a, 4, disc_section.items);
+    return out.items;
 }
 
 test "a save's characters, W-Engines and discs are read" {

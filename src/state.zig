@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const catalog = @import("catalog.zig");
+const swap = @import("swap.zig");
 
 pub const file_name = "state.zon";
 
@@ -85,6 +86,8 @@ pub const State = struct {
     live_audio: ?LiveAudio = null,
     /// Written by `update` for two or more steps. `finish` and `rollback` clear it.
     stepped: ?SteppedUpdate = null,
+    /// The folder a full client is being unpacked into while its archive is used up, until it's done.
+    unpacking: ?[]const u8 = null,
 };
 
 /// The SHA-256 of the kept combat logger, as `game.installPatch` takes it, or null when none is kept.
@@ -125,15 +128,15 @@ pub fn save(io: std.Io, dir: std.Io.Dir, state: State) !void {
     try std.zon.stringify.serialize(state, .{}, &writer.interface);
     try writer.interface.writeByte('\n');
     try writer.interface.flush();
-    try atomic.replace(io);
+    try swap.replace(io, &atomic);
 }
 
 /// Held around each load, change and save of state.zon that the window can race with while the
 /// servers run, so two threads of this program never undo each other's. Hold it only for that:
-/// never take it twice on one thread, and never with another lock held. Two kinds of save don't
-/// take it, and that is harmless: the ones in `session.zig` and `menus.zig` (the `c` menus), which
-/// only the command line opens, on its one thread, in a program with no window; and the ones before
-/// `run`'s servers start, since no change can be sent yet.
+/// never take it twice on one thread, and never with another lock held. The saves before `run`'s
+/// servers start don't take it, and that is harmless: no change can be sent yet. Another program
+/// (ctl in another window) can still save in between, so a save always loads the state again first
+/// (`rememberUid`, `servers.takeLockFor`), rather than writing back one read before a question.
 pub var turn: std.Io.Mutex = .init;
 
 /// Keeps `uid` as the last player used (`answers.last_uid`), taking its turn. Writes nothing when it is already.
@@ -144,6 +147,30 @@ pub fn rememberUid(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, uid: u
     if (current.answers.last_uid == uid) return;
     current.answers.last_uid = uid;
     try save(io, dir, current);
+}
+
+test "a save waits for a program that has state.zon open for a moment" {
+    const testing_mod = @import("testing.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try save(io, tmp.dir, .{ .answers = .{ .last_uid = 666 } });
+
+    // As a sync client or antivirus software has it: others may read and write it, not replace it.
+    const held = try testing_mod.holdLikeGame(a, try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, file_name }));
+    const Reader = struct {
+        fn done(handle: std.os.windows.HANDLE) void {
+            std.testing.io.sleep(.fromMilliseconds(250), .awake) catch {};
+            testing_mod.release(handle);
+        }
+    };
+    const reader = try std.Thread.spawn(.{}, Reader.done, .{held});
+    defer reader.join();
+    try save(io, tmp.dir, .{ .answers = .{ .last_uid = 667 } });
+    try std.testing.expectEqual(@as(?u32, 667), (try load(a, io, tmp.dir)).answers.last_uid);
 }
 
 pub const sample_entry: catalog.Entry = .{

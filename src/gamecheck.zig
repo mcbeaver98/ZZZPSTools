@@ -9,9 +9,12 @@ const events_mod = @import("events.zig");
 const gameinfo = @import("gameinfo.zig");
 const nanoka = @import("nanoka.zig");
 const gachabase = @import("gachabase.zig");
+const endgame = @import("endgame.zig");
 const picture = @import("picture.zig");
 const items = @import("items.zig");
 const names_mod = @import("names.zig");
+const swap = @import("swap.zig");
+const rotations_mod = @import("rotations.zig");
 const Events = events_mod.Events;
 
 pub const Pictures = struct {
@@ -43,7 +46,7 @@ pub const Context = struct {
 
 /// `always` for setup's and an update's lists; `when_missing` for the window's background check (at its
 /// opening, and after a Setup or Update in it): the lists only when none are kept with the rotations'
-/// dates, and of the pictures part's lines only that it's getting them, once one has come, and "Got …"
+/// dates and since details keep their version, and of the pictures part's lines only that it's getting them, once one has come, and "Got …"
 /// (the rest are noted).
 pub const Lists = enum { always, when_missing };
 
@@ -168,7 +171,7 @@ const ListsRead = @FieldType(Outcome, "lists");
 /// nanoka's manifest and lists, read into `info` and saved; how it went is said by `say`. Lists that
 /// couldn't be read keep what was kept for them. error.OutOfMemory (noted) ends the check quietly.
 fn readLists(ctx: Context, net: net_mod.Net, root: ?std.Io.Dir, info: *gameinfo.Info, lists: Lists) error{OutOfMemory}!ListsRead {
-    if (lists == .when_missing and info.version.len > 0 and info.dated) return .kept;
+    if (lists == .when_missing and info.version.len > 0 and info.dated and info.versioned) return .kept;
     const before = info.*;
 
     const how: net_mod.Fetch = .{ .limit_ms = list_limit_ms, .max_bytes = list_max };
@@ -204,7 +207,10 @@ fn readLists(ctx: Context, net: net_mod.Net, root: ?std.Io.Dir, info: *gameinfo.
     if (any_read) {
         info.version = version;
         // Cut short, the rotations' lists (the last two) may not have come: they're read again.
-        if (cause != .unreachable_) info.dated = true;
+        if (cause != .unreachable_) {
+            info.dated = true;
+            info.versioned = true;
+        }
         info.read_at = ctx.now;
         if (!saveInfo(ctx, ctx.allocator, root, info.*)) return .unsaved;
     }
@@ -261,12 +267,13 @@ fn say(ctx: Context, read: ListsRead) void {
 
 // The window's part: what the build lists that the window doesn't have yet.
 
-const Site = enum { nanoka, gachabase };
+const Site = enum { nanoka, gachabase, endgame };
 
 fn siteName(site: Site) []const u8 {
     return switch (site) {
         .nanoka => nanoka.site,
         .gachabase => gachabase.site,
+        .endgame => endgame.site,
     };
 }
 
@@ -291,7 +298,23 @@ const Parts = struct {
     }
 };
 
-/// A rotation one of the build's zones is.
+/// Whether `rotation` was over for good at `now`: the game's own end, not a test's, and a day past it,
+/// since its servers' clocks are hours apart.
+fn over(rotation: gameinfo.Rotation, now: i64) bool {
+    const end = rotation.end orelse return false;
+    if (!rotation.live) return false;
+    const epoch: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(now - std.time.epoch.secs_per_day, 0)) };
+    const day = epoch.getEpochDay().calculateYearDay();
+    const month = day.calculateMonthDay();
+    const time = epoch.getDaySeconds();
+    var buffer: [32]u8 = undefined;
+    const text = std.fmt.bufPrint(&buffer, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
+        day.year, month.month.numeric(), month.day_index + 1, time.getHoursIntoDay(), time.getMinutesIntoHour(), time.getSecondsIntoMinute(),
+    }) catch return false;
+    return std.mem.order(u8, text, end) == .gt;
+}
+
+/// A rotation the window lists.
 const Matched = struct { key: []const u8, id: u32, kind: gameinfo.RotationKind };
 
 /// A picture the window doesn't have yet.
@@ -313,10 +336,10 @@ const Wants = struct {
 };
 
 /// What one request brought, and how getting a rotation or a picture from one site went: `none` when the
-/// site answered but hasn't it (a 404, a web page where a file was wanted; for `Asked` also a page in
+/// site answered but hasn't it (`error.NotFound` for a 404, a web page where a file was wanted; for `Asked` also a page in
 /// another shape, no og:image, not a picture); `down` when the site is out of reach, now or since an
 /// earlier request, or a picture didn't come in time; `stopped` when a Stop was asked.
-const Answer = union(enum) { body: []u8, none, down, stopped };
+const Answer = union(enum) { body: []u8, none: anyerror, down, stopped };
 /// A rotation's details or a gachabase page, or a picture.
 const Request = enum { page, picture };
 const Asked = enum { got, none, down, stopped };
@@ -356,22 +379,24 @@ const Missing = struct {
     done: u64 = 0,
     total: u64 = 0,
 
-    /// The build's rotations, then its pictures. Says "Looking for…" once the pictures are counted: the
+    /// The rotations, endgame.moe's texts for them, then the pictures. Says "Looking for…" once the pictures are counted: the
     /// bosses' come from the rotations' details. While the rotations come, the progress counts them and
     /// the pictures known to be missing already, so it never moves back. With nothing missing, it says
     /// so with `always`, and nothing in the background.
     fn getAll(self: *Missing, source: []const u8) !void {
         const a = self.ctx.allocator;
         const build = try items.load(a, self.ctx.io, source, try names_mod.parse(a, names_mod.built_in));
-        const matched = try self.matchedRotations(build.zones);
+        const matched = try self.listedRotations(build.zones);
         var unread: std.ArrayList(Matched) = .empty;
         for (matched) |rotation| {
-            if (!self.info.details.map.contains(rotation.key)) try unread.append(a, rotation);
+            if (!self.isRead(rotation.key)) try unread.append(a, rotation);
         }
         // Every picture but the bosses only the new details name.
         const known = try self.wantedPictures(build, matched);
         self.countTo(unread.items.len + known.len);
         self.getRotations(unread.items);
+        if (self.stopped) return;
+        try self.getTexts();
         if (self.stopped) return;
 
         const wanted = try self.wantedPictures(build, matched);
@@ -405,8 +430,16 @@ const Missing = struct {
         }
     }
 
-    /// The rotations the build's zones are: zone `z` is the rotation `z`, or `z / 10`, the kept lists list.
-    fn matchedRotations(self: *Missing, zones: []const items.Zone) ![]const Matched {
+    /// Whether a rotation's details are kept and nothing newer is expected: they're from the lists' version,
+    /// or it had ended when they were read.
+    fn isRead(self: *Missing, key: []const u8) bool {
+        const details = self.info.details.map.get(key) orelse return false;
+        return details.settled or std.mem.eql(u8, details.version, self.info.version);
+    }
+
+    /// The rotations the list shows: those the build's zones are (zone `z` is the rotation `z`, or `z / 10`,
+    /// the kept lists list), then the others they list. None when the build's table couldn't be read.
+    fn listedRotations(self: *Missing, zones: []const items.Zone) ![]const Matched {
         const a = self.ctx.allocator;
         var found: std.ArrayList(Matched) = .empty;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -418,7 +451,86 @@ const Missing = struct {
                 break;
             }
         }
+        if (zones.len == 0) return &.{};
+        for (self.info.rotations.map.keys(), self.info.rotations.map.values()) |key, rotation| {
+            const id = std.fmt.parseInt(u32, key, 10) catch continue;
+            if (rotations_mod.leftOut(id) or (try seen.getOrPut(a, key)).found_existing) continue;
+            try found.append(a, .{ .key = key, .id = id, .kind = rotation.kind });
+        }
         return found.items;
+    }
+
+    /// endgame.moe's texts for the rotations still in testing: once a day, or when nanoka's lists are of
+    /// another version than last time, it's asked which version it has, then for those whose kept texts are
+    /// of another. Only noted: the player is told of nothing here.
+    fn getTexts(self: *Missing) error{OutOfMemory}!void {
+        const a = self.ctx.allocator;
+        const before = self.info.texts;
+        const since = self.ctx.now - before.asked_at;
+        if (since >= 0 and since < endgame.ask_every_s and std.mem.eql(u8, before.nanoka, self.info.version)) return;
+
+        var texts: gameinfo.Texts = .{ .asked_at = self.ctx.now, .nanoka = self.info.version };
+        for (self.info.rotations.map.keys(), self.info.rotations.map.values()) |key, rotation| {
+            if (rotation.testing()) try texts.rotations.map.put(a, key, before.rotations.map.get(key) orelse .{});
+        }
+        if (texts.rotations.map.count() == 0) return;
+        if (try self.textsVersion()) |version| {
+            for (texts.rotations.map.keys(), texts.rotations.map.values()) |key, *kept| {
+                if (std.mem.eql(u8, kept.version, version)) continue;
+                kept.* = try self.textsFor(key, version) orelse continue;
+            }
+        }
+        // The rest are asked for when the check carries on.
+        if (self.stopped) texts.asked_at = 0;
+        self.saveTexts(texts);
+    }
+
+    /// The version endgame.moe has now; null (noted) when it can't be told.
+    fn textsVersion(self: *Missing) error{OutOfMemory}!?[]const u8 {
+        defer _ = self.scratch.reset(.free_all);
+        const scratch = self.scratch.allocator();
+        const label = "buff texts";
+        const how: net_mod.Fetch = .{ .limit_ms = page_limit_ms, .max_bytes = endgame.answer_max };
+        const bytes = switch (try self.ask(scratch, .endgame, label, endgame.version_url, how, .page)) {
+            .body => |body| body,
+            .none, .down, .stopped => return null,
+        };
+        const version = endgame.readVersion(scratch, bytes) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            self.noteFailure(label, .endgame, err);
+            return null;
+        };
+        return try self.ctx.allocator.dupe(u8, version);
+    }
+
+    /// endgame.moe's texts for the rotation `key`, none when it has none for it; null (noted) when it didn't say.
+    fn textsFor(self: *Missing, key: []const u8, version: []const u8) error{OutOfMemory}!?gameinfo.RotationTexts {
+        const rotation = self.info.rotations.map.get(key) orelse return null;
+        const id = std.fmt.parseInt(u32, key, 10) catch return null;
+        defer _ = self.scratch.reset(.free_all);
+        const scratch = self.scratch.allocator();
+        const label = try std.fmt.allocPrint(scratch, "buff texts of {s}", .{key});
+        const url = try endgame.textsUrl(scratch, rotation.kind, id, version);
+        const how: net_mod.Fetch = .{ .limit_ms = page_limit_ms, .max_bytes = endgame.answer_max };
+        const bytes = switch (try self.ask(scratch, .endgame, label, url, how, .page)) {
+            .body => |body| body,
+            .none => |err| return if (err == error.NotFound) .{ .version = version } else null,
+            .down, .stopped => return null,
+        };
+        const buffs = endgame.readTexts(scratch, bytes, version, self.info.terms) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            self.noteFailure(label, .endgame, err);
+            return null;
+        };
+        return .{ .version = version, .buffs = try self.copied([]const gameinfo.Buff, scratch, buffs) };
+    }
+
+    /// `texts` into `gameinfo.json` as it's kept now, as `saveDetails` does with the details.
+    fn saveTexts(self: *Missing, texts: gameinfo.Texts) void {
+        const dir = self.root orelse return;
+        var info = gameinfo.load(self.ctx.allocator, self.ctx.io, dir) catch |err| return noteError(self.ctx, "save", err);
+        info.texts = texts;
+        if (saveInfo(self.ctx, self.pictures.gpa, dir, info)) self.info.* = info;
     }
 
     /// Progress through `total` from here on; none is shown while there's nothing to get. The total only
@@ -500,11 +612,13 @@ const Missing = struct {
             .down => return .down,
             .stopped => return .stopped,
         };
-        const details = self.readDetails(scratch, rotation, bytes) catch |err| {
+        var details = self.readDetails(scratch, rotation, bytes) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             self.noteFailure(label, .nanoka, err);
             return .none;
         };
+        details.version = self.info.version;
+        details.settled = if (self.info.rotations.map.get(rotation.key)) |listed| over(listed, self.ctx.now) else false;
         try self.info.details.map.put(self.ctx.allocator, rotation.key, details);
         return .got;
     }
@@ -512,9 +626,17 @@ const Missing = struct {
     /// The rotation's page read, then copied into the check's arena: the page, and what was read from it,
     /// are in the scratch arena.
     fn readDetails(self: *Missing, scratch: std.mem.Allocator, rotation: Matched, bytes: []const u8) !gameinfo.Details {
-        const details = try nanoka.readDetails(scratch, rotation.kind, rotation.id, bytes, self.info.terms);
-        const text = try std.json.Stringify.valueAlloc(scratch, details, .{});
-        return std.json.parseFromSliceLeaky(gameinfo.Details, self.ctx.allocator, text, .{ .allocate = .alloc_always });
+        return self.copied(gameinfo.Details, scratch, try nanoka.readDetails(scratch, rotation.kind, rotation.id, bytes, self.info.terms));
+    }
+
+    /// `value`, whose parts are in the scratch arena, copied into the check's.
+    fn copied(self: *Missing, comptime T: type, scratch: std.mem.Allocator, value: T) error{OutOfMemory}!T {
+        const text = try std.json.Stringify.valueAlloc(scratch, value, .{});
+        return std.json.parseFromSliceLeaky(T, self.ctx.allocator, text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            // It was just written from a `T`.
+            else => unreachable,
+        };
     }
 
     /// The pictures of the build's agents, W-Engines, disc sets and Bangboos, of the enemies of the
@@ -680,7 +802,7 @@ const Missing = struct {
         var atomic = folder.createFileAtomic(io, file, .{ .replace = true }) catch |err| return self.notSaved(file, err);
         defer atomic.deinit(io);
         atomic.file.writeStreamingAll(io, bytes) catch |err| return self.notSaved(file, err);
-        atomic.replace(io) catch |err| return self.notSaved(file, err);
+        swap.replace(io, &atomic) catch |err| return self.notSaved(file, err);
     }
 
     fn notSaved(self: *Missing, file: []const u8, err: anyerror) error{PictureNotSaved} {
@@ -698,7 +820,7 @@ const Missing = struct {
         const body = self.net.fetch(scratch, self.ctx.io, url, how) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             self.noteFailure(label, site, err);
-            if (unreadableError(err)) return .none;
+            if (unreadableError(err)) return .{ .none = err };
             if (!(request == .picture and err == error.TimedOut)) self.down.set(site, true);
             return .down;
         };
@@ -861,6 +983,7 @@ const Rig = struct {
     root: []const u8,
     source: ?[]const u8,
     pictures: ?Pictures,
+    now: i64,
 
     fn create(self: *Rig) !void {
         self.arena = .init(std.testing.allocator);
@@ -872,6 +995,7 @@ const Rig = struct {
         self.root = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &self.tmp.sub_path });
         self.source = null;
         self.pictures = null;
+        self.now = 1_800_000_000;
         try testing.addNanoka(&self.fake);
     }
 
@@ -888,6 +1012,46 @@ const Rig = struct {
         self.source = try std.fs.path.join(self.arena.allocator(), &.{ self.root, "source" });
         self.pictures = .{ .gpa = std.testing.allocator, .shrink = same };
         try testing.addGachabase(&self.fake);
+        try testing.onlyBuildRotations(&self.fake);
+    }
+
+    /// nanoka's two lists of rotations, as of `version`.
+    fn rotationLists(self: *Rig, version: []const u8, boss: []const u8, shiyu: []const u8) !void {
+        const a = self.arena.allocator();
+        try self.fake.put(try nanoka.listUrl(a, version, .boss), boss);
+        try self.fake.put(try nanoka.listUrl(a, version, .shiyu), shiyu);
+    }
+
+    /// nanoka's newest version is `version`: its other lists as before, and these two.
+    fn newer(self: *Rig, version: []const u8, boss: []const u8, shiyu: []const u8) !void {
+        const a = self.arena.allocator();
+        try self.fake.put(nanoka.manifest_url, try std.fmt.allocPrint(a, "{{\"zzz\":{{\"latest\":\"{s}\"}}}}", .{version}));
+        for ([_]nanoka.List{ .noun, .character, .weapon, .equipment, .bangboo }) |list| {
+            try self.fake.put(try nanoka.listUrl(a, version, list), self.fake.pages.get(try nanoka.listUrl(a, "9.9.9+1", list)).?);
+        }
+        try self.rotationLists(version, boss, shiyu);
+    }
+
+    fn page(self: *Rig, version: []const u8, kind: gameinfo.RotationKind, id: u32, body: []const u8) !void {
+        try self.fake.put(try nanoka.detailsUrl(self.arena.allocator(), version, kind, id), body);
+    }
+
+    /// How often a rotation's page was asked for.
+    fn read(self: *Rig, version: []const u8, kind: gameinfo.RotationKind, id: u32) !usize {
+        return self.asked(try nanoka.detailsUrl(self.arena.allocator(), version, kind, id));
+    }
+
+    /// endgame.moe answers with `version`, and `buffs` (a JSON object) for each of `ids`.
+    fn endgameAt(self: *Rig, version: []const u8, ids: []const struct { gameinfo.RotationKind, u32 }, buffs: []const u8) !void {
+        const a = self.arena.allocator();
+        try self.fake.put(endgame.version_url, try std.fmt.allocPrint(a, "{{\"version\":\"{s}\",\"rows\":[]}}", .{version}));
+        for (ids) |id| try self.fake.put(try endgame.textsUrl(a, id[0], id[1], version), try std.fmt.allocPrint(a, "{{\"version\":\"{s}\",\"buffs\":{s}}}", .{ version, buffs }));
+    }
+
+    /// The first text endgame.moe gave for a rotation, as kept; "" when it has none.
+    fn textOf(self: *Rig, id: []const u8) ![]const u8 {
+        const texts = (try self.kept()).texts.rotations.map.get(id) orelse return error.NotKept;
+        return if (texts.buffs.len == 0) "" else texts.buffs[0].text[0].text;
     }
 
     fn context(self: *Rig) Context {
@@ -898,7 +1062,7 @@ const Rig = struct {
             .events = self.watch.events(),
             .root = self.root,
             .source = self.source,
-            .now = 1_800_000_000,
+            .now = self.now,
             .pictures = self.pictures,
         };
     }
@@ -936,6 +1100,9 @@ const Rig = struct {
         return std.mem.count(u8, self.recorder.notes.written(), line);
     }
 };
+
+const build_boss = testing.nanoka.build_boss;
+const build_shiyu = testing.nanoka.build_shiyu;
 
 /// The 12 pictures the window's check gets from the fixtures.
 const got_all = [_][]const u8{
@@ -1022,6 +1189,7 @@ test "lists are read at the window's opening only when none are kept" {
     var info = try keptAgents(rig.arena.allocator(), "Kept Name");
     info.version = "1.0.0";
     info.dated = true;
+    info.versioned = true;
     try rig.keep(info);
     const outcome = run(rig.context(), .when_missing);
     try std.testing.expectEqual(.kept, outcome.lists);
@@ -1119,6 +1287,7 @@ test "the lists and the window's pictures run apart, and without the window the 
     var rig: Rig = undefined;
     try rig.create();
     defer rig.destroy();
+    try testing.onlyBuildRotations(&rig.fake);
     // The command line: the one line, and nothing more.
     try std.testing.expectEqual(.read, runLists(rig.context(), .always).lists);
     const cli = runPictures(rig.context(), .always);
@@ -1200,6 +1369,287 @@ test "the rotations' details are laid over gameinfo.json as it's kept then, so f
     try std.testing.expectEqualStrings("Fresher Name", info.agents.map.get("1011").?.name.?);
     try std.testing.expectEqual(@as(usize, 2), info.details.map.count());
     try std.testing.expectEqualStrings("Monster_TestGolem", info.details.map.get("690491").?.modes[0].stages[0].boss.picture.?);
+}
+
+test "the rotations the build lacks are got too, with their enemies' pictures" {
+    var rig: Rig = undefined;
+    try rig.create();
+    defer rig.destroy();
+    try rig.forWindow();
+    const boss = build_boss[0 .. build_boss.len - 1] ++
+        \\,"99001":{"sort":9,"en":"Trial","live_begin":"2027-01-01 04:00:00","live_end":"2027-01-29 03:59:59"},
+        \\"700011":{"sort":9,"en":"Left Out","live_begin":"2027-01-01 04:00:00","live_end":"2027-01-29 03:59:59"}}
+    ;
+    try rig.rotationLists("9.9.9+1", boss, build_shiyu);
+    try rig.page("9.9.9+1", .deadly_assault, 99001, testing.nanoka.details_99001);
+    try rig.fake.put(try nanoka.pictureUrl(rig.arena.allocator(), "Monster_TestHusk"), testing.nanoka.webp);
+    const outcome = run(rig.context(), .always);
+    try std.testing.expectEqual(@as(u32, 3), outcome.got_rotations);
+    try std.testing.expectEqual(@as(usize, 1), try rig.read("9.9.9+1", .deadly_assault, 99001));
+    // Zones 700001 to 700999 aren't shown at all.
+    try std.testing.expectEqual(@as(usize, 0), try rig.read("9.9.9+1", .deadly_assault, 700011));
+    try std.testing.expect((try rig.kept()).details.map.contains("99001"));
+    try std.testing.expect(rig.has("boss-Monster_TestHusk.webp"));
+
+    // A build whose table can't be read lists nothing, so nothing is asked for either.
+    try rig.tmp.dir.deleteFile(std.testing.io, gameinfo.file_name);
+    try rig.tmp.dir.deleteFile(std.testing.io, "source/assets/filecfg/ZoneInfoTemplateTb.zon");
+    _ = run(rig.context(), .always);
+    try std.testing.expectEqual(@as(usize, 1), try rig.read("9.9.9+1", .deadly_assault, 99001));
+}
+
+test "after a newer version, a rotation that hadn't ended is read again" {
+    var rig: Rig = undefined;
+    try rig.create();
+    defer rig.destroy();
+    try rig.forWindow();
+    // By the test's clock it's 2027-01-15 08:00 UTC: 99001 ended 4 hours ago, which some servers haven't had yet.
+    const boss = build_boss[0 .. build_boss.len - 1] ++
+        \\,"99001":{"sort":9,"en":"Trial","live_begin":"2027-01-01 04:00:00","live_end":"2027-01-15 03:59:59"},
+        \\"690541":{"sort":9,"en":"Trial","begin":"2026-11-25 04:00:00","end":"2026-12-25 03:59:59"}}
+    ;
+    try rig.rotationLists("9.9.9+1", boss, build_shiyu);
+    try rig.page("9.9.9+1", .deadly_assault, 99001, testing.nanoka.details_99001);
+    try rig.page("9.9.9+1", .deadly_assault, 690541, testing.nanoka.details_690491);
+    _ = run(rig.context(), .always);
+    try std.testing.expectEqualStrings("9.9.9+1", (try rig.kept()).details.map.get("99001").?.version);
+    // The same version has nothing new.
+    _ = run(rig.context(), .always);
+    for ([_]u32{ 99001, 690541, 690491 }) |id| try std.testing.expectEqual(@as(usize, 1), try rig.read("9.9.9+1", .deadly_assault, id));
+
+    try rig.newer("9.9.9+2", boss, build_shiyu);
+    try rig.page("9.9.9+2", .deadly_assault, 99001, try std.mem.replaceOwned(u8, rig.arena.allocator(), testing.nanoka.details_99001, "Plain rule.", "Another rule."));
+    try rig.page("9.9.9+2", .shiyu, 61001, testing.nanoka.details_61001);
+    const second = run(rig.context(), .always);
+    try std.testing.expectEqual(@as(u32, 2), second.got_rotations);
+    // Over for good.
+    try std.testing.expectEqual(@as(usize, 0), try rig.read("9.9.9+2", .deadly_assault, 690491));
+    // A test's end isn't one.
+    try std.testing.expectEqual(@as(usize, 1), try rig.read("9.9.9+2", .deadly_assault, 690541));
+    const info = try rig.kept();
+    try std.testing.expectEqualStrings("Another rule.", info.details.map.get("99001").?.modes[1].stages[0].buffs[1].text[0].text);
+    // Its page isn't there, so the one before stays, and is asked for again next time.
+    try std.testing.expectEqualStrings("9.9.9+1", info.details.map.get("690541").?.version);
+    try std.testing.expectEqual(@as(usize, 1), info.details.map.get("690541").?.modes.len);
+    _ = run(rig.context(), .when_missing);
+    try std.testing.expectEqual(@as(usize, 2), try rig.read("9.9.9+2", .deadly_assault, 690541));
+    try std.testing.expectEqual(@as(usize, 1), try rig.read("9.9.9+2", .deadly_assault, 99001));
+}
+
+test "a file from before details kept their version has its lists read again, since nanoka may have taken that version away" {
+    var rig: Rig = undefined;
+    try rig.create();
+    defer rig.destroy();
+    try rig.forWindow();
+    try rig.tmp.dir.writeFile(std.testing.io, .{ .sub_path = gameinfo.file_name, .data =
+        \\{"format":1,"version":"1.0.0","read_at":5,"dated":true,
+        \\ "rotations":{"690491":{"kind":"deadly_assault","name":"Made Up Assault","sort":1},"61001":{"kind":"shiyu","name":"Made Up Defense","sort":3}},
+        \\ "details":{"690491":{"format":2,"modes":[{"id":690491,"hard":true}]},"61001":{"format":2,"floor":{"number":1}}}}
+    });
+    const first = run(rig.context(), .when_missing);
+    try std.testing.expectEqual(.read, first.lists);
+    try std.testing.expectEqual(@as(u32, 2), first.got_rotations);
+    try std.testing.expectEqual(@as(usize, 0), rig.asked("https://static.nanoka.cc/zzz/1.0.0/"));
+    try std.testing.expectEqualStrings("9.9.9+1", (try rig.kept()).details.map.get("690491").?.version);
+    // Once is enough.
+    const second = run(rig.context(), .when_missing);
+    try std.testing.expectEqual(.kept, second.lists);
+    try std.testing.expectEqual(@as(u32, 0), second.got_rotations);
+    try std.testing.expectEqual(@as(usize, 1), rig.asked(nanoka.manifest_url));
+}
+
+test "details kept without their version are read again once" {
+    var rig: Rig = undefined;
+    try rig.create();
+    defer rig.destroy();
+    try rig.forWindow();
+    _ = run(rig.context(), .always);
+    var info = try rig.kept();
+    for (info.details.map.values()) |*details| {
+        details.version = "";
+        details.settled = false;
+    }
+    try rig.keep(info);
+    for (0..2) |_| _ = run(rig.context(), .when_missing);
+    try std.testing.expectEqual(@as(usize, 2), try rig.read("9.9.9+1", .deadly_assault, 690491));
+    try std.testing.expectEqual(@as(usize, 2), try rig.read("9.9.9+1", .shiyu, 61001));
+}
+
+/// `build_boss` and `build_shiyu` with rotations in testing: 990541, 990551 and 980661.
+const testing_boss = build_boss[0 .. build_boss.len - 1] ++
+    \\,"990541":{"sort":9,"en":"Trial","begin":"2026-11-25 04:00:00","end":"2027-02-03 03:59:59"},
+    \\"990551":{"sort":9,"en":"Trial","begin":"2026-11-25 04:00:00","end":"2027-02-03 03:59:59"}}
+;
+const testing_shiyu = build_shiyu[0 .. build_shiyu.len - 1] ++
+    \\,"980661":{"sort":9,"en":"Node","begin":"2026-11-25 04:00:00","end":"2027-02-03 03:59:59"}}
+;
+const texts_address = "https://endgame.moe/api/beta-changes?";
+const day_s = 24 * 60 * 60;
+
+fn withTesting(rig: *Rig) !void {
+    try rig.create();
+    errdefer rig.destroy();
+    try rig.forWindow();
+    try rig.rotationLists("9.9.9+1", testing_boss, testing_shiyu);
+}
+
+test "endgame.moe is asked once a day for the texts of the rotations in testing" {
+    var rig: Rig = undefined;
+    try withTesting(&rig);
+    defer rig.destroy();
+    const a = rig.arena.allocator();
+    try rig.endgameAt("9.9.9+7", &.{ .{ .deadly_assault, 990541 }, .{ .shiyu, 980661 } }, "{\"9101\":{\"title\":\"\",\"desc\":\"First text.\"}}");
+    // It has none for this one.
+    const none = try endgame.textsUrl(a, .deadly_assault, 990551, "9.9.9+7");
+    try rig.fake.failWith(none, .{ .status = 400 }, 100);
+
+    _ = run(rig.context(), .always);
+    try std.testing.expectEqual(@as(usize, 1), rig.asked(endgame.version_url));
+    try std.testing.expectEqual(@as(usize, 3), rig.asked(texts_address));
+    try std.testing.expectEqualStrings("First text.", try rig.textOf("990541"));
+    try std.testing.expectEqualStrings("First text.", try rig.textOf("980661"));
+    try std.testing.expectEqualStrings("", try rig.textOf("990551"));
+    try std.testing.expectEqual(@as(usize, 3), (try rig.kept()).texts.rotations.map.count());
+    // Nothing is said about it.
+    try std.testing.expect(!rig.recorder.saw("endgame"));
+
+    // Not again within the day; after it, only its version when there's nothing new.
+    rig.now += day_s - 1;
+    _ = run(rig.context(), .when_missing);
+    try std.testing.expectEqual(@as(usize, 1), rig.asked(endgame.version_url));
+    rig.now += 1;
+    _ = run(rig.context(), .when_missing);
+    try std.testing.expectEqual(@as(usize, 2), rig.asked(endgame.version_url));
+    try std.testing.expectEqual(@as(usize, 3), rig.asked(texts_address));
+    try std.testing.expectEqualStrings("First text.", try rig.textOf("990541"));
+
+    // Its next version.
+    try rig.endgameAt("9.9.9+8", &.{ .{ .deadly_assault, 990541 }, .{ .deadly_assault, 990551 } }, "{\"9101\":{\"desc\":\"Second text.\"}}");
+    try rig.fake.put(try endgame.textsUrl(a, .shiyu, 980661, "9.9.9+8"), "<html>Sorry</html>");
+    rig.now += day_s;
+    _ = run(rig.context(), .when_missing);
+    try std.testing.expectEqual(@as(usize, 6), rig.asked(texts_address));
+    try std.testing.expectEqualStrings("Second text.", try rig.textOf("990541"));
+    try std.testing.expectEqualStrings("Second text.", try rig.textOf("990551"));
+    // A page isn't an answer: what it had stays, and it's asked for again the next day.
+    try std.testing.expectEqualStrings("First text.", try rig.textOf("980661"));
+    try rig.fake.put(try endgame.textsUrl(a, .shiyu, 980661, "9.9.9+8"), "{\"version\":\"9.9.9+8\",\"buffs\":{\"9101\":{\"desc\":\"Third text.\"}}}");
+    rig.now += day_s;
+    _ = run(rig.context(), .when_missing);
+    try std.testing.expectEqual(@as(usize, 7), rig.asked(texts_address));
+    try std.testing.expectEqualStrings("Third text.", try rig.textOf("980661"));
+
+    // A clock set back doesn't keep it from being asked.
+    rig.now -= 100 * day_s;
+    _ = run(rig.context(), .when_missing);
+    try std.testing.expectEqual(@as(usize, 5), rig.asked(endgame.version_url));
+}
+
+test "endgame.moe is asked at once after nanoka's lists have a newer version" {
+    var rig: Rig = undefined;
+    try withTesting(&rig);
+    defer rig.destroy();
+    try rig.endgameAt("9.9.9+7", &.{ .{ .deadly_assault, 990541 }, .{ .deadly_assault, 990551 }, .{ .shiyu, 980661 } }, "{\"9101\":{\"desc\":\"First text.\"}}");
+    _ = run(rig.context(), .always);
+    _ = run(rig.context(), .always);
+    try std.testing.expectEqual(@as(usize, 1), rig.asked(endgame.version_url));
+
+    // 990541 is out: its texts are nanoka's from then on.
+    const out = try std.mem.replaceOwned(u8, rig.arena.allocator(), testing_boss, "\"990541\":{\"sort\":9,\"en\":\"Trial\",\"begin\"", "\"990541\":{\"sort\":9,\"en\":\"Trial\",\"live_end\":\"2027-02-03 03:59:59\",\"live_begin\"");
+    try rig.newer("9.9.9+2", out, testing_shiyu);
+    _ = run(rig.context(), .always);
+    try std.testing.expectEqual(@as(usize, 2), rig.asked(endgame.version_url));
+    try std.testing.expectEqual(@as(usize, 3), rig.asked(texts_address));
+    try std.testing.expectError(error.NotKept, rig.textOf("990541"));
+    try std.testing.expectEqualStrings("First text.", try rig.textOf("990551"));
+}
+
+test "with endgame.moe out of reach its texts stay, and it's asked again a day later" {
+    var rig: Rig = undefined;
+    try withTesting(&rig);
+    defer rig.destroy();
+    try rig.endgameAt("9.9.9+7", &.{ .{ .deadly_assault, 990541 }, .{ .deadly_assault, 990551 }, .{ .shiyu, 980661 } }, "{\"9101\":{\"desc\":\"First text.\"}}");
+    _ = run(rig.context(), .always);
+    const said = rig.recorder.log.written().len;
+
+    rig.now += day_s;
+    try rig.fake.failWith("https://endgame.moe/", .{ .err = error.ConnectionRefused }, 2);
+    _ = run(rig.context(), .when_missing);
+    try std.testing.expect(rig.recorder.noted("names and pictures: buff texts from endgame.moe: CantConnect"));
+    try std.testing.expectEqual(@as(usize, 2), rig.asked(endgame.version_url));
+    try std.testing.expectEqualStrings("First text.", try rig.textOf("990541"));
+    _ = run(rig.context(), .when_missing);
+    try std.testing.expectEqual(@as(usize, 2), rig.asked(endgame.version_url));
+    rig.now += day_s;
+    _ = run(rig.context(), .when_missing);
+    try std.testing.expectEqual(@as(usize, 3), rig.asked(endgame.version_url));
+
+    // An answer in another shape is the same.
+    rig.now += day_s;
+    try rig.fake.put(endgame.version_url, "{\"rows\":[]}");
+    _ = run(rig.context(), .when_missing);
+    try std.testing.expect(rig.recorder.noted("names and pictures: buff texts from endgame.moe: SiteChanged"));
+    try std.testing.expectEqualStrings("First text.", try rig.textOf("990541"));
+    try std.testing.expectEqualStrings("", rig.recorder.log.written()[said..]);
+}
+
+/// Saves fresher names while endgame.moe is asked for its version, as a task might.
+const SaveMeanwhile = struct {
+    var rig: *Rig = undefined;
+    var inner: net_mod.Net = undefined;
+
+    fn get(context: ?*anyopaque, url: []const u8, out: *std.Io.Writer) anyerror!u16 {
+        if (std.mem.eql(u8, url, endgame.version_url)) {
+            var fresher = try rig.kept();
+            try fresher.agents.map.put(rig.arena.allocator(), "1011", .{ .name = "Fresher Name" });
+            try rig.keep(fresher);
+        }
+        return inner.getFn(context, url, out);
+    }
+};
+
+test "endgame.moe's texts are laid over gameinfo.json as it's kept then" {
+    var rig: Rig = undefined;
+    try withTesting(&rig);
+    defer rig.destroy();
+    try rig.endgameAt("9.9.9+7", &.{.{ .deadly_assault, 990541 }}, "{\"9101\":{\"desc\":\"First text.\"}}");
+    SaveMeanwhile.rig = &rig;
+    SaveMeanwhile.inner = rig.fake.net();
+    var ctx = rig.context();
+    ctx.net.getFn = SaveMeanwhile.get;
+    _ = run(ctx, .always);
+    try std.testing.expectEqualStrings("Fresher Name", (try rig.kept()).agents.map.get("1011").?.name.?);
+    try std.testing.expectEqualStrings("First text.", try rig.textOf("990541"));
+}
+
+/// Stops the start check once the first rotation's texts were asked for.
+const StopAfterTexts = struct {
+    var stop: std.atomic.Value(bool) = .init(false);
+    var inner: net_mod.Net = undefined;
+
+    fn get(context: ?*anyopaque, url: []const u8, out: *std.Io.Writer) anyerror!u16 {
+        const status = try inner.getFn(context, url, out);
+        if (std.mem.startsWith(u8, url, texts_address)) stop.store(true, .release);
+        return status;
+    }
+};
+
+test "paused part-way through endgame.moe's texts, the check asks for the rest when it carries on" {
+    var rig: Rig = undefined;
+    try withTesting(&rig);
+    defer rig.destroy();
+    try rig.endgameAt("9.9.9+7", &.{ .{ .deadly_assault, 990541 }, .{ .deadly_assault, 990551 }, .{ .shiyu, 980661 } }, "{\"9101\":{\"desc\":\"First text.\"}}");
+    StopAfterTexts.stop.store(false, .release);
+    StopAfterTexts.inner = rig.fake.net();
+    var ctx = rig.context();
+    ctx.net.getFn = StopAfterTexts.get;
+    ctx.pictures.?.stop = &StopAfterTexts.stop;
+    try std.testing.expect(run(ctx, .always).stopped);
+    try std.testing.expectEqual(@as(usize, 1), rig.asked(texts_address));
+
+    _ = run(rig.context(), .when_missing);
+    try std.testing.expectEqual(@as(usize, 3), rig.asked(texts_address));
+    for ([_][]const u8{ "990541", "990551", "980661" }) |id| try std.testing.expectEqualStrings("First text.", try rig.textOf(id));
 }
 
 test "a second check asks only for what's missing" {

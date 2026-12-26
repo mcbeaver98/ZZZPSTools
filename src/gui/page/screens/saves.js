@@ -65,7 +65,7 @@
 
   function backups() {
     return parts.section("Backups",
-      parts.row("Backups folder", "Saves are backed up before every update and import.",
+      parts.row("Backups folder", "Saves are backed up before every update, roll back and import.",
         parts.button("Open backups folder", "saves.backups")));
   }
 

@@ -263,13 +263,15 @@ test "the import task asks for its file, as an import with none named" {
     const a = arena.allocator();
     const world = try withPlayers(a, &.{1}, &.{666});
     defer world.deinit();
-    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "USD_700.bin", .data = "imported save" });
+    // The least a save can hold: its first section.
+    const imported = "\x0a\x02\x08\x01";
+    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "USD_700.bin", .data = imported });
 
     var recorder: Recorder = .init(a, &.{ .{ .text = try world.at("USD_700.bin") }, .{ .yes_no = true } });
     try importTask(world.context(&recorder), .null);
     try std.testing.expect(recorder.asked("Save file (USD_<number>.bin)"));
     const got = try world.tmp.dir.readFileAlloc(std.testing.io, "ZZZPSTools/data/Persistent/LocalStorage/USD_666.bin", a, .limited(1024));
-    try std.testing.expectEqualStrings("imported save", got);
+    try std.testing.expectEqualStrings(imported, got);
 
     var named: std.json.ObjectMap = .empty;
     try named.put(a, "file", .{ .string = "x" });

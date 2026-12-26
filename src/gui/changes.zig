@@ -12,6 +12,8 @@ const events_mod = @import("../events.zig");
 const layout_mod = @import("../layout.zig");
 const log_mod = @import("../log.zig");
 const names_mod = @import("../names.zig");
+const puton = @import("../puton.zig");
+const savefile = @import("../savefile.zig");
 const state_mod = @import("../state.zig");
 const system_mod = @import("../system.zig");
 const words = @import("../words.zig");
@@ -47,6 +49,7 @@ pub const Context = struct {
     /// `names.saved`: a change never downloads.
     names: names_mod.Names,
     sent: *Sent,
+    put_on: *PutOn,
     /// Unix seconds when the change started.
     now: i64,
 };
@@ -66,9 +69,14 @@ pub fn remember(ctx: Context, uid: u32) void {
 /// Sends one `ctl` command for a change: notes `ctl: …` in the log, then runs it. What the outcome
 /// means is the change's to say (`ctl.explain`).
 pub fn send(ctx: Context, command: []const []const u8) !ctl.Outcome {
+    return (try sendSaying(ctx, command)).outcome;
+}
+
+/// `send`, with what the command printed when it went through (`ctl.runSaying`).
+pub fn sendSaying(ctx: Context, command: []const []const u8) !ctl.Said {
     const ctl_ctx: ctl.Context = .{ .allocator = ctx.allocator, .io = ctx.io, .layout = ctx.layout, .runner = ctx.runner, .selection = ctx.selection };
     ctx.events.note("ctl: {s}", .{try std.mem.join(ctx.allocator, " ", command)});
-    return ctl.run(ctl_ctx, command);
+    return ctl.runSaying(ctl_ctx, command);
 }
 
 /// What this window sent since it opened, per player and thing ("character 1331" and a row key),
@@ -123,6 +131,64 @@ pub const Sent = struct {
     }
 };
 
+/// The gear this window put on characters since it opened, so a screen knows it before the save does:
+/// Battle-stats writes a player's save only when they leave. Any thread: it has a lock of its own.
+pub const PutOn = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    /// The latest gear put on for each player and character.
+    all: std.ArrayList(Kept) = .empty,
+
+    /// The stat lines are kept in place, so an entry owns nothing.
+    const Kept = struct { uid: u32, character: u32, engine: ?puton.Engine, discs: [6]?KeptDisc, at: i64 };
+    const KeptDisc = struct { id: u32, level: u32, star: u32, lines: [5]savefile.Line = @splat(.{}), count: usize };
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io) PutOn {
+        return .{ .gpa = gpa, .io = io };
+    }
+
+    pub fn deinit(self: *PutOn) void {
+        self.all.deinit(self.gpa);
+    }
+
+    /// `gear` is what `uid`'s character `who` has on since `at` (Unix seconds), as `puton.afterwards` gives it.
+    pub fn put(self: *PutOn, uid: u32, who: u32, gear: puton.Gear, at: i64) !void {
+        var new: Kept = .{ .uid = uid, .character = who, .engine = gear.engine, .discs = @splat(null), .at = at };
+        for (gear.discs, &new.discs) |given, *kept| {
+            const disc = given orelse continue;
+            var copy: KeptDisc = .{ .id = disc.id, .level = disc.level, .star = disc.star, .count = @min(disc.lines.len, 5) };
+            @memcpy(copy.lines[0..copy.count], disc.lines[0..copy.count]);
+            kept.* = copy;
+        }
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.find(uid, who)) |known| known.* = new else try self.all.append(self.gpa, new);
+    }
+
+    /// What was put on after `saved_at` (the save's modified time), copied into `a`, or null.
+    pub fn after(self: *PutOn, a: std.mem.Allocator, uid: u32, who: u32, saved_at: i64) !?puton.Gear {
+        const kept = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const known = self.find(uid, who) orelse return null;
+            if (known.at <= saved_at) return null;
+            break :blk known.*;
+        };
+        var gear: puton.Gear = .{ .engine = kept.engine };
+        for (kept.discs, &gear.discs) |disc, *out| if (disc) |one| {
+            out.* = .{ .id = one.id, .level = one.level, .star = one.star, .lines = try a.dupe(savefile.Line, one.lines[0..one.count]) };
+        };
+        return gear;
+    }
+
+    /// Called with the mutex held.
+    fn find(self: *PutOn, uid: u32, who: u32) ?*Kept {
+        for (self.all.items) |*kept| if (kept.uid == uid and kept.character == who) return kept;
+        return null;
+    }
+};
+
 /// One change at a time. The window's thread calls every method; a change's thread only ends
 /// with `finish`.
 pub const Changes = struct {
@@ -130,6 +196,8 @@ pub const Changes = struct {
     io: std.Io,
     /// What this window sent; the looks read it through `worker.Look.changes`.
     sent: Sent,
+    /// The gear it put on, for Loadout.
+    put_on: PutOn,
     /// The change on a thread of its own, until it's joined. The window's thread only.
     current: ?*Run = null,
     /// Guards `running`.
@@ -140,13 +208,14 @@ pub const Changes = struct {
     pub const How = enum { thread, now };
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) Changes {
-        return .{ .gpa = gpa, .io = io, .sent = .init(gpa, io) };
+        return .{ .gpa = gpa, .io = io, .sent = .init(gpa, io), .put_on = .init(gpa, io) };
     }
 
     /// Waits for a change's thread, then frees what was sent.
     pub fn deinit(self: *Changes) void {
         self.join();
         self.sent.deinit();
+        self.put_on.deinit();
     }
 
     /// Starts `change` with `args_json` (empty: null) and state.zon's active build. Its lines go to
@@ -273,6 +342,7 @@ const Run = struct {
                 .selection = self.selection,
                 .names = names,
                 .sent = &self.changes.sent,
+                .put_on = &self.changes.put_on,
                 .now = self.started,
             };
             break :ran if (self.change.run(ctx, self.args)) |_| null else |e| e;
@@ -415,7 +485,7 @@ pub const Hold = struct {
 };
 
 /// Test helper: an idle lane for the looks of tests that never send a change.
-pub var idle_for_tests: Changes = .{ .gpa = std.testing.allocator, .io = std.testing.io, .sent = .{ .gpa = std.testing.allocator, .io = std.testing.io } };
+pub var idle_for_tests: Changes = .{ .gpa = std.testing.allocator, .io = std.testing.io, .sent = .{ .gpa = std.testing.allocator, .io = std.testing.io }, .put_on = .{ .gpa = std.testing.allocator, .io = std.testing.io } };
 
 // ---------------------------------------------------------------------------------------------
 // Tests
@@ -621,4 +691,37 @@ test "Sent gives the latest value sent after the save" {
     try std.testing.expectEqual(@as(?u32, null), sent.after(667, 1331, "level", 110));
     try std.testing.expectEqual(@as(?u32, null), sent.after(666, 1041, "level", 110));
     try std.testing.expectEqual(@as(?u32, null), sent.after(666, 1331, "talents", 110));
+}
+
+test "what was put on is kept until the save is newer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var put_on = PutOn.init(std.testing.allocator, std.testing.io);
+    defer put_on.deinit();
+
+    var lines = [_]savefile.Line{ .{ .key = 11103, .base = 550 }, .{ .key = 21103, .base = 480, .add = 6 } };
+    var gear: puton.Gear = .{ .engine = .{ .id = 14164, .level = 60, .star = 5, .refine = 1 } };
+    gear.discs[0] = .{ .id = 34341, .level = 15, .lines = &lines };
+    try put_on.put(666, 1041, gear, 100);
+    // It has a copy of its own.
+    lines[1].add = 1;
+
+    const kept = (try put_on.after(a, 666, 1041, 99)).?;
+    try std.testing.expectEqual(gear.engine, kept.engine);
+    try std.testing.expectEqual(@as(u32, 34341), kept.discs[0].?.id);
+    try std.testing.expectEqual(@as(usize, 2), kept.discs[0].?.lines.len);
+    try std.testing.expectEqual(@as(u32, 6), kept.discs[0].?.lines[1].add);
+    try std.testing.expectEqual(null, kept.discs[1]);
+    // The save has it by then.
+    try std.testing.expectEqual(null, try put_on.after(a, 666, 1041, 100));
+    // Another player or character.
+    try std.testing.expectEqual(null, try put_on.after(a, 667, 1041, 0));
+    try std.testing.expectEqual(null, try put_on.after(a, 666, 1331, 0));
+
+    // The latest one counts.
+    try put_on.put(666, 1041, .{}, 200);
+    const later = (try put_on.after(a, 666, 1041, 150)).?;
+    try std.testing.expectEqual(null, later.engine);
+    try std.testing.expectEqual(null, later.discs[0]);
 }

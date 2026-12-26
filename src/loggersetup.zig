@@ -8,6 +8,7 @@ const game_mod = @import("game.zig");
 const layout_mod = @import("layout.zig");
 const logger = @import("logger.zig");
 const net = @import("net.zig");
+const node = @import("node.zig");
 const sourcetable = @import("sourcetable.zig");
 const state_mod = @import("state.zig");
 const words = @import("words.zig");
@@ -21,6 +22,7 @@ pub const Context = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     layout: layout_mod.Layout,
+    net: net.Net,
     events: Events,
     system: System,
 };
@@ -354,6 +356,8 @@ pub const Wanted = union(enum) {
     nothing,
     /// The build's patch goes in, and the logger is no longer kept.
     off,
+    /// The logger that's there stays (the player's kept one, or the patch's own), and gets Node.js.
+    keep: Node,
     /// This logger goes in, whether from ZZZPSTools' copy or a file.
     logger: Chosen,
 
@@ -361,12 +365,13 @@ pub const Wanted = union(enum) {
         bytes: []const u8,
         /// It doesn't fit, and the player said to use it anyway.
         answered: bool = false,
+        node: Node = .found,
     };
 };
 
-/// `setup`'s question (complete-logger spec 3.7), asked for the game `game_version` in `folder`.
-/// Nothing is written: `apply` does that after `setup.finish`.
-pub fn ask(ctx: Context, current: state_mod.State, folder: []const u8, game_version: []const u8) !Wanted {
+/// `setup`'s question (complete-logger spec 3.7), asked for the game `game_version` in `folder`
+/// on `source`. Nothing is written: `apply` does that after `setup.finish`.
+pub fn ask(ctx: Context, current: state_mod.State, folder: []const u8, game_version: []const u8, source: sourcetable.Source) !Wanted {
     const a = ctx.allocator;
     const prompter = ctx.events.prompter;
     const copy = logger.readCopy(a, ctx.io, ctx.layout);
@@ -379,8 +384,16 @@ pub fn ask(ctx: Context, current: state_mod.State, folder: []const u8, game_vers
             const named = if (in_place == null) logger.versionOf(a, ctx.io, path) else logger.namedVersion(copy.?);
             const keep = if (named) |version| try std.fmt.allocPrint(a, "Keep it (made for {s})", .{version}) else "Keep it";
             return switch (try prompter.choose("Combat logger", &.{ keep, "Use a newer file...", "Turn it off" }, 0)) {
-                0 => if (in_place == null) .nothing else .{ .logger = .{ .bytes = copy.? } },
-                1 => askNewer(ctx, folder, game_version),
+                0 => if (in_place == null)
+                    .{ .keep = try askNode(ctx, folder, source) }
+                else
+                    .{ .logger = .{ .bytes = copy.?, .node = try askNode(ctx, folder, source) } },
+                1 => newer: {
+                    const picked = try askNewer(ctx, folder, game_version, source);
+                    // Enter there leaves a logger that's in place as it is, as Keep it does.
+                    if (picked != .nothing or in_place != null) break :newer picked;
+                    break :newer .{ .keep = try askNode(ctx, folder, source) };
+                },
                 else => .off,
             };
         }
@@ -396,18 +409,17 @@ pub fn ask(ctx: Context, current: state_mod.State, folder: []const u8, game_vers
                     sayMisfit(ctx, named, game_version);
                     if (!try prompter.yesNo("Use it anyway?", false)) return .nothing;
                 }
-                sayNode(ctx, folder);
-                return .{ .logger = .{ .bytes = bytes, .answered = !fits } };
+                return .{ .logger = .{ .bytes = bytes, .answered = !fits, .node = try askNode(ctx, folder, source) } };
             },
-            else => return askNewer(ctx, folder, game_version),
+            else => return askNewer(ctx, folder, game_version, source),
         }
     }
     if (!try prompter.yesNo("Do you have a combat logger (a custom thaumiel.dll)?", false)) return .nothing;
-    return askNewer(ctx, folder, game_version);
+    return askNewer(ctx, folder, game_version, source);
 }
 
 /// Asks for a logger file until one will do. `.nothing` for Enter.
-fn askNewer(ctx: Context, folder: []const u8, game_version: []const u8) !Wanted {
+fn askNewer(ctx: Context, folder: []const u8, game_version: []const u8, source: sourcetable.Source) !Wanted {
     while (try askFile(ctx)) |bytes| {
         const named = logger.namedVersion(bytes);
         const fits = logger.fits(named, game_version, "");
@@ -415,44 +427,161 @@ fn askNewer(ctx: Context, folder: []const u8, game_version: []const u8) !Wanted 
             sayMisfit(ctx, named, game_version);
             if (!try ctx.events.prompter.yesNo("Use it anyway?", false)) continue;
         }
-        sayNode(ctx, folder);
-        return .{ .logger = .{ .bytes = bytes, .answered = !fits } };
+        return .{ .logger = .{ .bytes = bytes, .answered = !fits, .node = try askNode(ctx, folder, source) } };
     }
     return .nothing;
 }
 
-/// Warns when a logger chosen for `folder` won't find Node.js. `setup` only asks on Battle-stats.
-fn sayNode(ctx: Context, folder: []const u8) void {
-    if (!logger.nodeFound(ctx.allocator, ctx.io, ctx.system, folder)) warnNode(ctx, true);
+/// Node.js for the combat logger of one game folder: what there is, or what's to be done.
+pub const Node = union(enum) {
+    /// The logger finds it: nothing to do.
+    found,
+    /// This version goes in once the logger is there: it's kept, or the player said yes.
+    get: []const u8,
+    /// There is none, and that has been said.
+    missing,
+};
+
+/// `setup`'s half of the Node.js offer, for the game `folder`: asks, and writes nothing.
+pub fn askNode(ctx: Context, folder: []const u8, source: sourcetable.Source) !Node {
+    return lookUp(ctx, folder, source, false);
 }
 
-/// Carries out `ask`'s answer, after `setup.finish`.
-pub fn apply(ctx: Context, root: std.Io.Dir, current: *state_mod.State, where: Where, wanted: Wanted) !void {
+/// The other half, once the logger is there. Whether the logger finds Node.js now; when not, that
+/// has been said.
+pub fn getNode(ctx: Context, folder: []const u8, source: sourcetable.Source, wanted: Node) !bool {
+    const version = switch (wanted) {
+        .found => return true,
+        .missing => return false,
+        .get => |version| version,
+    };
+    if (!try putNode(ctx, folder, source, version)) return false;
+    ctx.events.say(.info, "Node.js {s} is in the game's Combat Logs folder now, so the combat logger can make its files.", .{node.plain(version)});
+    return true;
+}
+
+/// `askNode` and `getNode` at once, for a logger added outside `setup`: a Cancel at the question
+/// is a No.
+pub fn offerNode(ctx: Context, folder: []const u8, source: sourcetable.Source) !bool {
+    return getNode(ctx, folder, source, try lookUp(ctx, folder, source, true));
+}
+
+/// Before a launch: whether the logger won't find Node.js, which is then said. A kept one goes
+/// back into the game `folder` without a question, and only the log says so.
+pub fn nodeMissing(ctx: Context, folder: []const u8, source: sourcetable.Source) !bool {
+    if (logger.nodeFound(ctx.allocator, ctx.io, ctx.system, folder)) return false;
+    const version = try node.kept(ctx.allocator, ctx.io, ctx.layout) orelse {
+        warnNode(ctx, source);
+        return true;
+    };
+    if (!try putNode(ctx, folder, source, version)) return true;
+    ctx.events.note("Node.js {s} went back into the game's Combat Logs folder.", .{node.plain(version)});
+    return false;
+}
+
+/// What there is for the game `folder`, and the question when it has to be downloaded.
+/// `cancel_is_no` marks the question so.
+fn lookUp(ctx: Context, folder: []const u8, source: sourcetable.Source, cancel_is_no: bool) !Node {
+    if (logger.nodeFound(ctx.allocator, ctx.io, ctx.system, folder)) return .found;
+    if (try node.kept(ctx.allocator, ctx.io, ctx.layout)) |version| return .{ .get = version };
+    ctx.events.say(.info, "Looking up the newest Node.js for the combat logger...", .{});
+    const version = node.find(ctx.allocator, ctx.io, ctx.net) catch |err| {
+        try sayNodeFailed(ctx, source, .download, err, ctx.net.lastFailure());
+        return .missing;
+    };
+    const label = try std.fmt.allocPrint(ctx.allocator, "The combat logger needs Node.js to make its files, and it isn't on this PC. Download Node.js {s} ({s}) from nodejs.org into the game's Combat Logs folder?", .{ node.plain(version), node.about_size });
+    // The hint holds for the next question only, so it goes right before it.
+    if (cancel_is_no) ctx.events.hint(.cancel_is_no);
+    const yes = ctx.events.prompter.yesNo(label, true) catch |err| switch (err) {
+        // The input has ended, as with answers piped in: nobody said yes.
+        error.InputRequired => false,
+        else => |e| return e,
+    };
+    if (yes) return .{ .get = version };
+    warnNode(ctx, source);
+    return .missing;
+}
+
+/// Puts Node.js `version` into the game `folder`, downloading it first if needed. False when that
+/// failed, which has been said.
+fn putNode(ctx: Context, folder: []const u8, source: sourcetable.Source, version: []const u8) !bool {
+    const a = ctx.allocator;
+    const from = node.ensure(a, ctx.io, ctx.net, ctx.layout, version, ctx.events) catch |err| {
+        try sayNodeFailed(ctx, source, .download, err, ctx.net.lastFailure());
+        return false;
+    };
+    node.putIn(a, ctx.io, from, try logger.nodeFolder(a, folder)) catch |err| {
+        try sayNodeFailed(ctx, source, .copy, err, null);
+        return false;
+    };
+    if (logger.nodeFound(a, ctx.io, ctx.system, folder)) return true;
+    try sayNodeFailed(ctx, source, .copy, error.NodeGone, null);
+    return false;
+}
+
+/// Says why there's no Node.js: `failed`, with `err`. Then that the logger needs it, or after a
+/// `copy` into the game folder that the next start tries again, since it's kept. A Stop, a cancel
+/// and running out of memory go up instead.
+fn sayNodeFailed(ctx: Context, source: sourcetable.Source, failed: enum { download, copy }, err: anyerror, failure: ?*const net.Failure) !void {
+    switch (err) {
+        error.OutOfMemory, error.Canceled, error.Interrupted => |e| return e,
+        else => {},
+    }
+    switch (failed) {
+        .download => ctx.events.say(.warning, "Node.js couldn't be downloaded.", .{}),
+        .copy => ctx.events.say(.warning, "Node.js couldn't be put in the game's Combat Logs folder.", .{}),
+    }
+    words.reason(ctx.events, err, failure);
+    if (err == error.NodeGone) game_mod.antivirusAdvice(ctx.events, ctx.layout.root);
+    if (failed == .download) return warnNode(ctx, source);
+    ctx.events.say(.warning, "The combat logger can't make its files until it's there. The next start tries again.", .{});
+    sayLoose(ctx, source);
+}
+
+/// Carries out `ask`'s answer, after `setup.finish`. Returns what's left for `getNode`, which can
+/// wait for the caller's other steps: `.found` when there's nothing to get, also when the logger
+/// isn't kept after all.
+pub fn apply(ctx: Context, root: std.Io.Dir, current: *state_mod.State, where: Where, wanted: Wanted) !Node {
     switch (wanted) {
-        .nothing => {},
-        .off => try turnOff(ctx, root, current, where),
+        .nothing => return .found,
+        .off => {
+            try turnOff(ctx, root, current, where);
+            return .found;
+        },
+        .keep => |wanted_node| {
+            // `finish` may have found the player's logger gone. The patch's own is always there.
+            const players_own = sourcetable.of(current.active.?.selection.source).logger.keepsPlayerDll();
+            return if (players_own and !current.combat_logger) .found else wanted_node;
+        },
         .logger => |chosen| {
             try install(ctx, root, current, where, chosen.bytes);
-            if (!current.combat_logger) return;
+            if (!current.combat_logger) return .found;
             if (chosen.answered) {
                 current.logger_answered = where.game_version;
                 try state_mod.save(ctx.io, root, current.*);
             }
             ctx.events.say(.info, "The combat logger is installed.", .{});
+            return chosen.node;
         },
     }
 }
 
-/// Says Node.js is missing (complete-logger spec 3.4). `battle_logs`: this server writes battle
-/// logs, whose loose originals wait for the logger.
-pub fn warnNode(ctx: Context, battle_logs: bool) void {
-    ctx.events.say(.warning, "The combat logger needs Node.js to make its files, and it isn't on this PC. Get it from https://nodejs.org (the LTS version). If you've just installed it, open a new window first.", .{});
-    if (battle_logs) ctx.events.say(.info, "Until then, this session's battle files also stay loose in data\\logs, so the logger can catch up later.", .{});
+/// Says Node.js is missing (complete-logger spec 3.4).
+pub fn warnNode(ctx: Context, source: sourcetable.Source) void {
+    ctx.events.say(.warning, "The combat logger needs Node.js to make its files, and it isn't on this PC. `ZZZPSTools setup` can download it, or get it from https://nodejs.org (the LTS version). If you've just installed it, open a new window first.", .{});
+    sayLoose(ctx, source);
+}
+
+/// Where `source` writes battle logs, their loose originals wait for a logger without Node.js.
+fn sayLoose(ctx: Context, source: sourcetable.Source) void {
+    const description = sourcetable.of(source);
+    if (description.battle_logs) ctx.events.say(.info, "Until then, battle files also stay loose in data\\{s}, so the logger can catch up later.", .{description.battle_folder});
 }
 
 /// Just before launching, with a logger kept: says it's on, or why it won't work
-/// (complete-logger spec 3.4). Whether Node.js was said to be missing.
-pub fn beforeLaunch(ctx: Context, current: state_mod.State, where: Where, battle_logs: bool) !bool {
+/// (complete-logger spec 3.4). `node_said`: it was already said that Node.js is missing. Returns
+/// whether that has been said.
+pub fn beforeLaunch(ctx: Context, current: state_mod.State, where: Where, node_said: bool) !bool {
     const named = logger.versionOf(ctx.allocator, ctx.io, try dllPath(ctx, where));
     const fits = logger.fits(named, where.game_version, current.logger_refused);
     if (!fits) {
@@ -461,10 +590,12 @@ pub fn beforeLaunch(ctx: Context, current: state_mod.State, where: Where, battle
             ctx.events.say(.warning, "The combat logger is on, but it was made for {s} and the game is {s}, so it will probably switch itself off.", .{ named.?, where.game_version });
         } else ctx.events.say(.warning, "The combat logger is on, but it said it wasn't made for {s}, so it will probably switch itself off.", .{where.game_version});
     }
-    const node = logger.nodeFound(ctx.allocator, ctx.io, ctx.system, where.game.folder);
-    if (!node) warnNode(ctx, battle_logs);
-    if (fits and node) ctx.events.say(.info, "The combat logger is on.", .{});
-    return !node;
+    const missing = if (node_said)
+        !logger.nodeFound(ctx.allocator, ctx.io, ctx.system, where.game.folder)
+    else
+        try nodeMissing(ctx, where.game.folder, current.active.?.selection.source);
+    if (fits and !missing) ctx.events.say(.info, "The combat logger is on.", .{});
+    return node_said or missing;
 }
 
 /// While the game runs, once: what the logger says about itself in its status file, the final
@@ -477,7 +608,8 @@ pub const StatusWatch = struct {
     /// `state.zon`'s `logger_answered` and `logger_refused` when the game was launched.
     answered: []const u8,
     refused: []const u8,
-    /// Whether `beforeLaunch` already said Node.js is missing.
+    /// Whether it was already said that Node.js is missing: `beforeLaunch`'s answer, or for the
+    /// bundled logger `nodeMissing`'s.
     node_warned: bool,
     done: bool = false,
     /// The patch's own logger (Kaysanrooms): it has no question about an older logger, no Battle-stats
@@ -536,8 +668,9 @@ test "a half-written status file is read again" {
     try tmp.dir.createDirPath(io, "game/Combat Logs");
     try state_mod.save(io, tmp.dir, .{});
     var fake: testing.FakeSystem = .{};
+    var downloads: net.Fake = .{ .allocator = a };
     var recorder: Recorder = .init(a, &.{});
-    const ctx: Context = .{ .allocator = a, .io = io, .layout = .{ .root = base }, .events = recorder.events(), .system = fake.system() };
+    const ctx: Context = .{ .allocator = a, .io = io, .layout = .{ .root = base }, .net = downloads.net(), .events = recorder.events(), .system = fake.system() };
     var watch: StatusWatch = .{ .since_unix = 0, .game_folder = try std.fs.path.join(a, &.{ base, "game" }), .game_version = "CNBetaWin3.3.4", .answered = "", .refused = "", .node_warned = false };
 
     watch.look(ctx, tmp.dir);
@@ -566,8 +699,9 @@ test "the bundled logger's status leaves the Battle-stats refusal alone and says
     try tmp.dir.createDirPath(io, "game/Combat Logs");
     try state_mod.save(io, tmp.dir, .{ .logger_refused = "CNBetaWin3.3.3" });
     var fake: testing.FakeSystem = .{};
+    var downloads: net.Fake = .{ .allocator = a };
     var recorder: Recorder = .init(a, &.{});
-    const ctx: Context = .{ .allocator = a, .io = io, .layout = .{ .root = base }, .events = recorder.events(), .system = fake.system() };
+    const ctx: Context = .{ .allocator = a, .io = io, .layout = .{ .root = base }, .net = downloads.net(), .events = recorder.events(), .system = fake.system() };
     const game = try std.fs.path.join(a, &.{ base, "game" });
     for ([_][]const u8{
         "Combat logger: OFF\r\nThis game version is not the one this logger was made for (x),\r\n",
@@ -584,6 +718,144 @@ test "the bundled logger's status leaves the Battle-stats refusal alone and says
     var disabled: StatusWatch = .{ .since_unix = 0, .game_folder = game, .game_version = "CNBetaWin3.5.2", .answered = "", .refused = "", .node_warned = false, .bundled = true };
     disabled.look(ctx, tmp.dir);
     try std.testing.expect(!recorder.saw("remielle.exe"));
+}
+
+test "nodeMissing puts a kept Node.js back without a word" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try tmp.dir.createDirPath(io, "game");
+    try tmp.dir.createDirPath(io, "toolchain/node/v26.15.1");
+    try tmp.dir.writeFile(io, .{ .sub_path = "toolchain/node/v26.15.1/node.exe", .data = "pretend node" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "toolchain/node/v26.15.1/LICENSE", .data = "pretend licence" });
+    var fake: testing.FakeSystem = .{ .no_node = true };
+    var downloads: net.Fake = .{ .allocator = a };
+    var recorder: Recorder = .init(a, &.{});
+    const ctx: Context = .{ .allocator = a, .io = io, .layout = .{ .root = base }, .net = downloads.net(), .events = recorder.events(), .system = fake.system() };
+    const game = try std.fs.path.join(a, &.{ base, "game" });
+
+    try std.testing.expect(!try nodeMissing(ctx, game, .battlestats));
+    try std.testing.expect(logger.nodeFound(a, io, fake.system(), game));
+    try std.testing.expectEqualStrings("", recorder.log.written());
+    try std.testing.expect(recorder.noted("Node.js 26.15.1 went back into the game's Combat Logs folder."));
+    try std.testing.expectEqual(@as(usize, 0), downloads.requests);
+}
+
+test "a Node.js question that can't be answered is a No" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try tmp.dir.createDirPath(io, "scratch");
+    var fake: testing.FakeSystem = .{ .no_node = true };
+    var downloads: net.Fake = .{ .allocator = a };
+    try testing.addNode(a, io, &downloads, try std.fs.path.join(a, &.{ base, "scratch" }), &testing.node_files);
+    var recorder: Recorder = .init(a, &.{});
+    var ctx: Context = .{ .allocator = a, .io = io, .layout = .{ .root = base }, .net = downloads.net(), .events = recorder.events(), .system = fake.system() };
+    const game = try std.fs.path.join(a, &.{ base, "game" });
+    // Any other failure to ask still goes up.
+    try std.testing.expectError(error.UnexpectedPrompt, askNode(ctx, game, .battlestats));
+    const ended = struct {
+        fn yesNo(_: ?*anyopaque, _: []const u8, _: bool) anyerror!bool {
+            return error.InputRequired;
+        }
+    };
+    var vtable = ctx.events.prompter.vtable.*;
+    vtable.yesNo = ended.yesNo;
+    ctx.events.prompter.vtable = &vtable;
+    try std.testing.expect(try askNode(ctx, game, .battlestats) == .missing);
+    try std.testing.expect(!try offerNode(ctx, game, .battlestats));
+    try std.testing.expect(recorder.saw("warning: The combat logger needs Node.js"));
+}
+
+/// A folder with a kept Node.js, a game folder `game` and a PC without Node.js, for the tests of
+/// the Node.js functions.
+const KeptNode = struct {
+    tmp: std.testing.TmpDir,
+    base: []const u8,
+    game: []const u8,
+    system: testing.FakeSystem = .{ .no_node = true },
+    downloads: net.Fake,
+    recorder: Recorder,
+
+    fn init(a: std.mem.Allocator) !*KeptNode {
+        const io = std.testing.io;
+        const self = try a.create(KeptNode);
+        self.* = .{ .tmp = std.testing.tmpDir(.{}), .base = undefined, .game = undefined, .downloads = .{ .allocator = a }, .recorder = .init(a, &.{}) };
+        self.base = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &self.tmp.sub_path });
+        self.game = try std.fs.path.join(a, &.{ self.base, "game" });
+        try self.tmp.dir.createDirPath(io, "game");
+        try self.tmp.dir.createDirPath(io, "toolchain/node/v26.15.1");
+        try self.tmp.dir.writeFile(io, .{ .sub_path = "toolchain/node/v26.15.1/node.exe", .data = "pretend node" });
+        try self.tmp.dir.writeFile(io, .{ .sub_path = "toolchain/node/v26.15.1/LICENSE", .data = "pretend licence" });
+        return self;
+    }
+
+    fn context(self: *KeptNode, a: std.mem.Allocator) Context {
+        return .{ .allocator = a, .io = std.testing.io, .layout = .{ .root = self.base }, .net = self.downloads.net(), .events = self.recorder.events(), .system = self.system.system() };
+    }
+};
+
+test "apply hands back the Node.js a kept logger still needs, and nothing once it's no longer kept" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const setting = try KeptNode.init(a);
+    defer setting.tmp.cleanup();
+    const ctx = setting.context(a);
+    var current: state_mod.State = .{ .active = .{ .folder = "build", .selection = state_mod.sample_entry } };
+    const where: Where = .{ .game = .{ .folder = setting.game, .exe_name = state_mod.sample_entry.exe_name }, .game_version = "CNBetaWin3.3.4", .patch_dir = "" };
+    const wanted: Wanted = .{ .keep = .{ .get = "v26.15.1" } };
+
+    try std.testing.expect(try apply(ctx, setting.tmp.dir, &current, where, wanted) == .found);
+    current.combat_logger = true;
+    try std.testing.expectEqualStrings("v26.15.1", (try apply(ctx, setting.tmp.dir, &current, where, wanted)).get);
+    // Getting it is left to the caller.
+    try std.testing.expect(!logger.nodeFound(a, std.testing.io, setting.system.system(), setting.game));
+    try std.testing.expectEqualStrings("", setting.recorder.log.written());
+}
+
+test "a node.exe that antivirus takes from the game folder is said with the advice, and that the next start tries again" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const setting = try KeptNode.init(a);
+    defer setting.tmp.cleanup();
+
+    try sayNodeFailed(setting.context(a), .battlestats, .copy, error.NodeGone, null);
+    const said = setting.recorder.log.written();
+    var at: usize = 0;
+    for ([_][]const u8{
+        "warning: Node.js couldn't be put in the game's Combat Logs folder.\n",
+        "node.exe disappeared straight after it was put in place.",
+        "Add exclusions for the ZZZPSTools folder",
+        "warning: The combat logger can't make its files until it's there. The next start tries again.\n",
+        "info: Until then, battle files also stay loose in data\\logs, so the logger can catch up later.\n",
+    }) |line| at = std.mem.indexOfPos(u8, said, at, line) orelse return error.TestNotSaid;
+    try std.testing.expect(std.mem.indexOf(u8, said, "needs Node.js") == null);
+}
+
+test "nodeMissing warns once when a kept Node.js can't be put back" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const setting = try KeptNode.init(a);
+    defer setting.tmp.cleanup();
+    try setting.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "game/Combat Logs", .data = "in the way" });
+
+    try std.testing.expect(try nodeMissing(setting.context(a), setting.game, .battlestats));
+    const said = setting.recorder.log.written();
+    try std.testing.expect(setting.recorder.saw("warning: Node.js couldn't be put in the game's Combat Logs folder."));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, "warning: The combat logger can't make its files until it's there. The next start tries again."));
+    try std.testing.expect(!setting.recorder.saw("The combat logger needs Node.js"));
+    try std.testing.expect(!setting.recorder.noted("went back into"));
 }
 
 /// Installs the build's patch over whatever is in the game folder, and the logger is no longer

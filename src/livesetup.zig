@@ -79,8 +79,9 @@ pub fn pickLive(ctx: setup.Context, current: state_mod.State) !?[]const u8 {
         if (index < candidates.items.len) chosen = candidates.items[index];
     }
     while (chosen == null) {
-        const typed = std.mem.trim(u8, try events.prompter.path("Live game folder (the one with ZenlessZoneZero.exe)", null, setup.folder_hint), " \t\"");
-        if (typed.len == 0) return null;
+        // The default is what makes Enter work: without one, the question is asked again.
+        const typed = std.mem.trim(u8, try events.prompter.path("Live game folder (the one with ZenlessZoneZero.exe), or Enter to skip", "skip", setup.folder_hint), " \t\"");
+        if (typed.len == 0 or std.ascii.eqlIgnoreCase(typed, "skip")) return null;
         const folder = try livecopy.cleanFolder(ctx.allocator, try layout_mod.cleanPath(ctx.allocator, ctx.io, typed));
         if (!livecopy.isLive(ctx.io, folder)) {
             events.say(.warning, "{s} has no ZenlessZoneZero_Data\\StreamingAssets\\Audio, so it isn't the live game.", .{folder});
@@ -256,6 +257,13 @@ pub fn importsVoices(current: state_mod.State) bool {
     return isBeta(game.exe_name) and sourcetable.of(active.selection.source).voices == .import;
 }
 
+/// Whether live audio is on and used. A server that imports voices never uses it, whatever a
+/// rollback from another server left in `state.zon`.
+pub fn isOn(current: state_mod.State) bool {
+    const live = current.live_audio orelse return false;
+    return live.on and !importsVoices(current);
+}
+
 /// `ZZZPSTools live-audio [on|off]` (live-audio spec 3.7): with nothing after it, says whether
 /// live audio is on and asks; `on` finds the live game and copies its audio; `off` puts the
 /// beta's audio back and offers to delete the copy.
@@ -283,7 +291,7 @@ pub fn command(ctx: setup.Context, arg: ?[]const u8) !void {
         events.say(.failure, voiceimport.words.elsewhere, .{});
         return error.Reported;
     }
-    try servers.takeLock(setup.lockContext(ctx, current), root, .setup);
+    try servers.takeLockFor(setup.lockContext(ctx, current), root, &current, .setup);
     defer lock.release(ctx.allocator, io, root, ctx.program.pid);
     // A session the LiveAudio script left in the game folder is taken over by turning live
     // audio on; one in the folder above only the script can put back.
@@ -381,7 +389,7 @@ pub fn deleteCopy(ctx: setup.Context) !void {
     const events = ctx.events;
     var root = try std.Io.Dir.cwd().openDir(io, ctx.layout.root, .{});
     defer root.close(io);
-    const current = try state_mod.load(ctx.allocator, io, root);
+    var current = try state_mod.load(ctx.allocator, io, root);
     const game = current.game orelse {
         events.say(.failure, "ZZZPSTools isn't set up yet.", .{});
         return error.Reported;
@@ -391,11 +399,11 @@ pub fn deleteCopy(ctx: setup.Context) !void {
         events.say(.failure, "There's no live audio copy to delete.", .{});
         return error.Reported;
     }
-    if (current.live_audio) |live| if (live.on) {
+    if (isOn(current)) {
         events.say(.failure, "Live audio is on, so its copy is in use. Turn live audio off first.", .{});
         return error.Reported;
-    };
-    try servers.takeLock(setup.lockContext(ctx, current), root, .setup);
+    }
+    try servers.takeLockFor(setup.lockContext(ctx, current), root, &current, .setup);
     defer lock.release(ctx.allocator, io, root, ctx.program.pid);
     // Live audio a closed `run` left in the game goes back first: the copy is what's swapped in,
     // and the store holds the beta's own files meanwhile.
@@ -850,4 +858,49 @@ test "live-audio on Kaysanrooms says the other way" {
         try std.testing.expectEqualStrings("", recorder.questions.written());
         try std.testing.expectEqualStrings(before, try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ world.root, "state.zon" }), a, .unlimited));
     }
+}
+
+test "Delete the copy works on files the game made read-only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const world = try setup.World.init(a);
+    defer world.deinit();
+    _ = try world.installed();
+    const game = (try world.state()).game.?;
+    try writeSizedCopy(a, io, game, 2);
+    const p = try liveaudio.paths(a, game.folder, game.exe_name);
+    const linked = try std.fs.path.join(a, &.{ p.persistent, "Windows\\Full\\A.pck" });
+    try win.setReadOnly(a, linked, true);
+    var recorder: Recorder = .init(a, &.{.{ .yes_no = true }});
+    try deleteCopy(world.context(&recorder));
+    try std.testing.expect(recorder.saw("success: The live audio copy is deleted.\n"));
+    try std.testing.expectEqual(@as(u64, 0), try copySize(a, io, game));
+    // The voices put into the beta stay.
+    try std.testing.expect(exists(io, linked));
+    try std.testing.expect(exists(io, try std.fs.path.join(a, &.{ p.persistent, "Windows\\Full\\B.pck" })));
+}
+
+test "a leftover live-audio on doesn't hold the copy on Kaysanrooms" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const world = try setup.World.init(a);
+    defer world.deinit();
+    _ = try world.installed();
+    const game = (try world.state()).game.?;
+    _ = try testing.writeLiveCopy(a, io, game.folder);
+    try world.liveAudioOn(game.folder);
+    var current = try world.state();
+    current.active.?.selection.source = .kaysanrooms;
+    var root = try std.Io.Dir.cwd().openDir(io, world.root, .{});
+    defer root.close(io);
+    try state_mod.save(io, root, current);
+    // Live audio is never used there, and `live-audio off` is refused, so its copy isn't in use.
+    var recorder: Recorder = .init(a, &.{.{ .yes_no = true }});
+    try deleteCopy(world.context(&recorder));
+    try std.testing.expect(!recorder.saw("Live audio is on"));
+    try std.testing.expectEqual(@as(u64, 0), try copySize(a, io, game));
 }

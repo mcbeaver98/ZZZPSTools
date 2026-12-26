@@ -138,7 +138,9 @@ fn label(arena: std.mem.Allocator, name: ?[]const u8, internal: []const u8, id: 
     return std.fmt.allocPrint(arena, "ID {d}", .{id});
 }
 
-fn table(comptime Row: type, arena: std.mem.Allocator, io: std.Io, source: []const u8, name: []const u8) ![]const Row {
+/// The rows of the server's table `name` (`assets/filecfg/<name>.zon`), with only `Row`'s columns. Empty
+/// when it's missing or can't be read, a column without a default in `Row` included.
+pub fn table(comptime Row: type, arena: std.mem.Allocator, io: std.Io, source: []const u8, name: []const u8) ![]const Row {
     const file = try std.fmt.allocPrint(arena, "{s}.zon", .{name});
     const path = try std.fs.path.join(arena, &.{ source, "assets", "filecfg", file });
     const text = std.Io.Dir.cwd().readFileAllocOptions(io, path, arena, .limited(64 * 1024 * 1024), .of(u8), 0) catch |err| switch (err) {

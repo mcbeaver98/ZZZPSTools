@@ -124,7 +124,8 @@
       '<span class="arr">&#x25B8;</span><span class="da-lead"><span class="da-title">' + esc(r.name) + "<small>" + r.id + "</small>" +
       (r.latest ? '<span class="da-pill latest">Latest</span>' : "") + "</span>" +
       (when ? '<span class="da-when">' + when + "</span>" : "") +
-      (r.in_use ? '<span class="da-used"><span class="grad">' + esc(r.in_use) + "</span></span>" : "") + "</span>" + bosses +
+      (r.in_use ? '<span class="da-used"><span class="grad">' + esc(r.in_use) + "</span></span>" : "") +
+      (r.absent ? '<span class="da-absent">' + esc(r.absent) + "</span>" : "") + "</span>" + bosses +
       (r.hard ? '<span class="da-hard' + (r.hard.hit ? " hit" : "") + '">' + pic(r.hard.pic, "row", true) + "</span>" : "<span></span>") + "</button>" +
       (open ? inside(open, r.note) : "") + "</div>";
   }

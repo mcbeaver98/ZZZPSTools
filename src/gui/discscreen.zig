@@ -58,7 +58,7 @@ pub fn infoOf(build: changeparts.Build, set: u32) !?gameinfo.DiscSet {
     return build.info.disc_sets.map.get(key);
 }
 
-/// The build's disc sets as tiles, lowest ID first, with the bonuses on hover. Discset's picker uses it too.
+/// The build's disc sets as tiles, lowest ID first, with the bonuses on hover. Loadout's picker uses it too.
 pub fn setTiles(build: changeparts.Build) ![]const changeparts.Tile {
     const a = build.look.allocator;
     const ids = try setIds(a, build);
@@ -160,7 +160,7 @@ const FormReply = struct {
     why: ?[]const u8,
 };
 
-/// The form the page sent, as `T` (One or Six): {"form": T|null} and nothing else, or null for the blank one.
+/// The form the page sent, as `T`: {"form": T|null} and nothing else, or null for the blank one.
 pub fn formArg(comptime T: type, a: std.mem.Allocator, args: std.json.Value) !T {
     const sent: std.json.Value = switch (args) {
         .null => .null,

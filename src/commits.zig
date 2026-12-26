@@ -12,6 +12,7 @@ const words = @import("words.zig");
 const clientpin = @import("clientpin.zig");
 const mirror = @import("mirror.zig");
 const Events = @import("events.zig").Events;
+const swap = @import("swap.zig");
 
 pub const page_size = 20;
 pub const cache_file = "commits.zon";
@@ -117,7 +118,7 @@ pub const Cache = struct {
         try std.zon.stringify.serialize(Saved{ .facts = kept.items }, .{}, &writer.interface);
         try writer.interface.writeByte('\n');
         try writer.interface.flush();
-        try atomic.replace(io);
+        try swap.replace(io, &atomic);
     }
 
     /// The facts remembered for `commit` of the repo named `repo`. Adding facts moves them.

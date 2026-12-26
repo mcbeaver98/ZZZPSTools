@@ -212,6 +212,9 @@ pub const Found = struct {
     words: battlecard.Words,
 };
 
+/// The combat logs read since the window opened, for Battles and Play.
+var kept_logs: battles.KeptLogs = .init(std.heap.smp_allocator);
+
 /// What reading data\logs gave: none there yet, a folder that couldn't be read, or the battles.
 pub const Read = union(enum) { no_logs, problem: anyerror, found: Found };
 
@@ -233,7 +236,7 @@ pub fn readEvery(look: worker.Look, root: std.Io.Dir, selection: catalog.Entry) 
         else => return .{ .problem = err },
     };
     defer logs.close(look.io);
-    const all = battles.readAll(a, std.heap.smp_allocator, look.io, logs, .{ .fields = fields }) catch |err| switch (err) {
+    const all = battles.readAll(a, std.heap.smp_allocator, look.io, logs, .{ .fields = fields, .kept = &kept_logs }) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => return err,
         else => return .{ .problem = err },
     };

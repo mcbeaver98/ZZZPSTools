@@ -18,13 +18,13 @@ pub fn run(ctx: setup.Context, which: Which) !void {
     const io = ctx.io;
     var root = try std.Io.Dir.cwd().openDir(io, ctx.layout.root, .{});
     defer root.close(io);
-    const current = try state_mod.load(ctx.allocator, io, root);
+    var current = try state_mod.load(ctx.allocator, io, root);
     const installed = current.game orelse {
         ctx.events.say(.failure, "ZZZPSTools isn't set up yet. Run `ZZZPSTools setup` first.", .{});
         return error.Reported;
     };
     // Not while the game runs, or while an update changes its files.
-    try servers.takeLock(setup.lockContext(ctx, current), root, switch (which) {
+    try servers.takeLockFor(setup.lockContext(ctx, current), root, &current, switch (which) {
         .clean => .clean,
         .verify => .verify,
     });

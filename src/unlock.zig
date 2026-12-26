@@ -15,6 +15,7 @@ const ctl = @import("ctl.zig");
 const builder = @import("builder.zig");
 const System = @import("system.zig").System;
 const Events = @import("events.zig").Events;
+const swap = @import("swap.zig");
 const Names = names_mod.Names;
 
 pub const Context = struct {
@@ -188,7 +189,7 @@ pub fn replaceSave(ctx: Context, data: std.Io.Dir, uid: u32, bytes: []const u8) 
     defer atomic.deinit(ctx.io);
     try atomic.file.writeStreamingAll(ctx.io, bytes);
     try atomic.file.sync(ctx.io);
-    try atomic.replace(ctx.io);
+    try swap.replace(ctx.io, &atomic);
 
     // The swap has happened, so a file that can't be read back is said, not just failed.
     const back = savefile.load(ctx.allocator, ctx.io, data, uid) catch |err| blk: {

@@ -46,6 +46,8 @@ pub const RunState = struct {
     launcher: []const u8 = "remielle.exe",
     /// A combat logger is kept for this session (Battle-stats only).
     logger: bool = false,
+    /// The combat logger can't make its files, because Node.js isn't on this PC.
+    node_missing: bool = false,
     /// Null when live audio isn't set up for this game; otherwise whether it's on (`a`).
     live_on: ?bool = null,
     live: Live = .no,

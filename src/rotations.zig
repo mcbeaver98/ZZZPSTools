@@ -100,9 +100,10 @@ pub fn inTable(zone: u32, zones: []const items.Zone) bool {
     return false;
 }
 
-/// Zones 700001 to 700071, which the window leaves out (spec 15).
+/// Zones from 700001 on, a series nobody has a name or a use for (spec 15), which the window leaves out: up
+/// to 700071 at first, 700078 on 3.5.3.
 pub fn leftOut(zone: u32) bool {
-    return zone >= 700001 and zone <= 700071;
+    return zone >= 700001 and zone <= 700999;
 }
 
 pub fn shown(entry: names.HollowEntry) bool {
@@ -205,7 +206,8 @@ pub const already_here = "Already in use here";
 /// A row of the list. `id` is nanoka's rotation, or the zone's own ID when nanoka lists neither it nor
 /// what it's a copy of. `normal` and `hard` are what `sameRotation` and `idFor` take for each mode, null
 /// when the build has no such zone. `names`: the layer names of the zone that gave `normal`, else `hard`.
-pub const Row = struct { id: u32, rotation: ?gameinfo.Rotation, normal: ?u32, hard: ?u32, names: []const []const u8 };
+/// `in_build` false: nanoka lists it and the build has none of its zones, so there's nothing to use.
+pub const Row = struct { id: u32, rotation: ?gameinfo.Rotation, normal: ?u32, hard: ?u32, names: []const []const u8, in_build: bool = true };
 
 /// The entry `zone` is listed under, hidden ones too: the first that's Deadly Assault's or Shiyu Defense's.
 fn entranceOf(zone: items.Zone, lists: items.Lists) ?[]const u8 {
@@ -226,7 +228,8 @@ fn hardMode(rotation: u32, id: u32, info: gameinfo.Info) bool {
     return false;
 }
 
-/// One tab's rows from the build's table, newest first.
+/// One tab's rows, newest first: those of the build's table, and the rotations nanoka lists that it lacks.
+/// None at all when the table couldn't be read.
 pub fn rows(allocator: std.mem.Allocator, kind: gameinfo.RotationKind, lists: items.Lists, info: gameinfo.Info) ![]const Row {
     var found: std.array_hash_map.Auto(u32, Row) = .empty;
     defer found.deinit(allocator);
@@ -257,6 +260,12 @@ pub fn rows(allocator: std.mem.Allocator, kind: gameinfo.RotationKind, lists: it
             row.names = zone.names;
         }
     }
+    if (lists.zones.len != 0) for (info.rotations.map.keys(), info.rotations.map.values()) |key, rotation| {
+        const id = std.fmt.parseInt(u32, key, 10) catch continue;
+        if (rotation.kind != kind or leftOut(id)) continue;
+        const slot = try found.getOrPut(allocator, id);
+        if (!slot.found_existing) slot.value_ptr.* = .{ .id = id, .rotation = rotation, .normal = null, .hard = null, .names = &.{}, .in_build = false };
+    };
     const out = try allocator.dupe(Row, found.values());
     std.mem.sort(Row, out, {}, newer);
     return out;
@@ -554,7 +563,7 @@ test "the rows, newest first" {
         .{ .id = 99002, .entrance = 16, .layers = 1, .label = "", .names = &.{"Hard"} },
         // Left out.
         .{ .id = 700001, .entrance = 9, .layers = 1, .label = "" },
-        .{ .id = 700071, .entrance = 1, .layers = 1, .label = "" },
+        .{ .id = 700078, .entrance = 1, .layers = 1, .label = "" },
         // Free training's.
         .{ .id = 890011, .entrance = 901, .layers = 1, .label = "" },
         .{ .id = 970011, .entrance = 10, .layers = 1, .label = "" },
@@ -567,10 +576,14 @@ test "the rows, newest first" {
         .{ .id = 9905511, .entrance = 9, .layers = 1, .label = "", .names = &.{"Its own ID"} },
         .{ .id = 9905521, .entrance = 16, .layers = 1, .label = "", .names = &.{"Its own hard ID"} },
     };
-    const info = try testInfo(a);
+    var info = try testInfo(a);
+    // nanoka's, left out like its zone.
+    try info.rotations.map.put(a, "700011", .{ .kind = .deadly_assault, .name = "Trial" });
 
-    const Expected = struct { id: u32, listed: bool, normal: ?u32, hard: ?u32, name: ?[]const u8 };
+    const Expected = struct { id: u32, listed: bool, normal: ?u32, hard: ?u32, name: ?[]const u8, in_build: bool = true };
     const deadly = [_]Expected{
+        // Only nanoka has it.
+        .{ .id = 99060, .listed = true, .normal = null, .hard = null, .name = null, .in_build = false },
         .{ .id = 990561, .listed = true, .normal = null, .hard = 990562, .name = "Only hard" },
         .{ .id = 990551, .listed = true, .normal = 990551, .hard = 9905521, .name = "Its own ID" },
         .{ .id = 990541, .listed = true, .normal = 990541, .hard = 990542, .name = "Normal's copy" },
@@ -591,10 +604,15 @@ test "the rows, newest first" {
             try std.testing.expectEqual(want.listed, row.rotation != null);
             try std.testing.expectEqual(want.normal, row.normal);
             try std.testing.expectEqual(want.hard, row.hard);
+            try std.testing.expectEqual(want.in_build, row.in_build);
             try std.testing.expectEqual(@as(usize, if (want.name == null) 0 else 1), row.names.len);
             if (want.name) |name| try std.testing.expectEqualStrings(name, row.names[0]);
         }
     }
+
+    // A table that couldn't be read says nothing about what the build has.
+    lists.zones = &.{};
+    try std.testing.expectEqual(@as(usize, 0), (try rows(a, .deadly_assault, lists, info)).len);
 }
 
 test "active, upcoming and ended" {
@@ -641,8 +659,10 @@ test "left over, left out and hidden" {
     try std.testing.expect(!inTable(61002, &zones));
 
     try std.testing.expect(leftOut(700001));
-    try std.testing.expect(leftOut(700071));
-    try std.testing.expect(!leftOut(700072));
+    // 3.5.3 has them up to 700078.
+    try std.testing.expect(leftOut(700078));
+    try std.testing.expect(!leftOut(700000));
+    try std.testing.expect(!leftOut(701000));
     try std.testing.expect(!leftOut(61001));
 
     const built = try names.parse(a, names.built_in);

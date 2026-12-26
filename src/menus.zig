@@ -201,17 +201,14 @@ fn kick(session: *Session) !void {
     if (accounts.len == 0) return ctx.events.say(.info, "Nobody has logged in yet, so there's nobody to kick.", .{});
     var root = try std.Io.Dir.cwd().openDir(ctx.io, ctx.layout.root, .{});
     defer root.close(ctx.io);
-    var current = try state_mod.load(ctx.allocator, ctx.io, root);
+    const last = (try state_mod.load(ctx.allocator, ctx.io, root)).answers.last_uid;
     // The player changed in this visit, else the last UID used (spec section 8.7).
-    const uid = try session_mod.askUid(ctx, "UID to kick", session.uid orelse current.answers.last_uid orelse accounts[0].uid);
+    const uid = try session_mod.askUid(ctx, "UID to kick", session.uid orelse last orelse accounts[0].uid);
     if (try session.send(try ctl.kickPlayer(ctx.allocator, uid), uid)) {
         ctx.events.say(.info, "Changes for UID {d} are saved; log in again to keep playing.", .{uid});
     }
     // Remembered, as run's k does.
-    if (current.answers.last_uid != uid) {
-        current.answers.last_uid = uid;
-        try state_mod.save(ctx.io, root, current);
-    }
+    try state_mod.rememberUid(ctx.allocator, ctx.io, root, uid);
 }
 
 pub const CommandContext = struct {
@@ -377,6 +374,34 @@ test "Kick player offers the last UID used, and remembers the one kicked" {
     try std.testing.expect(recorder.asked("UID to kick [667]"));
     try std.testing.expectEqualStrings("kick-player 666", try bench.commands());
     try std.testing.expectEqual(@as(?u32, 666), (try state_mod.load(allocator, io, bench.tmp.dir)).answers.last_uid);
+}
+
+test "Kick player keeps what run saved meanwhile" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const bench = try Bench.init(allocator, &.{ 1, 2 });
+    defer bench.deinit();
+    // While the kick runs, `run` in its own window turns the summaries off (its b key).
+    const Run = struct {
+        allocator: std.mem.Allocator,
+        dir: std.Io.Dir,
+
+        fn pressB(context: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            var current = try state_mod.load(self.allocator, std.testing.io, self.dir);
+            current.answers.show_summary = false;
+            try state_mod.save(std.testing.io, self.dir, current);
+        }
+    };
+    var meanwhile: Run = .{ .allocator = allocator, .dir = bench.tmp.dir };
+    bench.ctl.on_command = .{ .context = &meanwhile, .call = Run.pressB };
+    var recorder: Recorder = .init(allocator, &.{ .{ .choose = 5 }, .{ .text = "667" }, .{ .choose = 6 } });
+    try run(try bench.context(&recorder));
+    const saved = try state_mod.load(allocator, io, bench.tmp.dir);
+    try std.testing.expectEqual(@as(?u32, 667), saved.answers.last_uid);
+    try std.testing.expect(!saved.answers.show_summary);
 }
 
 test "ctl from another window needs servers started by run" {

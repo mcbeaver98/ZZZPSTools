@@ -694,13 +694,13 @@
   }
 
   // A step: − and + around `value`, each off at its end. `to(n)` is the click that sets n, as `act`
-  // writes it.
-  function step(label, value, min, max, to) {
+  // writes it. `why`, when there is one, holds + off, and is what it says on hover.
+  function step(label, value, min, max, to, why) {
     const off = ' class="off" aria-disabled="true"';
     return '<span class="ch-step" role="group" aria-label="' + esc(label) + '">' +
       '<button type="button" aria-label="Less"' + (value > min ? to(value - 1) : off) + ">&minus;</button>" +
       "<b>" + esc(value) + "</b>" +
-      '<button type="button" aria-label="More"' + (value < max ? to(value + 1) : off) + ">+</button></span>";
+      '<button type="button" aria-label="More"' + (value < max && !why ? to(value + 1) : off + hover(why)) + ">+</button></span>";
   }
 
   // One Change row from the engine ({key, label, kind, min, max, options, note}) at `value`: a segmented
@@ -731,10 +731,10 @@
   }
 
   // One stat of a disc: its drop-down, its rolls as a step, and the Stat ID and Value boxes under them
-  // when the player types the stat (its pick is "custom"). `o`: {key, label, options, stat, rolls, set}:
+  // when the player types the stat (its pick is "custom"). `o`: {key, label, options, stat, rolls, set, why}:
   // `key` says which line it is, `label` names it for a screen reader, `options` ({value, label}) and
   // `rolls` ({min, max}, or null for a main stat) come from the engine, `stat` is the form's {pick, id,
-  // value, rolls}. Every change runs `set` with {key} and the one that changed: {key, pick}, {key, id},
+  // value, rolls}, and `why` (optional) why it can't have one more roll. Every change runs `set` with {key} and the one that changed: {key, pick}, {key, id},
   // {key, value} or {key, rolls}.
   function statLine(o) {
     const s = o.stat;
@@ -747,7 +747,7 @@
       (o.options || []).map(function (option) {
         return '<option value="' + esc(option.value) + '"' + (option.value === s.pick ? " selected" : "") + ">" + esc(option.label) + "</option>";
       }).join("") + "</select>" +
-      (o.rolls ? step(o.label + ", rolls", s.rolls, o.rolls.min, o.rolls.max, function (n) { return act(o.set, { key: o.key, rolls: n }); }) : "") +
+      (o.rolls ? step(o.label + ", rolls", s.rolls, o.rolls.min, o.rolls.max, function (n) { return act(o.set, { key: o.key, rolls: n }); }, o.why) : "") +
       (s.pick === "custom" ? '<span class="ds-custom" data-key="custom">' + box("id", "Stat ID") + box("value", "Value") + "</span>" : "") + "</div>";
   }
 
@@ -907,6 +907,9 @@
     idText: idText,
     tileGrid: tileGrid,
     changeRow: changeRow,
+    // A step for something else: `to(n)` gives the button's action, as act(name, arg) writes it.
+    step: step,
+    act: act,
     statLine: statLine,
     spans: spans,
     worn: worn,

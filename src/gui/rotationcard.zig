@@ -20,6 +20,7 @@ const side_buffs_title = "Stage buff for this side";
 const others_title = "Also on this side";
 const shared_title = "On every side";
 const between = " \u{b7} ";
+const no_text: []const marks.Span = &.{.{ .text = "There's no English text for this buff yet." }};
 
 // ---- what the page draws ----
 
@@ -218,12 +219,14 @@ fn commas(a: std.mem.Allocator, n: u64) ![]const u8 {
     return a.dupe(u8, taskstate.grouped(&buffer, n));
 }
 
-/// The buffs for the page; nanoka has some with neither a title nor a text, which are left out.
+/// The buffs for the page; nanoka has some with neither a title nor a text, which are left out, and some with
+/// only the game's key for their text, which is never shown.
 fn buffsOut(words: *Words, buffs: []const gameinfo.Buff) ![]const Buff {
     var out: std.ArrayList(Buff) = .empty;
     for (buffs) |buff| {
         if (buff.title == null and buff.text.len == 0) continue;
-        try out.append(words.allocator, .{ .title = buff.title, .text = try changeparts.spansOut(words.allocator, buff.text, words.terms) });
+        const text = if (marks.hiddenText(buff.text)) no_text else buff.text;
+        try out.append(words.allocator, .{ .title = buff.title, .text = try changeparts.spansOut(words.allocator, text, words.terms) });
     }
     return out.items;
 }

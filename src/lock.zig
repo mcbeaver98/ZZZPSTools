@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const win = @import("win.zig");
+const swap = @import("swap.zig");
 
 pub const file_name = "run.lock";
 
@@ -86,7 +87,7 @@ pub fn update(io: std.Io, root: std.Io.Dir, lock: Lock) !void {
     var atomic = try root.createFileAtomic(io, file_name, .{ .replace = true });
     defer atomic.deinit(io);
     try write(io, &atomic.file, lock);
-    try atomic.replace(io);
+    try swap.replace(io, &atomic);
 }
 
 fn write(io: std.Io, file: *std.Io.File, lock: Lock) !void {

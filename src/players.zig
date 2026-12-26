@@ -5,7 +5,7 @@ const words = @import("words.zig");
 const zon = @import("zon.zig");
 
 pub const default_base_uid: u32 = 666;
-/// How many `Persistent-<date>` backups `update` keeps in `backups/` (spec section 9.1).
+/// How many `Persistent-<date>` backups `update` and `rollback` keep in `backups/` (spec section 9.1).
 pub const kept_backups = 10;
 
 pub const Save = struct {
@@ -133,23 +133,97 @@ pub fn backupPersistent(allocator: std.mem.Allocator, io: std.Io, data_dir: std.
     return name;
 }
 
-/// Removes the oldest `Persistent-<date>` folders in `backups_dir` (opened with `.iterate`),
-/// so at most `keep` are left. Their names sort by date. Returns how many were removed.
+/// The newest `Persistent-<date>` folder in `backups_dir` (opened with `.iterate`), when it holds
+/// just what `data_dir/Persistent` holds now; null otherwise. Trouble reading either is no match,
+/// so a backup is made then.
+pub fn currentBackup(allocator: std.mem.Allocator, io: std.Io, data_dir: std.Io.Dir, backups_dir: std.Io.Dir) !?[]const u8 {
+    const names = try backupNames(allocator, io, backups_dir);
+    if (names.len == 0) return null;
+    const newest = names[names.len - 1];
+    return if (try sameSaves(allocator, io, data_dir, "Persistent", backups_dir, newest)) newest else null;
+}
+
+/// Whether the folders `a_dir/<a>` and `b_dir/<b>` hold the same files with the same bytes. Trouble
+/// reading either is no.
+fn sameSaves(allocator: std.mem.Allocator, io: std.Io, a_dir: std.Io.Dir, a: []const u8, b_dir: std.Io.Dir, b: []const u8) error{ OutOfMemory, Canceled }!bool {
+    return compareSaves(allocator, io, a_dir, a, b_dir, b) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        else => false,
+    };
+}
+
+fn compareSaves(allocator: std.mem.Allocator, io: std.Io, a_dir: std.Io.Dir, a: []const u8, b_dir: std.Io.Dir, b: []const u8) !bool {
+    var one = try a_dir.openDir(io, a, .{ .iterate = true });
+    defer one.close(io);
+    var other = try b_dir.openDir(io, b, .{ .iterate = true });
+    defer other.close(io);
+    if (try fileCount(allocator, io, one) != try fileCount(allocator, io, other)) return false;
+    var walker = try one.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const first = try entry.dir.readFileAlloc(io, entry.basename, allocator, .limited(max_compared));
+        defer allocator.free(first);
+        const second = try other.readFileAlloc(io, entry.path, allocator, .limited(max_compared));
+        defer allocator.free(second);
+        if (!std.mem.eql(u8, first, second)) return false;
+    }
+    return true;
+}
+
+/// A file over this isn't compared, so it counts as different. A player's save is under 1 MiB.
+const max_compared = 64 * 1024 * 1024;
+
+fn fileCount(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !usize {
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    var count: usize = 0;
+    while (try walker.next(io)) |entry| count += @intFromBool(entry.kind == .file);
+    return count;
+}
+
+/// Removes `Persistent-<date>` folders in `backups_dir` (opened with `.iterate`), so at most `keep`
+/// are left: first copies, whose saves the next newer one holds too, then the oldest. Returns how
+/// many were removed. (Before 2026-12-24 every try at an update made a copy, so a folder may be full of them.)
 pub fn pruneBackups(allocator: std.mem.Allocator, io: std.Io, backups_dir: std.Io.Dir, keep: usize) !usize {
+    var names: std.ArrayList([]const u8) = .fromOwnedSlice(try backupNames(allocator, io, backups_dir));
+    if (names.items.len <= keep) return 0;
+    const too_many = names.items.len - keep;
+    var at: usize = 0;
+    while (names.items.len > keep and at + 1 < names.items.len) {
+        if (!try sameSaves(allocator, io, backups_dir, names.items[at], backups_dir, names.items[at + 1])) {
+            at += 1;
+            continue;
+        }
+        try backups_dir.deleteTree(io, names.orderedRemove(at));
+    }
+    for (names.items[0 .. names.items.len - keep]) |name| try backups_dir.deleteTree(io, name);
+    return too_many;
+}
+
+/// Whether `name` is one `backupPersistent` gives, such as `Persistent-2026-10-06_14-03-22`. A backup
+/// the player renamed isn't, so it's kept for good.
+fn isBackupName(name: []const u8) bool {
+    const shape = "Persistent-0000-00-00_00-00-00";
+    if (name.len != shape.len) return false;
+    for (name, shape) |char, like| if (if (like == '0') !std.ascii.isDigit(char) else char != like) return false;
+    return true;
+}
+
+/// The `Persistent-<date>` folders in `backups_dir`, oldest first: their names sort by date.
+fn backupNames(allocator: std.mem.Allocator, io: std.Io, backups_dir: std.Io.Dir) ![][]const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     var it = backups_dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind == .directory and std.mem.startsWith(u8, entry.name, "Persistent-")) try names.append(allocator, try allocator.dupe(u8, entry.name));
+        if (entry.kind == .directory and isBackupName(entry.name)) try names.append(allocator, try allocator.dupe(u8, entry.name));
     }
-    if (names.items.len <= keep) return 0;
     std.mem.sort([]const u8, names.items, {}, struct {
         fn lessThan(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.lessThan(u8, a, b);
         }
     }.lessThan);
-    const old = names.items[0 .. names.items.len - keep];
-    for (old) |name| try backups_dir.deleteTree(io, name);
-    return old.len;
+    return names.toOwnedSlice(allocator);
 }
 
 /// `2026-10-06_14-03-22` (UTC) for `seconds` since 1970, for backup names.
@@ -181,6 +255,8 @@ pub fn writeSample(io: std.Io, dir: std.Io.Dir, account_ids: []const u64, userna
     try dir.writeFile(io, .{ .sub_path = passwd_path, .data = passwd[0 .. 8 + usernames.len * (32 + 64 + 257)] });
 }
 
+const testing = @import("testing.zig");
+
 test "players are listed with their UID, username and save" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -210,6 +286,116 @@ test "a player is described in one line" {
     const new = try describe(allocator, .{ .uid = 667, .username = null, .save = null });
     defer allocator.free(new);
     try std.testing.expectEqualStrings("UID 667  (name unknown)  no save yet", new);
+}
+
+test "the newest backup is current only while it holds the same files with the same bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "data");
+    var data = try tmp.dir.openDir(io, "data", .{});
+    defer data.close(io);
+    var backups = try tmp.dir.createDirPathOpen(io, "backups", .{ .open_options = .{ .iterate = true } });
+    defer backups.close(io);
+    const save = "Persistent/LocalStorage/USD_666.bin";
+    try writeSample(io, data, &.{1}, &.{"tester"});
+    try data.writeFile(io, .{ .sub_path = save, .data = "saved" });
+
+    try std.testing.expectEqual(@as(?[]const u8, null), try currentBackup(allocator, io, data, backups));
+    const first = (try backupPersistent(allocator, io, data, backups, "2026-10-01_12-00-00")).?;
+    try std.testing.expectEqualStrings(first, (try currentBackup(allocator, io, data, backups)).?);
+
+    // As long, but not the same.
+    try data.writeFile(io, .{ .sub_path = save, .data = "saveD" });
+    try std.testing.expectEqual(@as(?[]const u8, null), try currentBackup(allocator, io, data, backups));
+    const second = (try backupPersistent(allocator, io, data, backups, "2026-10-02_12-00-00")).?;
+    try std.testing.expectEqualStrings(second, (try currentBackup(allocator, io, data, backups)).?);
+    // Only the newest counts: an older one is the first to be tidied away.
+    try data.writeFile(io, .{ .sub_path = save, .data = "saved" });
+    try std.testing.expectEqual(@as(?[]const u8, null), try currentBackup(allocator, io, data, backups));
+
+    // A player more, and a player fewer.
+    try data.writeFile(io, .{ .sub_path = save, .data = "saveD" });
+    try data.writeFile(io, .{ .sub_path = "Persistent/LocalStorage/USD_667.bin", .data = "friend" });
+    try std.testing.expectEqual(@as(?[]const u8, null), try currentBackup(allocator, io, data, backups));
+    try data.deleteFile(io, "Persistent/LocalStorage/USD_667.bin");
+    try std.testing.expectEqualStrings(second, (try currentBackup(allocator, io, data, backups)).?);
+    try data.deleteFile(io, save);
+    try std.testing.expectEqual(@as(?[]const u8, null), try currentBackup(allocator, io, data, backups));
+}
+
+test "when there are too many backups, copies go before older saves nothing else holds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Twelve days: the saves changed on days 2, 3, 9, 11 and 12, so days 3 to 7 and day 9 are copies of the day after.
+    const saves = [_][]const u8{ "a", "b", "c", "c", "c", "c", "c", "c", "d", "d", "e", "f" };
+    const name = struct {
+        fn of(a: std.mem.Allocator, day: usize) ![]const u8 {
+            return std.fmt.allocPrint(a, "Persistent-2026-10-{d:0>2}_12-00-00", .{day});
+        }
+    }.of;
+    for (saves, 1..) |save, day| {
+        const folder = try std.fmt.allocPrint(allocator, "{s}/LocalStorage", .{try name(allocator, day)});
+        try tmp.dir.createDirPath(io, folder);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/USD_666.bin", .{folder}), .data = save });
+    }
+    try std.testing.expectEqual(@as(usize, 2), try pruneBackups(allocator, io, tmp.dir, 10));
+    for (1..13) |day| {
+        const there = if (tmp.dir.statFile(io, try name(allocator, day), .{})) |_| true else |_| false;
+        try std.testing.expectEqual(day != 3 and day != 4, there);
+    }
+    // Four copies are left; past those, the oldest go.
+    try std.testing.expectEqual(@as(usize, 5), try pruneBackups(allocator, io, tmp.dir, 5));
+    for (1..13) |day| {
+        const there = if (tmp.dir.statFile(io, try name(allocator, day), .{})) |_| true else |_| false;
+        try std.testing.expectEqual(day == 2 or day == 8 or day >= 10, there);
+    }
+}
+
+test "a backup that can't be read isn't taken for a copy" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // The last two hold the same save, but another program has the newest one's file to itself.
+    for ([_][]const u8{ "a", "b", "b" }, 1..) |save, day| {
+        const folder = try std.fmt.allocPrint(allocator, "Persistent-2026-10-{d:0>2}_12-00-00", .{day});
+        try tmp.dir.createDirPath(io, folder);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/USD_666.bin", .{folder}), .data = save });
+    }
+    const held = try testing.holdOpen(allocator, try tmp.dir.realPathFileAlloc(io, "Persistent-2026-10-03_12-00-00/USD_666.bin", allocator));
+    defer testing.release(held);
+    try std.testing.expectEqual(@as(usize, 1), try pruneBackups(allocator, io, tmp.dir, 2));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "Persistent-2026-10-01_12-00-00", .{}));
+    _ = try tmp.dir.statFile(io, "Persistent-2026-10-02_12-00-00", .{});
+}
+
+test "a backup folder the player named isn't counted or removed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const theirs = [_][]const u8{ "Persistent-2026-10-01_12-00-00 good", "Persistent-2026-10-01", "Persistent-2026-10-01_12-00-0x", "Persistent-mine", "Persistent-" };
+    for (theirs) |name| try tmp.dir.createDirPath(io, name);
+    for (2..5) |day| {
+        const folder = try std.fmt.allocPrint(allocator, "Persistent-2026-10-{d:0>2}_12-00-00", .{day});
+        try tmp.dir.createDirPath(io, folder);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/USD_666.bin", .{folder}), .data = folder });
+    }
+    try std.testing.expectEqual(@as(usize, 1), try pruneBackups(allocator, io, tmp.dir, 2));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "Persistent-2026-10-02_12-00-00", .{}));
+    for (theirs) |name| _ = try tmp.dir.statFile(io, name, .{});
 }
 
 test "only the newest save backups are kept" {

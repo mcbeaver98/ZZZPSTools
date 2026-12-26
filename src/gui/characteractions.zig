@@ -95,8 +95,8 @@ fn appliedOf(args: std.json.Value) !Applied {
     return .{ .uid = uid, .id = id, .form = try objectOf(args.object.get("form") orelse return error.NotUnderstood) };
 }
 
-/// The unlock's and the Potential fix's context, from the change's.
-fn unlockContext(ctx: changes.Context) unlock.Context {
+/// The unlock's, the Potential fix's and Loadout's save edit's context, from the change's.
+pub fn unlockContext(ctx: changes.Context) unlock.Context {
     return .{ .allocator = ctx.allocator, .io = ctx.io, .layout = ctx.layout, .events = ctx.events, .now = ctx.now, .selection = ctx.selection };
 }
 
@@ -377,7 +377,7 @@ pub const Bench = struct {
         return (try self.page.nextEvent("error")).object.get("text").?.string;
     }
 
-    fn backups(self: *Bench) !usize {
+    pub fn backups(self: *Bench) !usize {
         var dir = self.world.tmp.dir.openDir(testing.io, "ZZZPSTools/backups", .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return 0,
             else => return err,
@@ -400,7 +400,7 @@ pub const Bench = struct {
         try testing.expectEqual(note, said != .null);
     }
 
-    fn save(self: *Bench, uid: u32) !savefile.Save {
+    pub fn save(self: *Bench, uid: u32) !savefile.Save {
         return savefile.parse(self.arena.allocator(), try unlock.saveOf(self.world, uid));
     }
 };

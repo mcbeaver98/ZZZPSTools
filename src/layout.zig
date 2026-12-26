@@ -44,6 +44,11 @@ pub const Layout = struct {
         return self.path(allocator, &.{ "toolchain", name, "zig.exe" });
     }
 
+    /// The folder of Node.js `version`, such as `v26.15.1`.
+    pub fn nodeFolder(self: Layout, allocator: std.mem.Allocator, version: []const u8) ![]u8 {
+        return self.path(allocator, &.{ "toolchain", "node", version });
+    }
+
     /// Zig's shared build cache, kept inside the ZZZPSTools folder.
     pub fn zigCache(self: Layout, allocator: std.mem.Allocator) ![]u8 {
         return self.path(allocator, &.{ "toolchain", "zig-cache" });

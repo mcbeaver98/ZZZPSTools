@@ -342,3 +342,37 @@ test "Ctrl+C stops the copy between files" {
     try std.testing.expectEqual(@as(usize, 1), (try liveaudio.filesUnder(a, io, p.store)).len);
     try std.testing.expect(try copyNeeded(a, io, live, p) > 0);
 }
+
+test "the copy is brought up to date over files the game made read-only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpPath(a, &tmp);
+    const live = try std.fs.path.join(a, &.{ root, "Live" });
+    try pretendLiveGame(a, io, live);
+    const p = try liveaudio.paths(a, try std.fs.path.join(a, &.{ root, "game" }), "ZenlessZoneZeroBeta.exe");
+    var recorder: Recorder = .init(a, &.{});
+    try mirror(a, io, recorder.events(), live, p);
+    // What a voices import leaves: links into the beta, which the game's file check marks read-only.
+    const sfx = "Windows\\Full\\SoundBank_SFX_0.pck";
+    const english = "Windows\\Full\\En\\SoundBank_En_0.pck";
+    for ([_][2][]const u8{ .{ p.live_sa, sfx }, .{ p.live_pers, english } }) |file| {
+        const from = try std.fs.path.join(a, &.{ file[0], file[1] });
+        const to = try std.fs.path.join(a, &.{ p.persistent, file[1] });
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(to).?);
+        try win.hardLink(a, from, to);
+        try win.setReadOnly(a, to, true);
+    }
+    // The live game was updated: one file changed, one gone.
+    try writeAt(a, io, live, "ZenlessZoneZero_Data\\StreamingAssets\\Audio\\" ++ sfx, "newer live sfx");
+    try std.Io.Dir.cwd().deleteFile(io, try std.fs.path.join(a, &.{ live, "ZenlessZoneZero_Data\\Persistent\\Audio", english }));
+    try mirror(a, io, recorder.events(), live, p);
+    try std.testing.expectEqualStrings("newer live sfx", try readAt(a, io, p.live_sa, sfx));
+    try std.testing.expect(!isFile(io, try std.fs.path.join(a, &.{ p.live_pers, english })));
+    // The beta's own names keep what they had.
+    try std.testing.expectEqualStrings("live sfx", try readAt(a, io, p.persistent, sfx));
+    try std.testing.expectEqualStrings("live english", try readAt(a, io, p.persistent, english));
+}

@@ -27,7 +27,8 @@ const characterscreen = @import("characterscreen.zig");
 const characteractions = @import("characteractions.zig");
 const wenginescreen = @import("wenginescreen.zig");
 const discscreen = @import("discscreen.zig");
-const discsetscreen = @import("discsetscreen.zig");
+const loadoutactions = @import("loadoutactions.zig");
+const loadoutscreen = @import("loadoutscreen.zig");
 const rotationsscreen = @import("rotationsscreen.zig");
 const App = app_mod.App;
 
@@ -62,6 +63,7 @@ pub const table = [_]Command{
     settingsTask("logger.file", settingsscreen.logger_file_title, &settingsscreen.loggerFile),
     settingsTask("liveaudio.delete", settingsscreen.delete_live_copy_title, &settingsscreen.deleteLiveCopy),
     settingsTask("voices.import", settingsscreen.voices_import_title, &settingsscreen.voicesImport),
+    settingsTask("voices.delete", settingsscreen.voices_delete_title, &settingsscreen.voicesDelete),
     .{ .name = "setup.facts", .does = .{ .look = &setupscreen.facts } },
     .{ .name = "setup", .does = .{ .task = .{ .name = "setup", .label = "Setup", .title = setupscreen.setup_title, .screen = "setup", .run = &setupscreen.setupTask, .ends = setup_ends } } },
     .{ .name = "verify", .does = .{ .task = .{ .name = "verify", .label = "Verify", .title = setupscreen.verify_title, .screen = "setup", .run = &setupscreen.verifyTask, .ends = verify_ends } } },
@@ -103,9 +105,10 @@ pub const table = [_]Command{
     .{ .name = "drivedisc.view", .does = .{ .look = &discscreen.view } },
     .{ .name = "drivedisc.form", .does = .{ .look = &discscreen.form } },
     .{ .name = "drivedisc.add", .does = .{ .now = &drivediscAdd } },
-    .{ .name = "discset.view", .does = .{ .look = &discsetscreen.view } },
-    .{ .name = "discset.form", .does = .{ .look = &discsetscreen.form } },
-    .{ .name = "discset.create", .does = .{ .now = &discsetCreate } },
+    .{ .name = "loadout.view", .does = .{ .look = &loadoutscreen.view } },
+    .{ .name = "loadout.form", .does = .{ .look = &loadoutscreen.form } },
+    .{ .name = "loadout.create", .does = .{ .now = &loadoutCreate } },
+    .{ .name = "loadout.puton", .does = .{ .now = &loadoutPutOn } },
     .{ .name = "rotations.view", .does = .{ .look = &rotationsscreen.view } },
     .{ .name = "rotations.use", .does = .{ .now = &rotationsUse } },
     .{ .name = "rotations.typed", .does = .{ .now = &rotationsTyped } },
@@ -624,10 +627,17 @@ fn drivediscAdd(app: *App, scratch: std.mem.Allocator, args: std.json.Value) ![]
     return "null";
 }
 
-/// Discset's Create and Create all six: {"uid": the box's text, "which": a disc's number, or 0 for all
-/// six, "form": as `discset.form` answered it} on the Change lane. Refused as Apply is.
-fn discsetCreate(app: *App, scratch: std.mem.Allocator, args: std.json.Value) ![]const u8 {
-    try app.startChange(discsetscreen.create_change, try discsetscreen.createArgs(scratch, args));
+/// Loadout's Create and Create all six: {"uid": the box's text, "which": a disc's number, or 0 for all
+/// six, "form": as `loadout.form` answered it} on the Change lane. Refused as Apply is.
+fn loadoutCreate(app: *App, scratch: std.mem.Allocator, args: std.json.Value) ![]const u8 {
+    try app.startChange(loadoutactions.create_change, try loadoutactions.createArgs(scratch, args));
+    return "null";
+}
+
+/// Loadout's Put on: {"uid": the box's text, "form": as `loadout.form` answered it} on the Change lane.
+/// Refused as Apply is.
+fn loadoutPutOn(app: *App, scratch: std.mem.Allocator, args: std.json.Value) ![]const u8 {
+    try app.startChange(loadoutactions.put_change, try loadoutactions.putArgs(scratch, args));
     return "null";
 }
 
@@ -833,34 +843,42 @@ test "Drive disc's rows" {
     f.app.shared.changes.join();
 }
 
-test "Discset's rows" {
-    try std.testing.expect(find("discset.view").?.does == .look);
-    try std.testing.expect(find("discset.form").?.does == .look);
-    try std.testing.expect(find("discset.create").?.does == .now);
+test "Loadout's rows" {
+    for ([_][]const u8{ "loadout.view", "loadout.form" }) |name| try std.testing.expect(find(name).?.does == .look);
+    for ([_][]const u8{ "loadout.create", "loadout.puton" }) |name| try std.testing.expect(find(name).?.does == .now);
+    // It took Discset's place.
+    for (table) |command| try std.testing.expect(!std.mem.startsWith(u8, command.name, "discset."));
 
     var f: app_mod.Fixture = undefined;
     try f.init();
     defer f.deinit();
     try setUp(&f);
 
-    // The form starts with null, which gives the blank one with no set chosen, and goes on from there.
-    const blank = try f.ok("discset.form", "{\"form\":null}");
-    try std.testing.expectStringStartsWith(blank, "{\"form\":{\"four\":null,\"two\":null,\"level\":15,\"discs\":[{\"main\":{\"pick\":\"\",\"id\":\"\",\"value\":\"\"},\"subs\":[");
-    const waits = "\"all\":{\"button\":\"Create all six\",\"why\":\"Choose both sets and the main stats for discs 4 to 6 first.\"}";
+    // The form starts with null, which gives a new set for nobody, and goes on from there.
+    const blank = try f.ok("loadout.form", "{\"uid\":\"\",\"form\":null,\"acts\":[]}");
+    try std.testing.expectStringStartsWith(blank, "{\"form\":{\"who\":null,\"engine\":null,\"four\":null,\"two\":null,\"own\":[null,null,null,null,null,null],\"level\":15,\"discs\":[{\"main\":{\"pick\":\"\",\"id\":\"\",\"value\":\"\"},\"subs\":[{\"pick\":\"21103\",\"id\":\"\",\"value\":\"\",\"rolls\":2},");
+    const waits = "\"all\":{\"label\":\"Create all six\",\"why\":\"Choose both sets and the main stats for discs 4 to 6 first.\"}";
     try std.testing.expect(std.mem.indexOf(u8, blank, waits) != null);
-    const ready = try f.ok("discset.form", "{\"form\":{\"four\":328,\"two\":343,\"discs\":[{},{},{},{\"main\":{\"pick\":\"20103\"}},{\"main\":{\"pick\":\"12102\"}},{\"main\":{\"pick\":\"13102\"}}]}}");
-    try std.testing.expect(std.mem.indexOf(u8, ready, "\"all\":{\"button\":\"Create all six\",\"why\":null}") != null);
+    const ready = try f.ok("loadout.form", "{\"uid\":\"\",\"form\":{\"four\":328,\"two\":317,\"discs\":[{},{},{},{\"main\":{\"pick\":\"20103\"}},{\"main\":{\"pick\":\"12102\"}},{\"main\":{\"pick\":\"13102\"}}]},\"acts\":[{\"do\":\"more\",\"key\":21103}]}");
+    try std.testing.expect(std.mem.indexOf(u8, ready, "\"all\":{\"label\":\"Create all six\",\"why\":null}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ready, "{\"pick\":\"21103\",\"id\":\"\",\"value\":\"\",\"rolls\":1}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try f.ok("loadout.view", "{\"uid\":\"\",\"who\":null,\"all\":false}"), "\"no_uid\":\"Type the player's UID first.\"") != null);
 
-    // All six (0) and one disc, each with the form the page has.
-    try f.refused("discset.create", "{\"uid\":\"\",\"which\":0,\"form\":{\"four\":328,\"two\":343}}", "Type the player's UID first.");
-    try f.refused("discset.create", "{\"uid\":\"abc\",\"which\":1,\"form\":{\"four\":328}}", "Type the player's UID first.");
+    // All six (0), one disc, and all of it on a character, each with the form the page has.
+    const form = "\"form\":{\"who\":1041,\"four\":328,\"two\":317}}";
+    try f.refused("loadout.create", "{\"uid\":\"\",\"which\":0," ++ form, "Type the player's UID first.");
+    try f.refused("loadout.create", "{\"uid\":\"abc\",\"which\":1," ++ form, "Type the player's UID first.");
+    try f.refused("loadout.puton", "{\"uid\":\"\"," ++ form, "Type the player's UID first.");
     // A value the form doesn't offer is refused before the UID is looked at.
-    try f.refused("discset.create", "{\"uid\":\"\",\"which\":7,\"form\":{\"four\":328,\"two\":343}}", not_understood);
-    try f.refused("discset.create", "{\"uid\":\"\",\"which\":1,\"form\":{\"four\":328,\"level\":16}}", not_understood);
+    try f.refused("loadout.create", "{\"uid\":\"\",\"which\":7," ++ form, not_understood);
+    try f.refused("loadout.create", "{\"uid\":\"\",\"which\":1,\"form\":{\"four\":328,\"level\":16}}", not_understood);
+    try f.refused("loadout.puton", "{\"uid\":\"\",\"form\":{\"four\":328,\"level\":16}}", not_understood);
+    try f.refused("loadout.puton", "{\"uid\":\"666\",\"which\":0," ++ form, not_understood);
 
     held = .{};
-    try f.app.startChange(.{ .label = "Discset", .screen = "discset", .run = heldChange }, "");
-    try f.refused("discset.create", "{\"uid\":\"666\",\"which\":1,\"form\":{\"four\":328}}", "A change is still being sent. Wait a moment.");
+    try f.app.startChange(.{ .label = "Loadout", .screen = "loadout", .run = heldChange }, "");
+    try f.refused("loadout.create", "{\"uid\":\"666\",\"which\":1," ++ form, "A change is still being sent. Wait a moment.");
+    try f.refused("loadout.puton", "{\"uid\":\"666\"," ++ form, "A change is still being sent. Wait a moment.");
     held.letGo(std.testing.io);
     f.app.shared.changes.join();
 }

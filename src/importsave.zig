@@ -7,6 +7,7 @@ const zift = @import("zift");
 const layout_mod = @import("layout.zig");
 const lock = @import("lock.zig");
 const players = @import("players.zig");
+const savefile = @import("savefile.zig");
 const servers = @import("servers.zig");
 const livesetup = @import("livesetup.zig");
 const setup = @import("setup.zig");
@@ -24,14 +25,14 @@ pub fn run(ctx: setup.Context, file: ?[]const u8) !void {
     const io = ctx.io;
     var root = try std.Io.Dir.cwd().openDir(io, ctx.layout.root, .{});
     defer root.close(io);
-    const current = try state_mod.load(ctx.allocator, io, root);
+    var current = try state_mod.load(ctx.allocator, io, root);
     const active = current.active orelse {
         ctx.events.say(.failure, "ZZZPSTools isn't set up yet. Run `ZZZPSTools setup` first.", .{});
         return error.Reported;
     };
     // While the servers run, the game server would write over the import when the player
     // disconnects. The lock refuses then.
-    try servers.takeLock(setup.lockContext(ctx, current), root, .import_save);
+    try servers.takeLockFor(setup.lockContext(ctx, current), root, &current, .import_save);
     defer lock.release(ctx.allocator, io, root, ctx.program.pid);
     try livesetup.settle(ctx.allocator, io, ctx.events, ctx.system, current);
 
@@ -72,7 +73,7 @@ pub fn run(ctx: setup.Context, file: ?[]const u8) !void {
 /// Refuses what can't be a save: a missing file, a folder, an empty file. Warns about a
 /// file not named like a save. `backups_too`: the window's import also takes ZZZPSTools' own
 /// backups (how a save is restored), the owner's choice of 2026-11-18; the command line keeps
-/// its warning.
+/// its warning. A file that can't be read as a save is asked about: `error.Aborted` for No.
 fn checkFile(ctx: setup.Context, path: []const u8, backups_too: bool) !void {
     const stat = std.Io.Dir.cwd().statFile(ctx.io, path, .{}) catch |err| {
         ctx.events.say(.failure, "Can't open {s}.", .{path});
@@ -88,8 +89,27 @@ fn checkFile(ctx: setup.Context, path: []const u8, backups_too: bool) !void {
         return error.Reported;
     }
     const name = std.fs.path.basename(path);
-    if (backups_too and looksLikeBackup(name)) return;
-    if (!looksLikeSave(name)) ctx.events.say(.warning, "{s} isn't named like a save (USD_<number>.bin). Check it's the file you meant.", .{name});
+    if (!looksLikeSave(name) and !(backups_too and looksLikeBackup(name)))
+        ctx.events.say(.warning, "{s} isn't named like a save (USD_<number>.bin). Check it's the file you meant.", .{name});
+    if (try readsAsSave(ctx, path)) return;
+    ctx.events.say(.warning, "{s} can't be read as a save, so the server may not be able to use it.", .{name});
+    if (!try ctx.events.prompter.yesNo("Import it anyway?", false)) return error.Aborted;
+}
+
+/// Whether the file at `path` can be read as a player's save (`savefile.isSave`). One too big to be
+/// one can't.
+fn readsAsSave(ctx: setup.Context, path: []const u8) !bool {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, ctx.allocator, .limited(savefile.max_bytes)) catch |err| switch (err) {
+        error.StreamTooLong => return false,
+        error.OutOfMemory => return err,
+        else => {
+            ctx.events.say(.failure, "Can't open {s}.", .{path});
+            words.report(ctx.events, err);
+            return error.Reported;
+        },
+    };
+    defer ctx.allocator.free(bytes);
+    return savefile.isSave(ctx.allocator, bytes);
 }
 
 /// Whether `name` is named like a save: `USD_<number>.bin`.
@@ -144,8 +164,10 @@ fn pickPlayer(ctx: setup.Context, accounts: []const players.Player) !?players.Pl
 
 const Recorder = @import("events.zig").Recorder;
 const items_mod = @import("items.zig");
-const savefile = @import("savefile.zig");
 const World = setup.World;
+
+/// The least a save can hold: its first section, and no characters.
+const plain_save = "\x0a\x02\x08\x01";
 
 /// A ZZZPSTools folder with battle-stats installed, and made-up players who have logged in,
 /// each with a save saying whose it is.
@@ -173,12 +195,12 @@ test "a save is imported for the player picked, and the one it replaces is kept"
     const allocator = arena.allocator();
     const world = try withPlayers(allocator, &.{ 1, 2 }, &.{ 666, 667 });
     defer world.deinit();
-    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "USD_700.bin", .data = "imported save" });
+    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "USD_700.bin", .data = plain_save });
 
     var recorder: Recorder = .init(allocator, &.{.{ .choose = 1 }});
     try run(world.context(&recorder), try world.at("USD_700.bin"));
     try std.testing.expect(recorder.finished());
-    try std.testing.expectEqualStrings("imported save", try read(world, "ZZZPSTools/data/Persistent/LocalStorage/USD_667.bin"));
+    try std.testing.expectEqualStrings(plain_save, try read(world, "ZZZPSTools/data/Persistent/LocalStorage/USD_667.bin"));
     try std.testing.expectEqualStrings("old save of 667", try read(world, "ZZZPSTools/backups/USD_667-2026-09-28_19-15-17.bin"));
     try std.testing.expectEqualStrings("old save of 666", try read(world, "ZZZPSTools/data/Persistent/LocalStorage/USD_666.bin"));
     try std.testing.expect(recorder.saw("success: Imported USD_700.bin as UID 667's save. The save it replaced is in backups\\USD_667-2026-09-28_19-15-17.bin."));
@@ -192,14 +214,14 @@ test "with no file named, the save file is asked for once there's a player to im
     const allocator = arena.allocator();
     const world = try withPlayers(allocator, &.{1}, &.{666});
     defer world.deinit();
-    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "USD_700.bin", .data = "imported save" });
+    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "USD_700.bin", .data = plain_save });
 
     var recorder: Recorder = .init(allocator, &.{ .{ .text = try world.at("USD_700.bin") }, .{ .yes_no = true } });
     try run(world.context(&recorder), null);
     try std.testing.expect(recorder.finished());
     try std.testing.expect(recorder.asked("Save file (USD_<number>.bin)"));
     try std.testing.expect(recorder.asked("  = file .bin"));
-    try std.testing.expectEqualStrings("imported save", try read(world, "ZZZPSTools/data/Persistent/LocalStorage/USD_666.bin"));
+    try std.testing.expectEqualStrings(plain_save, try read(world, "ZZZPSTools/data/Persistent/LocalStorage/USD_666.bin"));
     try std.testing.expectEqualStrings("old save of 666", try read(world, "ZZZPSTools/backups/USD_666-2026-09-28_19-15-17.bin"));
     try std.testing.expect(recorder.hinted("changing"));
 }
@@ -240,7 +262,7 @@ test "the save isn't touched when its backup can't be made" {
     const io = std.testing.io;
     const world = try withPlayers(allocator, &.{1}, &.{666});
     defer world.deinit();
-    try world.tmp.dir.writeFile(io, .{ .sub_path = "USD_700.bin", .data = "imported save" });
+    try world.tmp.dir.writeFile(io, .{ .sub_path = "USD_700.bin", .data = plain_save });
     // A file where the backups folder should be.
     try world.tmp.dir.writeFile(io, .{ .sub_path = "ZZZPSTools/backups", .data = "in the way" });
 
@@ -256,7 +278,7 @@ test "the only player is confirmed first, and answering no changes nothing" {
     const allocator = arena.allocator();
     const world = try withPlayers(allocator, &.{1}, &.{666});
     defer world.deinit();
-    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "my save.dat", .data = "imported save" });
+    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "my save.dat", .data = plain_save });
     const file = try std.fmt.allocPrint(allocator, "\"{s}\"", .{try world.at("my save.dat")});
 
     var declined: Recorder = .init(allocator, &.{.{ .yes_no = false }});
@@ -267,7 +289,7 @@ test "the only player is confirmed first, and answering no changes nothing" {
 
     var confirmed: Recorder = .init(allocator, &.{.{ .yes_no = true }});
     try run(world.context(&confirmed), file);
-    try std.testing.expectEqualStrings("imported save", try read(world, "ZZZPSTools/data/Persistent/LocalStorage/USD_666.bin"));
+    try std.testing.expectEqualStrings(plain_save, try read(world, "ZZZPSTools/data/Persistent/LocalStorage/USD_666.bin"));
 }
 
 test "import-save refuses what can't work: servers running, no save yet, nothing to import" {
@@ -278,7 +300,7 @@ test "import-save refuses what can't work: servers running, no save yet, nothing
     // UID 667 has logged in but has never been saved.
     const world = try withPlayers(allocator, &.{ 1, 2 }, &.{666});
     defer world.deinit();
-    try world.tmp.dir.writeFile(io, .{ .sub_path = "USD_700.bin", .data = "imported save" });
+    try world.tmp.dir.writeFile(io, .{ .sub_path = "USD_700.bin", .data = plain_save });
     try world.tmp.dir.writeFile(io, .{ .sub_path = "USD_701.bin", .data = "" });
     const save = try world.at("USD_700.bin");
 
@@ -318,7 +340,7 @@ test "nobody to import for until someone has logged in" {
     const world = try World.init(allocator);
     defer world.deinit();
     _ = try world.installed();
-    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "USD_700.bin", .data = "imported save" });
+    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "USD_700.bin", .data = plain_save });
     var recorder: Recorder = .init(allocator, &.{});
     try std.testing.expectError(error.Reported, run(world.context(&recorder), try world.at("USD_700.bin")));
     try std.testing.expect(recorder.saw("Nobody has logged in to this server yet, so there's no player to import the save for."));
@@ -343,13 +365,13 @@ test "a backup picked in the window imports without the naming warning, a named 
     const world = try withPlayers(allocator, &.{1}, &.{666});
     defer world.deinit();
     const name = "USD_666-2026-11-14_21-14-03.bin";
-    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "restored save" });
+    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = plain_save });
 
     var asked: Recorder = .init(allocator, &.{ .{ .text = try world.at(name) }, .{ .yes_no = true } });
     try run(world.context(&asked), null);
     try std.testing.expect(asked.finished());
     try std.testing.expect(!asked.saw("isn't named like a save"));
-    try std.testing.expectEqualStrings("restored save", try read(world, "ZZZPSTools/data/Persistent/LocalStorage/USD_666.bin"));
+    try std.testing.expectEqualStrings(plain_save, try read(world, "ZZZPSTools/data/Persistent/LocalStorage/USD_666.bin"));
 
     var named: Recorder = .init(allocator, &.{.{ .yes_no = true }});
     try run(world.context(&named), try world.at(name));
@@ -365,7 +387,7 @@ test "import-save refuses a script session when live audio isn't set up" {
     defer world.deinit();
     const game_path = (try world.state()).game.?.folder;
     const p = try @import("testing.zig").leaveLiveAudioIn(allocator, io, game_path);
-    try world.tmp.dir.writeFile(io, .{ .sub_path = "USD_700.bin", .data = "imported save" });
+    try world.tmp.dir.writeFile(io, .{ .sub_path = "USD_700.bin", .data = plain_save });
 
     var recorder: Recorder = .init(allocator, &.{.{ .choose = 1 }});
     try std.testing.expectError(error.Reported, run(world.context(&recorder), try world.at("USD_700.bin")));
@@ -419,14 +441,29 @@ test "an imported save missing nobody asks nothing more" {
 }
 
 // Review Focus 2.
-test "a file that can't be read as a save is still imported, with a warning" {
+test "a file that isn't a save is asked about first, and No changes nothing" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const world = try withTables(allocator, &.{1}, &.{666});
     defer world.deinit();
     try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "USD_700.bin", .data = "imported save" });
-    var recorder: Recorder = .init(allocator, &.{.{ .yes_no = true }});
+
+    var declined: Recorder = .init(allocator, &.{.{ .yes_no = false }});
+    try std.testing.expectError(error.Aborted, run(world.context(&declined), try world.at("USD_700.bin")));
+    try std.testing.expect(declined.saw("warning: USD_700.bin can't be read as a save, so the server may not be able to use it."));
+    try std.testing.expect(declined.asked("Import it anyway? [no]"));
+    try std.testing.expect(!declined.hinted("changing"));
+    try std.testing.expect(!world.exists("ZZZPSTools/backups"));
+    try std.testing.expectEqualStrings("old save of 666", try read(world, "ZZZPSTools/data/Persistent/LocalStorage/USD_666.bin"));
+
+    // The window asks for the file, then the same.
+    var picked: Recorder = .init(allocator, &.{ .{ .text = try world.at("USD_700.bin") }, .{ .yes_no = false } });
+    try std.testing.expectError(error.Aborted, run(world.context(&picked), null));
+    try std.testing.expect(picked.asked("Import it anyway? [no]"));
+
+    // Yes still imports it, and it's said that it can't be read.
+    var recorder: Recorder = .init(allocator, &.{ .{ .yes_no = true }, .{ .yes_no = true } });
     try run(world.context(&recorder), try world.at("USD_700.bin"));
     try std.testing.expect(recorder.finished());
     try std.testing.expect(recorder.saw("success: Imported USD_700.bin as UID 666's save."));

@@ -45,6 +45,9 @@ const setup_help = if (catalog.offered.len > 1)
 else
     "  setup    Install the server and patch, or switch version";
 
+/// What `run` says about an option it doesn't know.
+const run_refusal = "`run` only takes --console or --no-console, --logs or --no-logs, --summary or --no-summary, and --logger or --no-logger.";
+
 const usage =
     \\ZZZPSTools {s}: installs and runs a Zenless Zone Zero private server.
     \\
@@ -70,8 +73,8 @@ const usage =
     \\  status   Show what's installed, available updates, the game and its players
     \\  live-audio [on|off]
     \\           Play the beta with the live game's voices and sounds, or stop
-    \\  voices [yes]
-    \\           Kaysanrooms only: put the live game's voices into the beta
+    \\  voices [yes|delete]
+    \\           Kaysanrooms only: put the live game's voices into the beta, or delete held ones
     \\  gui      Open the ZZZPSTools window
     \\  help     Show this text
     \\
@@ -81,6 +84,9 @@ const usage =
     \\On battle-stats, run shows a summary after each battle. Press b while run is
     \\active, or add --summary or --no-summary, to turn the summaries on or off.
     \\Your choice is remembered.
+    \\
+    \\If you have your own combat logger (battle-stats only), run --logger turns it on
+    \\and run --no-logger turns it off.
     \\
 ;
 
@@ -328,7 +334,7 @@ pub fn main(init: std.process.Init) !u8 {
             .events = events,
             .program = program,
             .flags = run.parseFlags(invocation.options) orelse {
-                events.say(.failure, "`run` only takes --console or --no-console, --logs or --no-logs, and --summary or --no-summary.", .{});
+                events.say(.failure, run_refusal, .{});
                 return 1;
             },
         }),
@@ -345,6 +351,15 @@ pub fn main(init: std.process.Init) !u8 {
     };
     ending = try endLine(arena, command, null);
     return 0;
+}
+
+test "run's help, and what it says about an option it doesn't know, name every option it takes" {
+    for ([_][:0]const u8{ "--console", "--no-console", "--logs", "--no-logs", "--summary", "--no-summary", "--logger", "--no-logger" }) |option| {
+        try std.testing.expect(run.parseFlags(&.{option}) != null);
+        try std.testing.expect(std.mem.indexOf(u8, usage, option) != null);
+        try std.testing.expect(std.mem.indexOf(u8, run_refusal, option) != null);
+    }
+    try std.testing.expect(run.parseFlags(&.{"--fast"}) == null);
 }
 
 test "setup's help offers switching source only while Setup offers more than one server" {
@@ -431,14 +446,15 @@ test "gui is a command, and the usage says so" {
     try std.testing.expectEqual(Command.gui, parseCommand(&.{ "ZZZPSTools.exe", "gui" }).?.command);
     try std.testing.expectEqual(@as(usize, 0), parseCommand(&.{ "ZZZPSTools.exe", "gui" }).?.options.len);
     try std.testing.expect(parseCommand(&.{ "ZZZPSTools.exe", "gui", "now" }) == null);
-    try std.testing.expect(std.mem.indexOf(u8, usage, "  voices [yes]\n           Kaysanrooms only: put the live game's voices into the beta\n  gui      Open the ZZZPSTools window\n  help     Show this text\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "  voices [yes|delete]\n           Kaysanrooms only: put the live game's voices into the beta, or delete held ones\n  gui      Open the ZZZPSTools window\n  help     Show this text\n") != null);
 }
 
-test "voices takes yes or nothing, and the usage says so" {
+test "voices takes yes, delete or nothing, and the usage says so" {
     const asks = parseCommand(&.{ "ZZZPSTools.exe", "voices" }).?;
     try std.testing.expectEqual(Command.voices, asks.command);
     try std.testing.expectEqual(@as(usize, 0), asks.options.len);
     try std.testing.expectEqualStrings("yes", parseCommand(&.{ "ZZZPSTools.exe", "voices", "yes" }).?.options[0]);
+    try std.testing.expectEqualStrings("delete", parseCommand(&.{ "ZZZPSTools.exe", "voices", "delete" }).?.options[0]);
     try std.testing.expect(parseCommand(&.{ "ZZZPSTools.exe", "voices", "yes", "no" }) == null);
     try std.testing.expectEqual(log_mod.Mode.fresh_at_lock, logMode(.voices));
 }
@@ -454,6 +470,7 @@ test {
     _ = @import("zon.zig");
     _ = @import("catalog.zig");
     _ = @import("state.zig");
+    _ = @import("swap.zig");
     _ = @import("layout.zig");
     _ = @import("net.zig");
     _ = @import("mirror.zig");
@@ -464,6 +481,7 @@ test {
     _ = @import("prebuilt.zig");
     _ = @import("clientpin.zig");
     _ = @import("toolchain.zig");
+    _ = @import("node.zig");
     _ = @import("builder.zig");
     _ = @import("game.zig");
     _ = @import("players.zig");
@@ -494,6 +512,7 @@ test {
     _ = @import("nanoka.zig");
     _ = @import("gamecheck.zig");
     _ = @import("gachabase.zig");
+    _ = @import("endgame.zig");
     _ = @import("picture.zig");
     _ = @import("rotations.zig");
     _ = @import("protobuf.zig");
@@ -502,6 +521,8 @@ test {
     _ = @import("pick.zig");
     _ = @import("session.zig");
     _ = @import("discstats.zig");
+    _ = @import("sheet.zig");
+    _ = @import("puton.zig");
     _ = @import("discs.zig");
     _ = @import("menus.zig");
     _ = @import("update.zig");
@@ -513,6 +534,7 @@ test {
     _ = @import("older.zig");
     _ = @import("liveaudio.zig");
     _ = @import("voiceimport.zig");
+    _ = @import("heldvoices.zig");
     _ = @import("livecopy.zig");
     _ = @import("livesetup.zig");
     _ = @import("livewatch.zig");
@@ -539,8 +561,11 @@ test {
     _ = @import("gui/characteractions.zig");
     _ = @import("gui/wenginescreen.zig");
     _ = @import("gui/discscreen.zig");
-    _ = @import("gui/discsetscreen.zig");
     _ = @import("gui/discform.zig");
+    _ = @import("gui/rollrules.zig");
+    _ = @import("gui/loadoutform.zig");
+    _ = @import("gui/loadoutscreen.zig");
+    _ = @import("gui/loadoutactions.zig");
     _ = @import("gui/rotationcard.zig");
     _ = @import("gui/rotationsscreen.zig");
     _ = @import("gui/updatescreen.zig");

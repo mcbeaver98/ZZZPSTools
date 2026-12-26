@@ -6,6 +6,7 @@
 const std = @import("std");
 const testing = @import("testing.zig");
 const win = @import("win.zig");
+const swap_mod = @import("swap.zig");
 
 /// Where everything is, for the beta in `game`. The folder names inside `live-audio` are the
 /// LiveAudio script's, so either can undo what the other left.
@@ -341,7 +342,7 @@ fn writeSession(io: std.Io, p: Paths, names: []const []const u8) !void {
     var writer = atomic.file.writer(io, &buffer);
     for (names) |rel| try writer.interface.print("{s}\r\n", .{rel});
     try writer.interface.flush();
-    try atomic.replace(io);
+    try swap_mod.replace(io, &atomic);
 }
 
 /// Swaps the live audio in (live-audio spec 3.4): `session` first, then each live

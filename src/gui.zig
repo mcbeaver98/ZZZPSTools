@@ -451,6 +451,7 @@ fn show(ctx: Context, instance: *Instance) Ending {
     // Once the window has closed: a task still running is stopped and waited for.
     defer shown.app.deinit();
 
+    window.endFirst();
     const dark = shown.app.theme().dark;
     const works: []const window.Rect = window.workAreas(ctx.allocator) catch &.{};
     const placed = placementFor(shown.app.settings.window, works, window.startPlacement());
@@ -622,6 +623,7 @@ const Shown = struct {
             .focused = focused,
             .tick = tick,
             .ending = ending,
+            .ended = ended,
         };
     }
 
@@ -732,13 +734,25 @@ const Shown = struct {
         self.app.tick(scratch.allocator());
     }
 
+    /// How long Windows is held up at most. A few seconds in, it shows what it waits for, and the
+    /// person can go on without waiting.
+    const end_wait_ms = 30_000;
+
     /// Windows is about to sign out or shut down, which doesn't close the window the usual
     /// way: where it is is remembered now, and a running task stops.
-    fn ending(context: *anyopaque) void {
+    fn ending(context: *anyopaque) ?[]const u8 {
+        const self = get(context);
+        if (self.closed) return null;
+        self.rememberPlace();
+        return self.app.ending();
+    }
+
+    /// Windows ends the program right after this, so a run still saving and stopping its servers
+    /// would lose what was played since the last save.
+    fn ended(context: *anyopaque) void {
         const self = get(context);
         if (self.closed) return;
-        self.rememberPlace();
-        self.app.ending();
+        _ = self.app.waitForEnd(end_wait_ms);
     }
 
     /// The outbox's wake, on any thread, sometimes with the worker's lock held: it only

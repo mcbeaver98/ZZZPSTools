@@ -7,6 +7,7 @@ const std = @import("std");
 const net = @import("net.zig");
 const Events = @import("events.zig").Events;
 const gameinfo = @import("gameinfo.zig");
+const swap = @import("swap.zig");
 
 pub const file_name = "names.json";
 pub const url = "https://raw.githubusercontent.com/mcbeaver98/ZZZPSTools/main/data/names.json";
@@ -79,6 +80,24 @@ pub const NewCharacter = struct {
     }
 };
 
+/// A stat that adds to another on the character's page, such as an Armorer's Crit DMG to their Crit Rate.
+pub const Conversion = struct {
+    /// Who has it: everyone of a specialty (the server's `weapon_type`), or one character, whose own
+    /// entries are then the only ones that count for them.
+    weapon_type: ?u32 = null,
+    character: ?u32 = null,
+    /// The first three digits of a stat's ID: 111 HP, 121 ATK, 123 Sheer Force, 131 DEF, 201 Crit Rate,
+    /// 211 Crit DMG.
+    from: u32,
+    to: u32,
+    /// How much of it, in ten-thousandths: one number, or one for each Core Skill level.
+    points: []const u32,
+
+    pub fn at(self: Conversion, core: u32) u32 {
+        return self.points[@min(core -| 1, self.points.len - 1)];
+    }
+};
+
 pub const Names = struct {
     format: u32,
     characters: Map = .{},
@@ -86,7 +105,7 @@ pub const Names = struct {
     disc_sets: Map = .{},
     bangboos: Map = .{},
     stats: []const Stat = &.{},
-    /// The Discset screen's order of roll totals, by stat key; ties in a battle's rolls follow it.
+    /// The ten substats in the Loadout screen's order, by stat key; ties in a battle's rolls follow it.
     roll_order: []const u32 = &.{},
     hollow_entries: []const HollowEntry = &.{},
     zones: Map = .{},
@@ -94,6 +113,8 @@ pub const Names = struct {
     character_codes: Map = .{},
     battle_report: ?BattleReport = null,
     new_character: ?NewCharacter = null,
+    /// `parse` gives every copy some (the built-in copy's when the text has none, or a list that can't be right).
+    conversions: []const Conversion = &.{},
 
     pub fn character(self: Names, id: u32) ?[]const u8 {
         return byId(self.characters, id);
@@ -174,19 +195,24 @@ fn validCode(text: []const u8) bool {
 /// version doesn't know. A text without the character codes or the battle report's fields
 /// (one kept from an earlier download) takes the built-in copy's. So do start values for a new
 /// character that are missing or don't hold exactly seven skill levels, which `newEntry` writes
-/// as they are.
+/// as they are, and stat conversions that are missing or have a list that's neither one number nor
+/// one for each of the seven Core Skill levels.
 pub fn parse(arena: std.mem.Allocator, text: []const u8) !Names {
     var names = try read(arena, text);
     if (names.new_character) |start| if (start.skill_levels.len != 7) {
         names.new_character = null;
     };
-    if (names.bangboos.map.count() == 0 or names.roll_order.len == 0 or names.character_codes.map.count() == 0 or names.battle_report == null or names.new_character == null) {
+    for (names.conversions) |conversion| {
+        if (conversion.points.len != 1 and conversion.points.len != 7) names.conversions = &.{};
+    }
+    if (names.bangboos.map.count() == 0 or names.roll_order.len == 0 or names.character_codes.map.count() == 0 or names.battle_report == null or names.new_character == null or names.conversions.len == 0) {
         const built = try read(arena, built_in);
         if (names.bangboos.map.count() == 0) names.bangboos = built.bangboos;
         if (names.roll_order.len == 0) names.roll_order = built.roll_order;
         if (names.character_codes.map.count() == 0) names.character_codes = built.character_codes;
         if (names.battle_report == null) names.battle_report = built.battle_report;
         if (names.new_character == null) names.new_character = built.new_character;
+        if (names.conversions.len == 0) names.conversions = built.conversions;
     }
     return names;
 }
@@ -261,9 +287,8 @@ fn keep(io: std.Io, root: std.Io.Dir, text: []const u8) !void {
     var atomic = try root.createFileAtomic(io, file_name, .{ .replace = true });
     defer atomic.deinit(io);
     try atomic.file.writeStreamingAll(io, text);
-    try atomic.replace(io);
+    try swap.replace(io, &atomic);
 }
-
 
 const Recorder = @import("events.zig").Recorder;
 
@@ -327,6 +352,7 @@ test "the built-in names carry a unique code for every character" {
     try std.testing.expect(names.report().checked("CNBetaWin3.4.1"));
     try std.testing.expect(names.report().checked("CNBetaWin3.4.2"));
     try std.testing.expect(names.report().checked("CNBetaWin3.4.3"));
+    try std.testing.expect(names.report().checked("CNBetaWin3.5.3"));
     try std.testing.expect(!names.report().checked("CNBetaWin3.4.0"));
 }
 
@@ -413,6 +439,36 @@ test "start values with the wrong number of skill levels are replaced by the bui
     const wrong = try parse(allocator, "{ \"format\": 1, \"new_character\": { \"skill_levels\": [12, 12], \"mindscape\": 6 } }");
     try std.testing.expectEqualSlices(u32, &.{ 12, 12, 12, 12, 12, 7, 12 }, wrong.newCharacter().skill_levels);
     try std.testing.expectEqual(@as(u32, 0), wrong.newCharacter().mindscape);
+}
+
+test "the stat conversions, and an older names.json takes the built-in ones" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const built = (try parse(allocator, built_in)).conversions;
+    try std.testing.expectEqual(@as(usize, 4), built.len);
+    // Rupture: Sheer Force from 30% of ATK and 10% of HP. Armorer: Crit Rate from 35% of Crit DMG.
+    try std.testing.expectEqualDeep(Conversion{ .weapon_type = 6, .from = 121, .to = 123, .points = &.{3000} }, built[0]);
+    try std.testing.expectEqualDeep(Conversion{ .weapon_type = 6, .from = 111, .to = 123, .points = &.{1000} }, built[1]);
+    try std.testing.expectEqualDeep(Conversion{ .weapon_type = 7, .from = 211, .to = 201, .points = &.{3500} }, built[2]);
+    // Ben: ATK from DEF, more with each Core Skill level.
+    try std.testing.expectEqual(@as(?u32, 1121), built[3].character);
+    try std.testing.expectEqual(@as(u32, 4000), built[3].at(1));
+    try std.testing.expectEqual(@as(u32, 5200), built[3].at(3));
+    try std.testing.expectEqual(@as(u32, 8000), built[3].at(7));
+    // The same at every level, and never past the list.
+    try std.testing.expectEqual(@as(u32, 3500), built[2].at(1));
+    try std.testing.expectEqual(@as(u32, 3500), built[2].at(7));
+    try std.testing.expectEqual(@as(u32, 4000), built[3].at(0));
+    try std.testing.expectEqual(@as(u32, 8000), built[3].at(9));
+
+    try std.testing.expectEqual(@as(usize, 4), (try parse(allocator, "{ \"format\": 1 }")).conversions.len);
+    const own = try parse(allocator, "{ \"format\": 1, \"conversions\": [ { \"character\": 1901, \"from\": 131, \"to\": 121, \"points\": [500] } ] }");
+    try std.testing.expectEqual(@as(usize, 1), own.conversions.len);
+    try std.testing.expectEqual(@as(u32, 500), own.conversions[0].at(4));
+    // A list that's neither one number nor one for each level can't be right.
+    const wrong = try parse(allocator, "{ \"format\": 1, \"conversions\": [ { \"character\": 1901, \"from\": 131, \"to\": 121, \"points\": [500, 600, 700] } ] }");
+    try std.testing.expectEqual(@as(usize, 4), wrong.conversions.len);
 }
 
 test "downloaded names are used and kept; without them, the kept copy or the built-in one" {
@@ -552,7 +608,7 @@ test "the check's final names are laid over names.json, in the command line too"
     try std.testing.expect(plain.character(9991) == null);
 }
 
-test "the roll order is the Discset screen's" {
+test "the roll order is the Loadout screen's" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const want = [_]u32{ 21103, 20103, 12102, 31203, 11102, 13102, 12103, 11103, 13103, 23203 };

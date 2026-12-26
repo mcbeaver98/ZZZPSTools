@@ -145,7 +145,7 @@
         ' data-act="update.details" data-arg="' + esc(JSON.stringify(c.id)) + '">' + (open ? "Hide details" : "Show details") + "</button>";
     }
     return '<div class="row commit" data-key="commit-' + esc(c.id) + '"><div class="row-text">' + esc(c.title) +
-      '<div class="note">' + note + "</div>" + (open ? '<div class="details">' + esc(c.details) + "</div>" : "") + "</div>" +
+      '<div class="note copy">' + note + "</div>" + (open ? '<div class="details">' + esc(c.details) + "</div>" : "") + "</div>" +
       (controls ? '<div class="row-controls">' + controls + "</div>" : "") + "</div>";
   }
 
@@ -164,7 +164,7 @@
     const i = screen.installed;
     let html = "";
     if (i) {
-      html += '<div class="row"><div class="row-text">' + esc(i.title) + '<div class="note">' + esc(i.commits) + "</div>" +
+      html += '<div class="row"><div class="row-text">' + esc(i.title) + '<div class="note copy">' + esc(i.commits) + "</div>" +
         (i.note ? '<div class="note">' + esc(i.note) + "</div>" : "") + "</div></div>";
     }
     if (screen.failed) html += warning(screen.failed, null);

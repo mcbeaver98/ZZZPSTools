@@ -103,8 +103,12 @@ pub const Handler = struct {
     focused: *const fn (*anyopaque) void,
     /// The timer `startTimer` set went off.
     tick: *const fn (*anyopaque) void,
-    /// Windows is about to sign out or shut down.
-    ending: *const fn (*anyopaque) void,
+    /// Windows is about to sign out or shut down: what must finish first is told to stop. What
+    /// that is, for Windows to show while it waits; null when there's nothing.
+    ending: *const fn (*anyopaque) ?[]const u8,
+    /// Windows is signing out or shutting down, and may end the program once this returns, so it
+    /// waits here for what `ending` named.
+    ended: *const fn (*anyopaque) void,
 };
 
 /// How the window first shows.
@@ -179,6 +183,8 @@ extern "user32" fn IsZoomed(h: HWND) callconv(.winapi) BOOL;
 extern "user32" fn GetWindowPlacement(h: HWND, placement: *WINDOWPLACEMENT) callconv(.winapi) BOOL;
 extern "user32" fn GetForegroundWindow() callconv(.winapi) ?HWND;
 extern "user32" fn SetForegroundWindow(h: HWND) callconv(.winapi) BOOL;
+extern "user32" fn ShutdownBlockReasonCreate(h: HWND, reason: [*:0]const u16) callconv(.winapi) BOOL;
+extern "user32" fn ShutdownBlockReasonDestroy(h: HWND) callconv(.winapi) BOOL;
 extern "user32" fn FlashWindowEx(info: *const FLASHWINFO) callconv(.winapi) BOOL;
 extern "user32" fn SetTimer(h: ?HWND, id: usize, ms: u32, call: ?*const fn (HWND, u32, usize, u32) callconv(.winapi) void) callconv(.winapi) usize;
 extern "user32" fn KillTimer(h: ?HWND, id: usize) callconv(.winapi) BOOL;
@@ -192,6 +198,7 @@ extern "user32" fn GetMonitorInfoW(monitor: *anyopaque, info: *MONITORINFO) call
 extern "gdi32" fn CreateSolidBrush(color: u32) callconv(.winapi) ?*anyopaque;
 extern "gdi32" fn DeleteObject(object: *anyopaque) callconv(.winapi) BOOL;
 extern "dwmapi" fn DwmSetWindowAttribute(h: HWND, attribute: u32, value: *const anyopaque, size: u32) callconv(.winapi) i32;
+extern "kernel32" fn SetProcessShutdownParameters(level: u32, flags: u32) callconv(.winapi) BOOL;
 extern "kernel32" fn GetModuleHandleW(name: ?[*:0]const u16) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn LoadLibraryW(name: [*:0]const u16) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn GetProcAddress(m: *anyopaque, name: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
@@ -225,6 +232,7 @@ const WM_SETFOCUS = 0x0007;
 const WM_CLOSE = 0x0010;
 const WM_QUERYENDSESSION = 0x0011;
 const WM_ERASEBKGND = 0x0014;
+const WM_ENDSESSION = 0x0016;
 const WM_SETTINGCHANGE = 0x001A;
 const WM_TIMER = 0x0113;
 const SIZE_RESTORED = 0;
@@ -536,9 +544,16 @@ fn wndProc(h: HWND, m: u32, w: usize, l: isize) callconv(.winapi) isize {
             return 0;
         },
         WM_QUERYENDSESSION => {
-            handler.ending(handler.context);
-            // Windows may go on: the owner stops what it must without asking.
+            if (handler.ending(handler.context)) |what| blockShutdown(h, what);
+            // Windows may go on: the owner stops what it must without asking, and WM_ENDSESSION
+            // waits for it.
             return 1;
+        },
+        WM_ENDSESSION => {
+            // 0: the shutdown was called off.
+            if (w != 0) handler.ended(handler.context);
+            _ = ShutdownBlockReasonDestroy(h);
+            return 0;
         },
         WM_DPICHANGED => {
             const r: *const RECT = @ptrFromInt(@as(usize, @bitCast(l)));
@@ -566,6 +581,22 @@ pub fn startPlacement() Rect {
     var work: RECT = .{ .left = 0, .top = 0, .right = 1280, .bottom = 800 };
     _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     return placement(systemDpi(), .{ .x = work.left, .y = work.top, .width = work.right - work.left, .height = work.bottom - work.top });
+}
+
+/// Windows shuts programs down from the highest level to the lowest, and every program starts at
+/// 0x280. At the top of the range for programs, this one is asked first, while the servers it has to
+/// save and stop (its helper's) still run.
+pub fn endFirst() void {
+    _ = SetProcessShutdownParameters(0x3FF, 0);
+}
+
+/// What Windows shows, a few seconds into a shutdown, for why it waits for this window.
+fn blockShutdown(h: HWND, what: []const u8) void {
+    var wide: [128:0]u16 = undefined;
+    if (what.len >= wide.len) return;
+    const n = std.unicode.wtf8ToWtf16Le(&wide, what) catch return;
+    wide[n] = 0;
+    _ = ShutdownBlockReasonCreate(h, &wide);
 }
 
 /// Runs messages until `WM_QUIT`.
@@ -721,6 +752,9 @@ const Heard = struct {
     focuses: u32 = 0,
     ticks: u32 = 0,
     endings: u32 = 0,
+    /// What `ending` says must finish first.
+    must_finish: ?[]const u8 = null,
+    ends: u32 = 0,
     /// Whether the window was still there when `wake` ran.
     still_there: bool = false,
 
@@ -741,6 +775,7 @@ const Heard = struct {
             .focused = onFocused,
             .tick = onTick,
             .ending = onEnding,
+            .ended = onEnded,
         };
     }
 
@@ -786,8 +821,12 @@ const Heard = struct {
         self.ticks += 1;
         if (self.ticks == 1) self.window.wake();
     }
-    fn onEnding(ctx: *anyopaque) void {
+    fn onEnding(ctx: *anyopaque) ?[]const u8 {
         get(ctx).endings += 1;
+        return get(ctx).must_finish;
+    }
+    fn onEnded(ctx: *anyopaque) void {
+        get(ctx).ends += 1;
     }
 };
 
@@ -810,6 +849,18 @@ const Probe = struct {
     extern "user32" fn IsWindow(h: ?HWND) callconv(.winapi) BOOL;
     extern "user32" fn SendMessageW(h: HWND, m: u32, w: usize, l: isize) callconv(.winapi) isize;
     extern "user32" fn GetClassLongPtrW(h: HWND, index: i32) callconv(.winapi) usize;
+    extern "user32" fn ShutdownBlockReasonQuery(h: HWND, reason: ?[*]u16, size: *u32) callconv(.winapi) BOOL;
+    extern "kernel32" fn GetProcessShutdownParameters(level: *u32, flags: *u32) callconv(.winapi) BOOL;
+
+    /// The reason Windows would show for waiting for the window, or null.
+    fn blockReason(buffer: []u8, h: HWND) !?[]const u8 {
+        var wide: [256]u16 = undefined;
+        var size: u32 = wide.len;
+        if (!ShutdownBlockReasonQuery(h, &wide, &size).toBool()) return null;
+        const n = std.mem.indexOfScalar(u16, &wide, 0) orelse return error.TestUnexpectedResult;
+        return buffer[0..try std.unicode.utf16LeToUtf8(buffer, wide[0..n])];
+    }
+
     const GCLP_HICON = -14;
     const GCLP_HICONSM = -34;
     const GWL_STYLE = -16;
@@ -972,6 +1023,53 @@ test "the window tells its owner when it moves, minimises, changes theme, gets f
     try std.testing.expectEqual(@as(isize, 1), may_end);
     try std.testing.expect(heard.ticks >= 1);
     try std.testing.expectEqual(@as(u32, 1), heard.closed);
+}
+
+test "a shutdown waits for what must finish, and Windows can say what that is" {
+    const reason = "Saving the game and stopping the servers\u{2026}";
+    var heard: Heard = .{ .must_finish = reason };
+    var win: Window = undefined;
+    try heard.open(&win, .{ .x = 0, .y = 0, .width = 400, .height = 300 });
+    Guard.arm(&win);
+    const h: HWND = @ptrCast(win.hwnd);
+    var buffer: [512]u8 = undefined;
+    const may_end = Probe.SendMessageW(h, WM_QUERYENDSESSION, 0, 0);
+    const shown = try Probe.blockReason(&buffer, h);
+    // Called off (another program's box, or the person's): nothing to wait for any more.
+    _ = Probe.SendMessageW(h, WM_ENDSESSION, 0, 0);
+    const ends_when_off = heard.ends;
+    var off_buffer: [512]u8 = undefined;
+    const shown_when_off = try Probe.blockReason(&off_buffer, h);
+    // Again, and this time Windows goes on.
+    _ = Probe.SendMessageW(h, WM_QUERYENDSESSION, 0, 0);
+    _ = Probe.SendMessageW(h, WM_ENDSESSION, 1, 0);
+    var end_buffer: [512]u8 = undefined;
+    const shown_at_end = try Probe.blockReason(&end_buffer, h);
+    // With nothing to finish, Windows is told nothing.
+    heard.must_finish = null;
+    _ = Probe.SendMessageW(h, WM_QUERYENDSESSION, 0, 0);
+    var none_buffer: [512]u8 = undefined;
+    const shown_for_none = try Probe.blockReason(&none_buffer, h);
+    win.close();
+    loop();
+    try std.testing.expect(!Guard.fired);
+    try std.testing.expectEqual(@as(isize, 1), may_end);
+    try std.testing.expectEqualStrings(reason, shown orelse return error.NoReasonShown);
+    try std.testing.expectEqual(@as(u32, 0), ends_when_off);
+    try std.testing.expect(shown_when_off == null);
+    try std.testing.expectEqual(@as(u32, 1), heard.ends);
+    try std.testing.expect(shown_at_end == null);
+    try std.testing.expect(shown_for_none == null);
+}
+
+test "Windows ends this program before the ones it started" {
+    endFirst();
+    var level: u32 = 0;
+    var flags: u32 = 0;
+    try std.testing.expect(Probe.GetProcessShutdownParameters(&level, &flags).toBool());
+    // Above 0x280, what every program starts with: the servers' helper and the servers.
+    try std.testing.expect(level > 0x280);
+    try std.testing.expectEqual(@as(u32, 0), flags);
 }
 
 test "the window keeps its normal place as it moves, and its theme can change" {

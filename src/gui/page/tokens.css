@@ -152,23 +152,29 @@
   --gap-stat: 6px;                /* between a stat's drop-down, its rolls and its boxes */
   --locked-look: .35;             /* a locked character's picture, greyed */
 
-  /* The Discset screen, and the box it opens */
-  --ds-side-width: 212px;         /* the level with Create all six and Clear all */
-  --ds-create-height: 30px;       /* Create all six */
+  /* The Loadout screen, and the box it opens */
+  --ds-set-height: 84px;          /* a box to pick from, whatever's in it */
+  --ds-create-height: 30px;       /* Put on */
   --gap-ds: 10px;                 /* between the page's parts */
-  --gap-ds-top: 12px;             /* between the two sets and the level */
-  --gap-ds-side: 5px;             /* between the level and its buttons */
+  --gap-ds-top: 12px;             /* between the boxes, and the left and the right side */
+  --gap-ds-side: 5px;             /* between the level and the buttons */
   --gap-rolls: 1px 9px;           /* between a card's "Crit Rate ×3"s */
-  --gap-sums: 4px 16px;           /* between the totals */
-  --pad-ds-set: 8px 12px;         /* the 4-piece and the 2-piece set */
-  --pad-ds-side: 7px 10px;
-  --pad-ds-disc: 8px 11px 9px;    /* a disc's card */
-  --pad-ds-total: 9px 12px;       /* the totals */
+  --gap-lo-line: 20px;            /* between a line's parts: the W-Engine's, the main stats' */
+  --gap-lo-grid: 6px 26px;        /* between the ten substats */
+  --gap-lo-foot: 6px 18px;        /* between the TC standard and what goes with it */
+  --gap-lo-stats: 7px 24px;       /* between the stats */
+  --pad-ds-set: 8px 12px;         /* a box to pick from */
+  --pad-ds-side: 8px 14px 9px;
+  --pad-ds-total: 11px 14px 10px; /* the rolls and the stats */
+  --pad-lo-fold: 9px 11px 5px;    /* a disc's head */
+  --pad-lo-sum: 0 11px 9px 30px;  /* a folded disc's rolls, under its name */
+  --pad-lo-in: 11px;              /* beside an open disc's lines */
+  --lo-limit: 26px;               /* a substat's "/ 14" */
+  --lo-sum-height: 41px;          /* a folded disc's rolls: two lines */
   --size-ds-set: 11px;            /* the set's name on a disc's card */
   --button-height-card: 24px;     /* Clear and Create on a disc's card */
   --pad-button-card: 0 7px;
   --step-button-card: 18px;       /* a step's − and + there */
-  --rolls-height: 37px;           /* a card's rolls: two lines */
   --pick-width: 790px;            /* the box a screen opens over the window */
   --pick-height: 646px;
 
@@ -236,6 +242,7 @@
   --best: color-mix(in srgb, #f2b632 12%, #fff);
   --lit: linear-gradient(90deg, color-mix(in srgb, #f2b632 16%, transparent), color-mix(in srgb, #e0457b 16%, transparent));
   --ok: #1a7f37;
+  --over: #b8203a;             /* more rolls than the TC standard allows */
   --game-part: 48%;            /* how much of a game colour its text keeps; the rest is black, so it reads on white */
   --hover: color-mix(in srgb, #1b1b1f 5%, transparent);
   --focus: #e0457b;
@@ -263,6 +270,7 @@
   --best: color-mix(in srgb, #f5bd45 9%, #212127);
   --lit: linear-gradient(90deg, color-mix(in srgb, #f5bd45 16%, transparent), color-mix(in srgb, #ee5d90 16%, transparent));
   --ok: #3fb950;
+  --over: #f0757f;             /* more rolls than the TC standard allows */
   --game-part: 100%;           /* a game colour as it is */
   --hover: color-mix(in srgb, #ececf1 5%, transparent);
   --focus: #ee5d90;

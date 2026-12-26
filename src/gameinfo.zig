@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const marks = @import("marks.zig");
+const swap = @import("swap.zig");
 
 pub const file_name = "gameinfo.json";
 pub const images = "images";
@@ -21,8 +22,14 @@ pub const Rotation = struct {
     begin: ?[]const u8 = null,
     end: ?[]const u8 = null,
     live: bool = false,
+
+    /// Only a test has dates for it so far, so its numbers and texts still change.
+    pub fn testing(self: Rotation) bool {
+        return self.begin != null and !self.live;
+    }
 };
-pub const Buff = struct { title: ?[]const u8 = null, text: []const marks.Span = &.{} };
+/// `id`: the game's own; 0 in details kept before it was.
+pub const Buff = struct { id: u32 = 0, title: ?[]const u8 = null, text: []const marks.Span = &.{} };
 pub const Enemy = struct {
     name: ?[]const u8 = null,
     /// nanoka's picture name, e.g. "Monster_Larval".
@@ -46,7 +53,24 @@ pub const Side = struct { name: ?[]const u8 = null, buffs: []const Buff = &.{}, 
 pub const Floor = struct { number: u32, shared: []const Buff = &.{}, sides: []const Side = &.{} };
 /// Details read an older way are let go when the file is read, so the check gets them again.
 pub const details_format = 2;
-pub const Details = struct { format: u32 = 1, modes: []const Mode = &.{}, floor: ?Floor = null };
+pub const Details = struct {
+    format: u32 = 1,
+    /// nanoka's data version they were read from; "" when that wasn't kept.
+    version: []const u8 = "",
+    /// It had ended by then, so a newer version has nothing new.
+    settled: bool = false,
+    modes: []const Mode = &.{},
+    floor: ?Floor = null,
+};
+/// endgame.moe's texts for one rotation as of `version`, by buff; none when it has none.
+pub const RotationTexts = struct { version: []const u8 = "", buffs: []const Buff = &.{} };
+/// endgame.moe's texts for the rotations in testing.
+pub const Texts = struct {
+    /// Unix seconds when it was last asked, and the version of nanoka's lists then.
+    asked_at: i64 = 0,
+    nanoka: []const u8 = "",
+    rotations: Map(RotationTexts) = .{},
+};
 pub fn Map(comptime T: type) type {
     return std.json.ArrayHashMap(T);
 }
@@ -58,6 +82,9 @@ pub const Info = struct {
     read_at: i64 = 0,
     /// The lists were read with the rotations' dates. A file from before has none, so the window reads them again.
     dated: bool = false,
+    /// The lists were read since details keep their version. A file from before may be of a version nanoka has
+    /// since taken away, where no rotation can be read again, so the window reads the lists again.
+    versioned: bool = false,
     agents: Map(Agent) = .{},
     w_engines: Map(WEngine) = .{},
     /// By set id (343, not 34300).
@@ -68,6 +95,7 @@ pub const Info = struct {
     rotations: Map(Rotation) = .{},
     /// Each rotation's details, fetched once (Claude's call).
     details: Map(Details) = .{},
+    texts: Texts = .{},
 };
 pub const attributes = [_][]const u8{ "Physical", "Fire", "Ice", "Electric", "Ether", "Wind" };
 
@@ -98,7 +126,38 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, info: In
     var atomic = try root.createFileAtomic(io, file_name, .{ .replace = true });
     defer atomic.deinit(io);
     try atomic.file.writeStreamingAll(io, text);
-    try atomic.replace(io);
+    try swap.replace(io, &atomic);
+}
+
+/// `details` with `texts` over its own, buff by buff.
+pub fn withTexts(arena: std.mem.Allocator, details: Details, texts: []const Buff) !Details {
+    var out = details;
+    const modes = try arena.dupe(Mode, details.modes);
+    for (modes) |*mode| {
+        mode.picks = try buffsWith(arena, mode.picks, texts);
+        const stages = try arena.dupe(Stage, mode.stages);
+        for (stages) |*stage| stage.buffs = try buffsWith(arena, stage.buffs, texts);
+        mode.stages = stages;
+    }
+    out.modes = modes;
+    if (details.floor) |floor| {
+        const sides = try arena.dupe(Side, floor.sides);
+        for (sides) |*side| side.buffs = try buffsWith(arena, side.buffs, texts);
+        out.floor = .{ .number = floor.number, .shared = try buffsWith(arena, floor.shared, texts), .sides = sides };
+    }
+    return out;
+}
+
+fn buffsWith(arena: std.mem.Allocator, buffs: []const Buff, texts: []const Buff) ![]const Buff {
+    const out = try arena.dupe(Buff, buffs);
+    for (out) |*buff| {
+        if (buff.id == 0) continue;
+        for (texts) |text| if (text.id == buff.id) {
+            buff.* = .{ .id = buff.id, .title = text.title orelse buff.title, .text = text.text };
+            break;
+        };
+    }
+    return out;
 }
 
 fn isCjk(cp: u21) bool {
@@ -266,4 +325,42 @@ test "pictures are known by their first bytes and kept under plain names" {
     defer a.free(found);
     try std.testing.expectEqualStrings("agent-1011.webp", found);
     try std.testing.expect(try picture(a, io, tmp.dir, .agent, "1021") == null);
+}
+
+test "a rotation is in testing while only a test has dates for it" {
+    try std.testing.expect((Rotation{ .kind = .shiyu, .begin = "2026-11-25 04:00:00", .end = "2027-02-03 03:59:59" }).testing());
+    try std.testing.expect(!(Rotation{ .kind = .shiyu, .begin = "2026-11-25 04:00:00", .end = "2027-02-03 03:59:59", .live = true }).testing());
+    try std.testing.expect(!(Rotation{ .kind = .shiyu }).testing());
+}
+
+test "endgame.moe's texts go over nanoka's, buff by buff" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const own: []const marks.Span = &.{.{ .text = "nanoka's" }};
+    const details: Details = .{
+        .format = details_format,
+        .version = "9.9.9+1",
+        .modes = &.{.{ .id = 1, .hard = false, .ranks = .{ 3, 2, 1 }, .stages = &.{.{ .title = "Zone", .boss = .{ .name = "Test Golem" }, .buffs = &.{ .{ .id = 11, .title = "Old", .text = own }, .{ .id = 12, .title = "Kept", .text = own } } }}, .picks = &.{.{ .id = 13, .text = own }} }},
+        .floor = .{ .number = 5, .shared = &.{.{ .id = 14, .text = own }}, .sides = &.{.{ .name = "Room", .buffs = &.{ .{ .id = 15, .text = own }, .{ .text = own } }, .enemies = &.{.{ .name = "Test Wisp" }} }} },
+    };
+    const new: []const marks.Span = &.{.{ .text = "endgame.moe's" }};
+    const got = try withTexts(a, details, &.{ .{ .id = 11, .title = "New", .text = new }, .{ .id = 12, .text = new }, .{ .id = 13, .text = new }, .{ .id = 14, .text = new }, .{ .id = 15, .text = new }, .{ .text = new } });
+
+    const stage = got.modes[0].stages[0];
+    try std.testing.expectEqualStrings("New", stage.buffs[0].title.?);
+    // A title only nanoka has stays.
+    try std.testing.expectEqualStrings("Kept", stage.buffs[1].title.?);
+    for ([_]Buff{ stage.buffs[0], stage.buffs[1], got.modes[0].picks[0], got.floor.?.shared[0], got.floor.?.sides[0].buffs[0] }) |buff| {
+        try std.testing.expectEqualStrings("endgame.moe's", buff.text[0].text);
+    }
+    // One kept without its ID is nobody's.
+    try std.testing.expectEqualStrings("nanoka's", got.floor.?.sides[0].buffs[1].text[0].text);
+    // The rest is as it was.
+    try std.testing.expectEqualStrings("9.9.9+1", got.version);
+    try std.testing.expectEqualStrings("Test Golem", stage.boss.name.?);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 2, 1 }, &got.modes[0].ranks);
+    try std.testing.expectEqual(@as(u32, 5), got.floor.?.number);
+    try std.testing.expectEqualStrings("Test Wisp", got.floor.?.sides[0].enemies[0].name.?);
+    try std.testing.expectEqualStrings("nanoka's", details.modes[0].stages[0].buffs[0].text[0].text);
 }

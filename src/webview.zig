@@ -450,8 +450,13 @@ pub const Host = struct {
     }
 };
 
+/// The page's rules: everything comes from ZZZPSTools' own files, and a script only from a file of
+/// its own, never written into the page (names and texts from other sites are drawn there). Styles
+/// may be: parts.js gives sizes and the game's colours that way.
+const page_rules = "default-src 'self' data:; script-src 'self'; style-src 'self' 'unsafe-inline'";
+
 fn okHeaders(scratch: std.mem.Allocator, mime: []const u8) ?[:0]u16 {
-    const text = std.fmt.allocPrint(scratch, "Content-Type: {s}\r\nContent-Security-Policy: default-src 'self' 'unsafe-inline' data:", .{mime}) catch return null;
+    const text = std.fmt.allocPrint(scratch, "Content-Type: {s}\r\nContent-Security-Policy: {s}", .{ mime, page_rules }) catch return null;
     return std.unicode.wtf8ToWtf16LeAllocZ(scratch, text) catch null;
 }
 
@@ -831,6 +836,14 @@ test {
     try std.testing.expectEqual(GUID{ .Data1 = 0x4e8a3389, .Data2 = 0xc9d8, .Data3 = 0x4bd2, .Data4 = .{ 0xb6, 0xb5, 0x12, 0x4f, 0xee, 0x6c, 0xc1, 0x4d } }, iid_environment_done);
 }
 
+test "a page's scripts come only from ZZZPSTools' own files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const headers = try std.unicode.wtf16LeToWtf8Alloc(a, okHeaders(a, "text/html") orelse return error.NoHeaders);
+    try std.testing.expectEqualStrings("Content-Type: text/html\r\nContent-Security-Policy: default-src 'self' data:; script-src 'self'; style-src 'self' 'unsafe-inline'", headers);
+}
+
 test "the page's background colour reaches WebView2 opaque, in its own byte order" {
     try std.testing.expectEqual(@as(usize, 4), @sizeOf(Color));
     try std.testing.expectEqual(Color{ .a = 255, .r = 0xf6, .g = 0xf6, .b = 0xf8 }, colorOf(0xf6f6f8));
@@ -845,7 +858,11 @@ const Trial = struct {
     const away = "https://example.com/";
     const page_html =
         \\<!doctype html><html><head><meta charset="utf-8"><title>WebView2 test</title></head><body>
-        \\<script>
+        \\<div id="styled" style="width:123px"></div>
+        \\<script>window.written = "ran";</script>
+        \\<script src="/page.js"></script></body></html>
+    ;
+    const page_js =
         \\const view = window.chrome.webview;
         \\const picture = new Promise(done => {
         \\  const img = new Image();
@@ -858,12 +875,12 @@ const Trial = struct {
         \\  if (event.data.kind !== "pong") return;
         \\  const fetched = await fetch("https://example.com/").then(() => "ok", () => "failed");
         \\  const own = await fetch("/nothing-here").then(answer => answer.status, () => "failed");
-        \\  view.postMessage({ kind: "results", img: await picture, fetch: fetched, own: own });
+        \\  const width = document.getElementById("styled").offsetWidth;
+        \\  view.postMessage({ kind: "results", img: await picture, fetch: fetched, own: own, written: window.written || "blocked", width: width });
         \\  location.href = "https://example.com/";
         \\});
         \\try { view.postMessageWithAdditionalObjects({ kind: "drop-none" }, []); } catch (err) { }
         \\view.postMessage({ kind: "hello" });
-        \\</script></body></html>
     ;
 
     /// For what's recorded; freed all at once by the test.
@@ -934,7 +951,8 @@ const Trial = struct {
             .theme_changed = nothing,
             .focused = nothing,
             .tick = nothing,
-            .ending = nothing,
+            .ending = nothingToFinish,
+            .ended = nothing,
         });
         Guard.fired = false;
         _ = SetTimer(@ptrCast(self.win.hwnd), 1, 20_000, Guard.onTimer);
@@ -964,6 +982,7 @@ const Trial = struct {
         const self = get(context);
         self.keep(&self.to_serve, uri);
         if (std.mem.eql(u8, uri, origin ++ "/")) return .{ .bytes = .{ .data = page_html, .mime = "text/html; charset=utf-8" } };
+        if (std.mem.eql(u8, uri, origin ++ "/page.js")) return .{ .bytes = .{ .data = page_js, .mime = "text/javascript; charset=utf-8" } };
         if (std.mem.eql(u8, uri, origin ++ "/images/dot.png")) {
             const path = std.fmt.allocPrint(scratch, "{s}\\dot.png", .{self.images}) catch return .refused;
             return .{ .file = .{ .path = path, .mime = "image/png" } };
@@ -1034,6 +1053,9 @@ const Trial = struct {
         return @as(u32, color.r) << 16 | @as(u32, color.g) << 8 | color.b;
     }
 
+    fn nothingToFinish(_: *anyopaque) ?[]const u8 {
+        return null;
+    }
     fn nothing(_: *anyopaque) void {}
     fn nothingBool(_: *anyopaque, _: bool) void {}
 
@@ -1112,7 +1134,8 @@ test "a real WebView2 shows our page and a picture from a folder, passes message
     try std.testing.expect(!Trial.has(trial.to_serve, Trial.away));
     // Going to another site was asked about, and refused.
     try std.testing.expect(Trial.has(trial.to_allow, "https://example.com/"));
-    try std.testing.expectEqualStrings("{\"kind\":\"results\",\"img\":\"loaded 1x1\",\"fetch\":\"failed\",\"own\":403}", trial.results orelse "(no results)");
+    // A script written into the page itself didn't run, and a style there counted.
+    try std.testing.expectEqualStrings("{\"kind\":\"results\",\"img\":\"loaded 1x1\",\"fetch\":\"failed\",\"own\":403,\"written\":\"blocked\",\"width\":123}", trial.results orelse "(no results)");
     // A message sent with an empty list of objects reaches us with no paths, and the newer
     // interfaces were asked for without failing: the runtime has them and the list was empty.
     const none = trial.drop_none orelse return error.NoDropMessage;

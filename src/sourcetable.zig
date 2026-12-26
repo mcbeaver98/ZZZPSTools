@@ -323,12 +323,17 @@ pub const Description = struct {
     needs_python: bool,
     /// How the server gets its voices.
     voices: Voices,
+    /// With `.import`: the file in its source that names the live version its voices are of.
+    voice_list: ?[]const u8 = null,
     /// Whether `run` can play it. Every server can today; kept for a server that is installed and
     /// built before playing it is ready.
     playable: bool,
     /// Whether a rotation sent from the window or `ctl` shows in the game straight away. On
     /// Battle-stats and Upstream it shows after logging in again.
     rotations_live: bool = false,
+    /// Whether its `rmctl loadout` refuses the whole file for one stat or value it doesn't know, or the same
+    /// substat twice on a disc. Battle-stats takes them.
+    strict_loadout: bool = false,
     /// The word in the quotes of the message the patch shows when the game won't start; null when
     /// the patch shows none.
     patch_message: ?[]const u8 = "Thaumiel",
@@ -556,8 +561,10 @@ fn kaysanDescription(comptime title_text: []const u8, comptime notes_text: []con
         .prebuilt = .{ .folder = "prebuilt-logger{digits}", .manifest = "manifest.json" },
         .needs_python = true,
         .voices = if (voices) .import else .live_audio,
+        .voice_list = if (voices) "{source}\\" ++ kaysan_audio else null,
         .playable = true,
         .rotations_live = true,
+        .strict_loadout = true,
         .patch_message = null,
     };
 }
@@ -1023,6 +1030,10 @@ test "a Kaysanrooms commit needs its pin script and logger list; Battle-stats an
         try std.testing.expectEqual(@as(usize, 0), (try installRequires(a, source, "CNBetaWin3.3.4")).len);
         try std.testing.expectEqual(@as(usize, 0), (try installRequires(a, source, "CNBetaWin3.5.2")).len);
     }
+}
+
+test "only Kaysanrooms refuses a whole loadout for one stat it doesn't know" {
+    for (all) |source| try std.testing.expectEqual(source == .kaysanrooms or source == .kaysanrooms_no_voices, of(source).strict_loadout);
 }
 
 test "every server can be played" {

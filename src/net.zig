@@ -180,6 +180,8 @@ fn statusCause(status: u16, host: []const u8) Cause {
     if (status == 404) return .missing;
     // GitHub's answer for a commit id it doesn't know; another try can't help.
     if (status == 422 and std.mem.eql(u8, host, "api.github.com")) return .missing;
+    // endgame.moe's for a rotation it has no buff texts for.
+    if (status == 400 and std.mem.eql(u8, host, "endgame.moe")) return .missing;
     if ((status == 403 or status == 429) and std.mem.eql(u8, host, "api.github.com")) return .rate_limited;
     // GitLab answers 429 once a connection asks too much; its 403 is a real refusal.
     if (status == 429 and std.mem.eql(u8, host, "gitlab.com")) return .rate_limited;
@@ -531,12 +533,22 @@ pub const Net = struct {
     /// Saves `url` to the file `path`, showing progress as `label` (`total` 0 if unknown).
     /// If it fails, nothing is left at `path`. A full drive or a file problem isn't retried.
     pub fn download(self: Net, io: std.Io, url: []const u8, path: []const u8, events: ?Events, label: []const u8, total: u64) !Downloaded {
+        return self.downloadStopping(io, url, path, events, label, total, false);
+    }
+
+    /// `download`, where a stop ends it while data still comes too: for a big file that no
+    /// task can go on with half of, so there's nothing to wait for.
+    pub fn downloadStoppable(self: Net, io: std.Io, url: []const u8, path: []const u8, events: ?Events, label: []const u8, total: u64) !Downloaded {
+        return self.downloadStopping(io, url, path, events, label, total, true);
+    }
+
+    fn downloadStopping(self: Net, io: std.Io, url: []const u8, path: []const u8, events: ?Events, label: []const u8, total: u64, stop_anytime: bool) !Downloaded {
         self.note("GET {s} -> {s}", .{ url, path });
         var tries: Tries = .{ .net = self, .io = io, .url = url };
         while (true) {
             var seen: Outcome = undefined;
             var pulse: Pulse = .init(io);
-            if (self.watched(io, &pulse, Net.downloadOnce, .{ self, io, url, path, events, label, total, &seen, &pulse })) |result| {
+            if (self.watchedStopping(io, &pulse, stop_anytime, Net.downloadOnce, .{ self, io, url, path, events, label, total, &seen, &pulse })) |result| {
                 self.note("  try {d}: 200, {d} bytes", .{ tries.count + 1, result.bytes });
                 return result;
             } else |err| switch (err) {
@@ -1587,6 +1599,35 @@ test "a download that keeps sending still finishes after Ctrl+C or Stop" {
     try std.testing.expectEqual(@as(usize, 1), fake.requests);
 }
 
+test "a stoppable download ends at a Stop while data still comes, and leaves nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fake: Fake = .{ .allocator = allocator };
+    try fake.put("https://example.test/big", "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789");
+    // The whole download takes about 2.7 s.
+    fake.trickle = .{ .io = io, .pieces = 10, .gap_ms = 300 };
+    var network = fake.net();
+    network.stall_ms = 2000;
+    const asked = struct {
+        fn stop() bool {
+            return true;
+        }
+    };
+    network.stopped = asked.stop;
+    const path = try tmpPath(allocator, &tmp, "big");
+    const before = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    try std.testing.expectError(error.Interrupted, network.downloadStoppable(io, "https://example.test/big", path, null, "Downloading", 0));
+    try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - before < 1500);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+    // Any other download still finishes first.
+    fake.trickle = .{ .io = io, .pieces = 10, .gap_ms = 60 };
+    try std.testing.expectEqual(@as(u64, 100), (try network.download(io, "https://example.test/big", path, null, "Downloading", 0)).bytes);
+}
+
 test "a slow checkout after a git fetch's pack has arrived is never cut off" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2370,6 +2411,8 @@ test "each failure is sorted into its cause, and only what can recover is retrie
         .{ .outcome = .{ .err = error.TlsConnectionTruncated }, .cause = .dropped, .requests = 4, .err = error.ConnectionDropped },
         .{ .outcome = .{ .status = 404 }, .cause = .missing, .requests = 1, .err = error.NotFound },
         .{ .url = "https://api.github.com/repos/a/b/commits/0000000", .outcome = .{ .status = 422 }, .cause = .missing, .requests = 1, .err = error.NotFound },
+        .{ .url = "https://endgame.moe/api/beta-changes?da-buffs=1&version=2", .outcome = .{ .status = 400 }, .cause = .missing, .requests = 1, .err = error.NotFound },
+        .{ .outcome = .{ .status = 400 }, .cause = .other, .requests = 4, .err = error.DownloadFailed },
         .{ .outcome = .{ .status = 418 }, .cause = .other, .requests = 4, .err = error.DownloadFailed },
         .{ .outcome = .{ .err = error.SomethingNobodyExpected }, .cause = .other, .requests = 4, .err = error.DownloadFailed },
         .{ .outcome = .{ .err = error.GotWebPage }, .cause = .web_page, .requests = 1, .err = error.GotWebPage },

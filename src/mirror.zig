@@ -9,6 +9,7 @@ const words = @import("words.zig");
 const zig_git = @import("zig_git.zig");
 const git_pack = @import("git.zig");
 const Events = @import("events.zig").Events;
+const swap = @import("swap.zig");
 
 /// The folder of every copy, in the ZZZPSTools folder.
 pub const folder_name = "mirrors";
@@ -474,7 +475,7 @@ fn writeSaved(io: std.Io, folder: []const u8, pack: []const u8, heads: []const B
     try std.zon.stringify.serialize(Saved{ .pack = pack, .heads = heads }, .{}, &writer.interface);
     try writer.interface.writeByte('\n');
     try writer.interface.flush();
-    try atomic.replace(io);
+    try swap.replace(io, &atomic);
 }
 
 /// Deletes every `pack-*.pack` and `pack-*.idx` in `folder` but `keep`'s and `previous`'s;

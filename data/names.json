@@ -136,8 +136,14 @@
     "1661": "ROB",
     "1671": "CEC"
   },
-  "battle_report": { "score_field": 27, "result_field": 1, "time_field": 20, "checked_versions": ["CNBetaWin3.3.4", "CNBetaWin3.4.1", "CNBetaWin3.4.2", "CNBetaWin3.4.3"] },
+  "battle_report": { "score_field": 27, "result_field": 1, "time_field": 20, "checked_versions": ["CNBetaWin3.3.4", "CNBetaWin3.4.1", "CNBetaWin3.4.2", "CNBetaWin3.4.3", "CNBetaWin3.5.3"] },
   "new_character": { "level": 60, "rank": 6, "mindscape": 0, "skill_levels": [12, 12, 12, 12, 12, 7, 12], "show_weapon": 0, "no_potential": 255, "checked_versions": ["CNBetaWin3.4.2"] },
+  "conversions": [
+    { "weapon_type": 6, "from": 121, "to": 123, "points": [3000] },
+    { "weapon_type": 6, "from": 111, "to": 123, "points": [1000] },
+    { "weapon_type": 7, "from": 211, "to": 201, "points": [3500] },
+    { "character": 1121, "from": 131, "to": 121, "points": [4000, 4600, 5200, 6000, 6600, 7200, 8000] }
+  ],
   "w_engines": {
     "12001": "[Lunar] Pleniluna",
     "12002": "[Lunar] Decrescent",

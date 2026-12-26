@@ -269,9 +269,10 @@ fn small(value: ?std.json.Value) u32 {
     return if (n < 0 or n > std.math.maxInt(u32)) 0 else @intCast(n);
 }
 
-fn buffOf(arena: std.mem.Allocator, entry: std.json.Value, terms: marks.Terms) !gameinfo.Buff {
+fn buffOf(arena: std.mem.Allocator, key: []const u8, entry: std.json.Value, terms: marks.Terms) !gameinfo.Buff {
     const title = string(field(entry, "title")) orelse "";
     return .{
+        .id = std.fmt.parseInt(u32, key, 10) catch 0,
         .title = if (marks.hiddenTitle(title)) null else title,
         .text = try marks.parse(arena, string(field(entry, "desc")) orelse "", terms),
     };
@@ -284,7 +285,7 @@ fn buffsOf(arena: std.mem.Allocator, buffs: ?std.json.Value, terms: marks.Terms,
     var out: std.ArrayList(gameinfo.Buff) = .empty;
     for (object.object.keys(), object.object.values()) |key, entry| {
         if (skip.contains(key)) continue;
-        try out.append(arena, try buffOf(arena, entry, terms));
+        try out.append(arena, try buffOf(arena, key, entry, terms));
     }
     return out.items;
 }
@@ -373,7 +374,7 @@ fn modeOf(arena: std.mem.Allocator, id: u32, hard: bool, mode: std.json.Value, a
         if (field(zone, "selectable_buff")) |selectable| if (selectable == .object) {
             for (selectable.object.keys(), selectable.object.values()) |key, entry| {
                 if ((try seen.getOrPut(arena, key)).found_existing) continue;
-                try picks.append(arena, try buffOf(arena, entry, terms));
+                try picks.append(arena, try buffOf(arena, key, entry, terms));
             }
         };
         if (index == 0) ranks = .{ small(field(zone, "s_rank_goal")), small(field(zone, "a_rank_goal")), small(field(zone, "b_rank_goal")) };
@@ -440,7 +441,7 @@ fn floorOf(arena: std.mem.Allocator, zones: std.json.ObjectMap, zone: std.json.V
             }
             if (!everywhere) continue;
             try shared_ids.put(arena, key, {});
-            try shared.append(arena, try buffOf(arena, entry, terms));
+            try shared.append(arena, try buffOf(arena, key, entry, terms));
         }
     };
     var sides: std.ArrayList(gameinfo.Side) = .empty;
@@ -663,6 +664,8 @@ test "a Deadly Assault rotation gives its modes, bosses, HP and buffs" {
     try expectTitle(null, first.buffs[0].title);
     try expectTitle("Made Up Rule", first.buffs[1].title);
     try std.testing.expectEqualStrings("Hidden title.", first.buffs[0].text[0].text);
+    try std.testing.expectEqual(@as(u32, 9101), first.buffs[0].id);
+    for (mode.picks, [_]u32{ 701, 702, 703 }) |pick, id| try std.testing.expectEqual(id, pick.id);
 
     const second = mode.stages[1].boss;
     try std.testing.expectEqual(@as(usize, 0), second.weak.len + second.resists.len);
@@ -754,6 +757,8 @@ test "a Shiyu Defense floor whose rooms are named by number" {
     try std.testing.expectEqual(@as(u32, 5), floor.number);
     try std.testing.expectEqual(@as(usize, 1), floor.shared.len);
     try expectTitle("Shared A", floor.shared[0].title);
+    try std.testing.expectEqual(@as(u32, 801), floor.shared[0].id);
+    for (floor.sides, [_]u32{ 811, 812 }) |side, id| try std.testing.expectEqual(id, side.buffs[0].id);
     // 53 names no entry, so it's left out.
     try std.testing.expectEqual(@as(usize, 2), floor.sides.len);
     const want = [_]struct { name: []const u8, buff: []const u8, enemy: []const u8, level: u32 }{

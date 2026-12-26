@@ -74,12 +74,9 @@ pub const Session = struct {
         }
         var root = try std.Io.Dir.cwd().openDir(ctx.io, ctx.layout.root, .{});
         defer root.close(ctx.io);
-        var current = try state_mod.load(ctx.allocator, ctx.io, root);
-        const uid = try askUid(ctx, "UID of the player to change", current.answers.last_uid orelse accounts[0].uid);
-        if (current.answers.last_uid != uid) {
-            current.answers.last_uid = uid;
-            try state_mod.save(ctx.io, root, current);
-        }
+        const last = (try state_mod.load(ctx.allocator, ctx.io, root)).answers.last_uid;
+        const uid = try askUid(ctx, "UID of the player to change", last orelse accounts[0].uid);
+        try state_mod.rememberUid(ctx.allocator, ctx.io, root, uid);
         self.uid = uid;
         return uid;
     }

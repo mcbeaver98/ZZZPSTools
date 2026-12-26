@@ -512,9 +512,25 @@ pub const App = struct {
     }
 
     /// Windows is shutting down: a running task stops, without asking, and the window closes
-    /// when it has ended, with no box. With no task there's nothing to do; Windows closes the window.
-    pub fn ending(self: *App) void {
-        if (self.shared.worker.busy()) self.stopToClose(.no_box);
+    /// when it has ended, with no box. What Windows shows while it waits for that (`waitForEnd`).
+    /// Null with no task: there's nothing to do, and Windows closes the window.
+    pub fn ending(self: *App) ?[]const u8 {
+        const task = self.shared.worker.runningTask() orelse return null;
+        self.stopToClose(.no_box);
+        return if (task.run_task) "Saving the game and stopping the servers\u{2026}" else "Finishing the step it's on\u{2026}";
+    }
+
+    /// Waits up to `timeout_ms`, in short sleeps, for the running task and a change being sent to
+    /// end; whether they have. While Windows shuts down, which ends the program right after.
+    pub fn waitForEnd(self: *App, timeout_ms: u32) bool {
+        const io = self.base.io;
+        const until = worker.awakeMs(io) + timeout_ms;
+        while (self.shared.worker.busy() or self.shared.changes.busy()) {
+            const left = until - worker.awakeMs(io);
+            if (left <= 0) return false;
+            io.sleep(.fromMilliseconds(@min(left, 50)), .awake) catch return false;
+        }
+        return true;
     }
 
     /// The jobs queued since the last call, oldest first, with their text copied into
@@ -1688,13 +1704,14 @@ test "Windows shutting down stops the task without asking" {
     defer f.deinit();
     try withLiveCopy(&f);
 
-    // No task: nothing to do; Windows closes the window itself.
-    f.app.ending();
+    // No task: nothing to do, and nothing to wait for; Windows closes the window itself.
+    try std.testing.expect(f.app.ending() == null);
+    try std.testing.expect(f.app.waitForEnd(0));
     try std.testing.expectEqual(@as(usize, 0), (try f.jobs()).len);
 
     try std.testing.expectEqualStrings("null", try f.ok("liveaudio.delete", null));
     _ = try f.page.question();
-    f.app.ending();
+    try std.testing.expectEqualStrings("Finishing the step it's on\u{2026}", f.app.ending() orelse return error.NothingToWaitFor);
     try std.testing.expectEqualStrings("stopped", (try f.page.ended()).object.get("outcome").?.string);
     f.app.shared.worker.join();
     try std.testing.expectEqual(@as(usize, 1), try f.closes());
@@ -2766,6 +2783,7 @@ fn withPictureSites(f: *Fixture) !void {
     const selection = (try f.world.state()).active.?.selection;
     try items_mod.writeSampleSource(io, std.Io.Dir.cwd(), try (layout_mod.Layout{ .root = f.world.root }).serverSource(a, io, selection));
     try testing.addNanoka(&f.world.fake);
+    try testing.onlyBuildRotations(&f.world.fake);
     try testing.addGachabase(&f.world.fake);
     try f.reopen(false);
     f.app.start_check = .inline_for_tests;
@@ -3528,7 +3546,7 @@ test "Windows shutting down, or the page gone, stops the servers and closes with
         defer f.deinit();
         try f.app.shared.worker.start(playRow(&playsUntilStopped), "{\"saved\":true}");
         try lineShown(&f, "Playing.");
-        if (which == 0) f.app.ending() else f.app.closeWhenStopped();
+        if (which == 0) _ = f.app.ending() else f.app.closeWhenStopped();
         try std.testing.expectEqualStrings("done", (try f.page.ended()).object.get("outcome").?.string);
         f.app.shared.worker.join();
         try std.testing.expectEqual(@as(usize, 1), try f.closes());
@@ -3541,6 +3559,22 @@ test "Windows shutting down, or the page gone, stops the servers and closes with
     defer f.deinit();
     f.app.closeWhenStopped();
     try std.testing.expectEqual(@as(usize, 1), try f.closes());
+}
+
+test "Windows shutting down is held until the servers have stopped, but not for ever" {
+    defer zift.clearStop();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.app.shared.worker.start(playRow(&playsUntilStopped), "{\"saved\":true}");
+    try lineShown(&f, "Playing.");
+    // Nothing has asked it to stop, so the wait runs out.
+    try std.testing.expect(!f.app.waitForEnd(60));
+    try std.testing.expect(f.app.shared.worker.busy());
+    try std.testing.expectEqualStrings("Saving the game and stopping the servers\u{2026}", f.app.ending() orelse return error.NothingToWaitFor);
+    try std.testing.expect(f.app.waitForEnd(10_000));
+    try std.testing.expect(!f.app.shared.worker.busy());
+    f.app.shared.worker.join();
 }
 
 test "Battle logs folder and the site" {

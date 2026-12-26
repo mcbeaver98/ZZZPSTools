@@ -110,6 +110,33 @@ pub fn addDownloads(allocator: std.mem.Allocator, io: std.Io, fake: *net.Fake, s
     }
 }
 
+pub const node_version = "v26.15.1";
+
+/// The pretend Node.js zip's usual files, under its one top folder.
+pub const node_files = [_]zift.testing.File{
+    .{ .path = "node-" ++ node_version ++ "-win-x64/node.exe", .data = "pretend node" },
+    .{ .path = "node-" ++ node_version ++ "-win-x64/LICENSE", .data = "pretend licence" },
+    .{ .path = "node-" ++ node_version ++ "-win-x64/README.md", .data = "pretend readme" },
+    .{ .path = "node-" ++ node_version ++ "-win-x64/node_modules/npm/package.json", .data = "{}" },
+};
+
+/// nodejs.org: its version list, with `node_version` as the newest long-term one, and that
+/// version's zip of `files` with the checksum list naming it. `scratch` is a folder the zip
+/// is built in.
+pub fn addNode(allocator: std.mem.Allocator, io: std.Io, fake: *net.Fake, scratch: []const u8, files: []const zift.testing.File) !void {
+    const zip = try zipBytes(allocator, io, scratch, "node.zip", files);
+    var digest: [net.Sha256.digest_length]u8 = undefined;
+    net.Sha256.hash(zip, &digest, .{});
+    const name = "node-" ++ node_version ++ "-win-x64.zip";
+    const dist = "https://nodejs.org/dist/" ++ node_version ++ "/";
+    try fake.put("https://nodejs.org/dist/index.json", "[{\"version\":\"v27.0.0\",\"files\":[\"win-x64-zip\"],\"lts\":false}," ++
+        "{\"version\":\"" ++ node_version ++ "\",\"files\":[\"win-x64-zip\"],\"lts\":\"Lithium\"}]");
+    try fake.put(dist ++ name, zip);
+    // The `.7z` of the same build has a line of its own, with another digest.
+    const archive = "1111111111111111111111111111111111111111111111111111111111111111  node-" ++ node_version ++ "-win-x64.7z\n";
+    try fake.put(dist ++ "SHASUMS256.txt", try std.fmt.allocPrint(allocator, "{s}{s}  {s}\n", .{ archive, &std.fmt.bytesToHex(digest, .lower), name }));
+}
+
 /// What every pretend source holds.
 const source_files = [_]net.RepoFile{
     .{ .path = "build.zig", .data = "// build" },
@@ -780,6 +807,8 @@ pub const FakeCtl = struct {
     broken: bool = false,
     /// How many commands run before Windows can't start one (then each fails like `broken`).
     breaks_after: usize = std.math.maxInt(usize),
+    /// What a command that goes through prints.
+    printed: []const u8 = "",
     /// Set to make every command fail with what rmctl printed, e.g. `error: error: no_entry (0)`.
     refusal: ?[]const u8 = null,
     /// How many commands go through before `refusal` applies.
@@ -842,7 +871,7 @@ pub const FakeCtl = struct {
         if (self.on_command) |hook| try hook.call(hook.context);
         const past = self.commands.items.len -| self.ok_first;
         if (self.refusal) |output| if (past > 0 and past <= self.refusals) return .{ .ok = false, .output = output };
-        return .{ .ok = true, .output = "" };
+        return .{ .ok = true, .output = self.printed };
     }
 };
 
@@ -1496,6 +1525,13 @@ pub fn addNanoka(fake: *net.Fake) !void {
     }
 }
 
+/// nanoka's lists of rotations with only the sample build's two, for tests that aren't about the others.
+pub fn onlyBuildRotations(fake: *net.Fake) !void {
+    const version = try nanoka_site.latest(fake.allocator, nanoka.manifest);
+    try fake.put(try nanoka_site.listUrl(fake.allocator, version, .boss), nanoka.build_boss);
+    try fake.put(try nanoka_site.listUrl(fake.allocator, version, .shiyu), nanoka.build_shiyu);
+}
+
 /// Puts `gachabase`'s pages for agent 1011, W-Engine 14164, disc set 328 and Bangboo 54001, each with its
 /// picture, and agent 1991's page with no picture yet. Every other page is a 404.
 pub fn addGachabase(fake: *net.Fake) !void {
@@ -1563,6 +1599,13 @@ pub const nanoka = struct {
         \\{"98001":{"sort":2,"en":"Stable Node"},
         \\ "98002":{"sort":1,"en":"Quiet Node"},
         \\ "61001":{"sort":3,"en":"Made Up Defense"}}
+    ;
+    /// `boss` and `shiyu` with only the sample build's rotations: 690491, long over, and 61001, always there.
+    pub const build_boss =
+        \\{"690491":{"sort":1,"zone_type":1,"en":"Made Up Assault","live_begin":"2026-02-01 04:00:00","live_end":"2026-02-15 03:59:59"}}
+    ;
+    pub const build_shiyu =
+        \\{"61001":{"sort":3,"en":"Made Up Defense"}}
     ;
     /// A Deadly Assault rotation with a normal mode (its own id) and a hard one.
     pub const details_99001 =

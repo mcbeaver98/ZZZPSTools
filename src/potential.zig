@@ -24,7 +24,7 @@ pub fn needsFix(save: savefile.Save, id: u32) bool {
 pub fn switchedOn(allocator: std.mem.Allocator, bytes: []const u8, id: u32, awake_id: u32, left: u32) ![]u8 {
     const section = try unlock.characterSection(bytes);
     const payload = section.payload;
-    const found = (try entryIn(payload, id)) orelse return error.NotInSave;
+    const found = (try savefile.entryIn(payload, id)) orelse return error.NotInSave;
 
     // The entry rebuilt: 12 to 15 replaced where they are, every other field copied as it was.
     const values = [4]u64{ 1, 1, awake_id, left };
@@ -57,24 +57,6 @@ pub fn switchedOn(allocator: std.mem.Allocator, bytes: []const u8, id: u32, awak
     try out.appendSlice(allocator, rebuilt.items);
     try out.appendSlice(allocator, bytes[section.end..]);
     return out.items;
-}
-
-/// Character `id`'s entry in the character section `payload`: `payload[start..end]` is the whole
-/// field, its tag and length included, and `fields` what it holds. The first, if there are two.
-fn entryIn(payload: []const u8, id: u32) !?struct { start: usize, end: usize, fields: []const u8 } {
-    var reader: protobuf.Reader = .{ .bytes = payload };
-    while (true) {
-        const start = reader.at;
-        const item = (try reader.next()) orelse return null;
-        if (item.number != 1 or item.value != .bytes) continue;
-        var fields: protobuf.Reader = .{ .bytes = item.value.bytes };
-        while (try fields.next()) |field| {
-            if (field.number == 1 and field.value == .varint) {
-                if (field.value.varint == id) return .{ .start = start, .end = reader.at, .fields = item.value.bytes };
-                break;
-            }
-        }
-    }
 }
 
 /// Called after ctl set character `id`'s Potential to `level` (1 to `rows`, its row ID `awake_id`):

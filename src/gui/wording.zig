@@ -49,8 +49,21 @@ pub const rows: []const Row = &.{
         .window = "A logger made for {} can be picked with Use a newer file.",
     },
     .{
+        .cli = "`ZZZPSTools setup` can download it, or get it from",
+        .window = "Setup can download it, or get it from",
+    },
+    .{
+        .cli = "If you've just installed it, open a new window first.",
+        .window = "If you've just installed it, close ZZZPSTools and open it again first.",
+    },
+    .{
         .cli = "Combat logger file (its thaumiel.dll), or Enter to skip",
         .window = "The combat logger file (its thaumiel.dll)",
+        .default = .empty,
+    },
+    .{
+        .cli = "Live game folder (the one with ZenlessZoneZero.exe), or Enter to skip",
+        .window = "Live game folder (the one with ZenlessZoneZero.exe)",
         .default = .empty,
     },
     .{
@@ -97,6 +110,23 @@ pub const rows: []const Row = &.{
     },
     // Setup, Verify, Clean and Settings (piece 8, Part A). The most specific rows come first, so a
     // general one at the end can't spoil them.
+    // A full client whose archive is used up while it's unpacked.
+    .{
+        .cli = "Part of the archive is used up, so don't delete either. Run `ZZZPSTools setup` again to carry on.",
+        .window = "Part of the archive is used up, so don't delete either. Set up again to carry on.",
+    },
+    .{
+        .cli = "None of the archive is used up yet. Run `ZZZPSTools setup` again to carry on.",
+        .window = "None of the archive is used up yet. Set up again to carry on.",
+    },
+    .{
+        .cli = "files are out. Run `ZZZPSTools setup` again to finish.",
+        .window = "files are out. Set up again to finish.",
+    },
+    .{
+        .cli = "Run `ZZZPSTools setup` and pick \"Carry on unpacking\", or \"A full-client archive\" with the same archive and folder.",
+        .window = "Set up again and pick \"Carry on unpacking\", or \"A full-client archive\" with the same archive and folder.",
+    },
     .{
         .cli = "Setup complete. Run `ZZZPSTools run`.",
         .window = "Setup complete. Start the game from Play.",
@@ -185,6 +215,14 @@ pub const rows: []const Row = &.{
     .{
         .cli = "Only Kaysanrooms puts in the live game's voices; other servers use live audio (`ZZZPSTools live-audio`).",
         .window = "Only Kaysanrooms puts in the live game's voices; other servers use live audio, on Play.",
+    },
+    .{
+        .cli = "`ZZZPSTools voices delete` removes them.",
+        .window = "Delete them in Settings.",
+    },
+    .{
+        .cli = "Run `ZZZPSTools voices` to give its folder.",
+        .window = "Use Put in the live game's voices in Settings to give its folder.",
     },
     .{
         .cli = "Live audio stays off. Turn it on later with `ZZZPSTools live-audio on`.",
@@ -586,6 +624,7 @@ const covered = [_]Source{
     .{ .name = "zon.zig", .text = @embedFile("../zon.zig") },
     .{ .name = "catalog.zig", .text = @embedFile("../catalog.zig") },
     .{ .name = "state.zig", .text = @embedFile("../state.zig") },
+    .{ .name = "swap.zig", .text = @embedFile("../swap.zig") },
     .{ .name = "layout.zig", .text = @embedFile("../layout.zig") },
     .{ .name = "net.zig", .text = @embedFile("../net.zig") },
     .{ .name = "mirror.zig", .text = @embedFile("../mirror.zig") },
@@ -597,6 +636,7 @@ const covered = [_]Source{
     .{ .name = "python.zig", .text = @embedFile("../python.zig") },
     .{ .name = "prestart.zig", .text = @embedFile("../prestart.zig") },
     .{ .name = "toolchain.zig", .text = @embedFile("../toolchain.zig") },
+    .{ .name = "node.zig", .text = @embedFile("../node.zig") },
     .{ .name = "builder.zig", .text = @embedFile("../builder.zig") },
     .{ .name = "game.zig", .text = @embedFile("../game.zig") },
     .{ .name = "players.zig", .text = @embedFile("../players.zig") },
@@ -618,6 +658,7 @@ const covered = [_]Source{
     .{ .name = "nanoka.zig", .text = @embedFile("../nanoka.zig") },
     .{ .name = "gamecheck.zig", .text = @embedFile("../gamecheck.zig") },
     .{ .name = "gachabase.zig", .text = @embedFile("../gachabase.zig") },
+    .{ .name = "endgame.zig", .text = @embedFile("../endgame.zig") },
     .{ .name = "rotations.zig", .text = @embedFile("../rotations.zig") },
     .{ .name = "picture.zig", .text = @embedFile("../picture.zig") },
     .{ .name = "protobuf.zig", .text = @embedFile("../protobuf.zig") },
@@ -631,6 +672,7 @@ const covered = [_]Source{
     .{ .name = "livesetup.zig", .text = @embedFile("../livesetup.zig") },
     .{ .name = "livewatch.zig", .text = @embedFile("../livewatch.zig") },
     .{ .name = "voiceimport.zig", .text = @embedFile("../voiceimport.zig") },
+    .{ .name = "heldvoices.zig", .text = @embedFile("../heldvoices.zig") },
     .{ .name = "unlock.zig", .text = @embedFile("../unlock.zig") },
     .{ .name = "importsave.zig", .text = @embedFile("../importsave.zig") },
     .{ .name = "gui/updatescreen.zig", .text = @embedFile("updatescreen.zig") },
@@ -664,9 +706,14 @@ const covered = [_]Source{
     .{ .name = "gui/characteractions.zig", .text = @embedFile("characteractions.zig") },
     .{ .name = "gui/wenginescreen.zig", .text = @embedFile("wenginescreen.zig") },
     .{ .name = "gui/discscreen.zig", .text = @embedFile("discscreen.zig") },
-    .{ .name = "gui/discsetscreen.zig", .text = @embedFile("discsetscreen.zig") },
     .{ .name = "discstats.zig", .text = @embedFile("../discstats.zig") },
+    .{ .name = "sheet.zig", .text = @embedFile("../sheet.zig") },
+    .{ .name = "puton.zig", .text = @embedFile("../puton.zig") },
     .{ .name = "gui/discform.zig", .text = @embedFile("discform.zig") },
+    .{ .name = "gui/rollrules.zig", .text = @embedFile("rollrules.zig") },
+    .{ .name = "gui/loadoutform.zig", .text = @embedFile("loadoutform.zig") },
+    .{ .name = "gui/loadoutscreen.zig", .text = @embedFile("loadoutscreen.zig") },
+    .{ .name = "gui/loadoutactions.zig", .text = @embedFile("loadoutactions.zig") },
     .{ .name = "gui/rotationcard.zig", .text = @embedFile("rotationcard.zig") },
     .{ .name = "gui/rotationsscreen.zig", .text = @embedFile("rotationsscreen.zig") },
 };
@@ -867,6 +914,9 @@ test "the window has its own words for messages that name a command" {
     // A damaged state.zon, which a Settings task can reach, names no command in the window.
     const damaged = (try forWindow(a, rows, words_mod.text(error.StateDamaged).?)) orelse return error.NoWindowWords;
     try std.testing.expectEqualStrings("ZZZPSTools' settings file, state.zon, is damaged. Rename it, then set up again.", damaged.text);
+    // A combat logger without Node.js: the window has no command to type or window to open.
+    const needs_node = (try forWindow(a, rows, "The combat logger needs Node.js to make its files, and it isn't on this PC. `ZZZPSTools setup` can download it, or get it from https://nodejs.org (the LTS version). If you've just installed it, open a new window first.")).?;
+    try std.testing.expectEqualStrings("The combat logger needs Node.js to make its files, and it isn't on this PC. Setup can download it, or get it from https://nodejs.org (the LTS version). If you've just installed it, close ZZZPSTools and open it again first.", needs_node.text);
     // Import a save's own lines name no command in the window.
     const once = (try forWindow(a, rows, "Log in once with the account you want it for, close the game, then run import-save again.")).?;
     try std.testing.expectEqualStrings("Log in once with the account you want it for, close the game, then try again.", once.text);
@@ -915,6 +965,9 @@ test "a question's label gets the window's words, and its default can go" {
     const found = (try forWindow(arena.allocator(), rows, "Combat logger file (its thaumiel.dll), or Enter to skip")).?;
     try std.testing.expectEqualStrings("The combat logger file (its thaumiel.dll)", found.text);
     try std.testing.expectEqual(Default.empty, found.default);
+    const live = (try forWindow(arena.allocator(), rows, "Live game folder (the one with ZenlessZoneZero.exe), or Enter to skip")) orelse return error.NoWindowWords;
+    try std.testing.expectEqualStrings("Live game folder (the one with ZenlessZoneZero.exe)", live.text);
+    try std.testing.expectEqual(Default.empty, live.default);
 }
 
 test "no wording claims saves work with both versions" {
@@ -989,6 +1042,7 @@ test "every wording row is a message the engine really says" {
         @embedFile("../steps.zig"),
         @embedFile("../unlock.zig"),
         @embedFile("../voiceimport.zig"),
+        @embedFile("../heldvoices.zig"),
         @embedFile("../update.zig"),
         @embedFile("../words.zig"),
     };

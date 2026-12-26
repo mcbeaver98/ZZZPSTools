@@ -92,7 +92,7 @@ pub fn runWith(ctx: Context, options: Options) !void {
     var current = try state_mod.load(ctx.allocator, io, root);
     const active = current.active orelse return notSetUp(ctx);
     const installed = current.game orelse return notSetUp(ctx);
-    try servers.takeLock(setup.lockContext(ctx, current), root, .update);
+    try servers.takeLockFor(setup.lockContext(ctx, current), root, &current, .update);
     defer lock.release(ctx.allocator, io, root, ctx.program.pid);
     // The beta's own audio back, and no second names for an update to meet (live-audio spec 3.6, 3.7).
     try livesetup.settle(ctx.allocator, io, ctx.events, ctx.system, current);
@@ -103,6 +103,7 @@ pub fn runWith(ctx: Context, options: Options) !void {
     // An update stopped part-way is finished with the same .ziff, or the same packages: Zift
     // carries on. The half-updated game can't say its version, so it's taken as the one the build
     // is for.
+    try game.refuseHalfUnpacked(io, ctx.events, installed.folder);
     const unfinished = try game.unfinishedKind(io, ctx.events, installed.folder);
     // An update in steps that stopped, which this one carries on (spec 3.8).
     var carrying: ?state_mod.SteppedUpdate = null;
@@ -178,7 +179,7 @@ pub fn runWith(ctx: Context, options: Options) !void {
     };
     // Upstream never uses the logger (gui-design spec 10): its copy is made sure of first.
     const logger_out = try loggersetup.makeWay(setup.loggerContext(ctx), current, installed.folder, choice.selection.source);
-    try backupSaves(ctx, root);
+    try setup.backupSavesAndTidy(ctx, root);
     const built = try setup.prepare(ctx, current, choice.selection);
     // A new update replaces a record of an older one, which this isn't carrying on.
     if (carrying == null and current.stepped != null) {
@@ -695,20 +696,6 @@ fn neededUpdate(ctx: Context, commit_ctx: commits.Context, entries: []const cata
     return error.Reported;
 }
 
-/// Backs up `data/Persistent` as setup does, then keeps only the newest backups.
-fn backupSaves(ctx: Context, root: std.Io.Dir) !void {
-    try setup.backupSaves(ctx, root);
-    var backups = root.openDir(ctx.io, "backups", .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => |e| return e,
-    };
-    defer backups.close(ctx.io);
-    // Like setup's tidying up: one that fails only warns.
-    _ = players.pruneBackups(ctx.allocator, ctx.io, backups, players.kept_backups) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        ctx.events.say(.warning, "Couldn't remove all the old save backups in backups\\, so more than {d} are kept for now. You can delete the oldest Persistent-<date> folders yourself.", .{players.kept_backups});
-    };
-}
 
 /// `applied` is how many of the update files were applied (`setup.applyUpdate`). `carried`: this
 /// carried on an update in steps, so the game moved on whether or not files were applied just now.
@@ -2125,7 +2112,12 @@ test "a save backup that can't be removed is kept with a warning, and the update
     var data = try world.tmp.dir.openDir(io, "ZZZPSTools/data", .{});
     try players.writeSample(io, data, &.{1}, &.{"tester"});
     data.close(io);
-    for (1..12) |day| try world.tmp.dir.createDirPath(io, try std.fmt.allocPrint(allocator, "ZZZPSTools/backups/Persistent-2026-09-{d:0>2}_12-00-00", .{day}));
+    // Every backup holds another save: a copy would go before the oldest one.
+    for (1..12) |day| {
+        const folder = try std.fmt.allocPrint(allocator, "ZZZPSTools/backups/Persistent-2026-09-{d:0>2}_12-00-00", .{day});
+        try world.tmp.dir.createDirPath(io, folder);
+        try world.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/USD_1.bin", .{folder}), .data = folder });
+    }
     // The oldest backup has a file another program holds open.
     try world.tmp.dir.writeFile(io, .{ .sub_path = "ZZZPSTools/backups/Persistent-2026-09-01_12-00-00/open.bin", .data = "in use" });
     const held = try testing.holdOpen(allocator, try world.at("ZZZPSTools/backups/Persistent-2026-09-01_12-00-00/open.bin"));
@@ -2140,6 +2132,49 @@ test "a save backup that can't be removed is kept with a warning, and the update
     // The held file can't even be looked at, so check its folder is still there.
     var kept = try world.tmp.dir.openDir(io, "ZZZPSTools/backups/Persistent-2026-09-01_12-00-00", .{});
     kept.close(io);
+}
+
+test "updates that fail again and again back the same saves up once, so the older backups stay" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator);
+    defer world.deinit();
+    _ = try world.installed();
+    try world.tmp.dir.createDirPath(io, "ZZZPSTools/data");
+    var data = try world.tmp.dir.openDir(io, "ZZZPSTools/data", .{});
+    defer data.close(io);
+    try players.writeSample(io, data, &.{1}, &.{"tester"});
+    // Nine older backups of other saves: with this one, as many as are kept.
+    for (1..10) |day| {
+        const folder = try std.fmt.allocPrint(allocator, "ZZZPSTools/backups/Persistent-2026-09-{d:0>2}_12-00-00/SDK", .{day});
+        try world.tmp.dir.createDirPath(io, folder);
+        try world.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/passwd", .{folder}), .data = folder });
+    }
+    try testing.addNewerBattlestats(allocator, &world.fake, newer_server, newer_patch, "CNBetaWin3.3.4");
+    world.builds.fail = .server;
+
+    var first: Recorder = .init(allocator, &.{.{ .choose = 1 }});
+    try std.testing.expectError(error.Reported, run(world.context(&first), &.{}));
+    try std.testing.expect(first.saw("info: Saves backed up to backups\\Persistent-2026-09-28_19-15-17."));
+    for (0..2) |_| {
+        world.now += 60;
+        var again: Recorder = .init(allocator, &.{.{ .choose = 1 }});
+        try std.testing.expectError(error.Reported, run(world.context(&again), &.{}));
+        try std.testing.expect(again.saw("info: The saves are in backups\\Persistent-2026-09-28_19-15-17 already, and haven't changed since."));
+        try std.testing.expect(!again.saw("Saves backed up to"));
+    }
+    try std.testing.expect(world.exists("ZZZPSTools/backups/Persistent-2026-09-01_12-00-00/SDK/passwd"));
+    try std.testing.expect(!world.exists("ZZZPSTools/backups/Persistent-2026-09-28_19-16-17"));
+
+    // Saves that changed are backed up again, and the oldest backup makes room.
+    try players.writeSample(io, data, &.{ 1, 2 }, &.{ "tester", "friend" });
+    var changed: Recorder = .init(allocator, &.{.{ .choose = 1 }});
+    try std.testing.expectError(error.Reported, run(world.context(&changed), &.{}));
+    try std.testing.expect(changed.saw("info: Saves backed up to backups\\Persistent-2026-09-28_19-17-17."));
+    try std.testing.expect(!world.exists("ZZZPSTools/backups/Persistent-2026-09-01_12-00-00"));
+    try std.testing.expect(world.exists("ZZZPSTools/backups/Persistent-2026-09-28_19-15-17/SDK/passwd"));
 }
 
 test "update refuses a ZZZPSTools folder whose path is too long, as setup does" {
@@ -3752,4 +3787,17 @@ test "an update gets the newest names after the patch, and a site out of reach c
     const unreachable_line = std.mem.indexOf(u8, said, "info: Couldn't reach zzz.nanoka.cc for the newest names, so the ones ZZZPSTools already has are used.").?;
     try std.testing.expect(unreachable_line < std.mem.indexOf(u8, said, "Updated the server").?);
     try std.testing.expectEqualStrings(newer_server, (try world.state()).active.?.selection.server.commit);
+}
+
+test "update refuses a folder a full client is only partly unpacked into" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try setup.World.init(allocator);
+    defer world.deinit();
+    _ = try world.installed();
+    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "game/.zift-unpacking", .data = "{\"format\":1,\"archive\":\"D:\\\\client.zip\",\"size\":9,\"list_sha256\":\"00\",\"files\":3,\"done\":2}" });
+    var recorder: Recorder = .init(allocator, &.{});
+    try std.testing.expectError(error.Reported, run(world.context(&recorder), &.{}));
+    try std.testing.expect(recorder.saw("holds only part of a game: unpacking stopped after 2 of 3 files.\n"));
 }

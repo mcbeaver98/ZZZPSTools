@@ -1,6 +1,7 @@
 //! `settings.zon`: the window's own settings (theme, update notices, where the window sits).
 
 const std = @import("std");
+const swap = @import("../swap.zig");
 
 pub const file_name = "settings.zon";
 
@@ -53,7 +54,7 @@ pub fn save(io: std.Io, root: std.Io.Dir, settings: Settings) !void {
     try std.zon.stringify.serialize(settings, .{}, &writer.interface);
     try writer.interface.writeByte('\n');
     try writer.interface.flush();
-    try atomic.replace(io);
+    try swap.replace(io, &atomic);
 }
 
 /// "Updates for other servers" only counts while "Show new updates" is on.

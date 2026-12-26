@@ -73,15 +73,16 @@ ZZZPSTools downloads from these sites:
 - **git.xeondev.com:** the upstream Remielle server and its Thaumiel patch (unavailable for now; only an install already on Upstream uses it);
 - **gitlab.com:** the Kaysanrooms server and its patch (ZZZPSTools keeps a local copy of that repo, because gitlab.com allows 60 web requests an hour);
 - **ziglang.org:** Zig, which builds the server and the patch on your PC;
+- **nodejs.org:** Node.js for the combat logger, only when it isn't on your PC: first to look up the newest version (before ZZZPSTools asks you), then for the download;
 - **raw.githubusercontent.com and api.github.com:** the item names, and the check for a newer ZZZPSTools;
-- **zzz.nanoka.cc and zzz.gachabase.net:** names, rotations and pictures for the window. If they can't be reached, the window does without them; nothing else stops.
+- **zzz.nanoka.cc, zzz.gachabase.net and endgame.moe:** names, rotations and pictures for the window, and the newest rotations' buff texts. If they can't be reached, the window does without them; nothing else stops.
 
 ### 1. Find which site is blocked
 
 Paste this into PowerShell and press Enter:
 
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; foreach ($u in 'https://git.xeondev.com/api/v1/repos/remielle/thaumiel/branches?limit=50','https://gitea.com/api/v1/repos/analytics.moe/analytics-server/branches?limit=50','https://raw.githubusercontent.com/mcbeaver98/ZZZPSTools/main/data/names.json','https://gitlab.com/na-group9403544/kaysanrooms','https://ziglang.org/download/index.json') { try { "$((Invoke-WebRequest $u -UseBasicParsing).StatusCode)  $u" } catch { "FAILED  $u  $($_.Exception.Message)" } }
+[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; foreach ($u in 'https://git.xeondev.com/api/v1/repos/remielle/thaumiel/branches?limit=50','https://gitea.com/api/v1/repos/analytics.moe/analytics-server/branches?limit=50','https://raw.githubusercontent.com/mcbeaver98/ZZZPSTools/main/data/names.json','https://gitlab.com/na-group9403544/kaysanrooms','https://ziglang.org/download/index.json','https://nodejs.org/dist/index.json') { try { "$((Invoke-WebRequest $u -UseBasicParsing).StatusCode)  $u" } catch { "FAILED  $u  $($_.Exception.Message)" } }
 ```
 
 - **200:** that site works.
@@ -191,6 +192,17 @@ Before it changes anything, ZZZPSTools checks the game's files against what each
 
 ---
 
+## There isn't enough space to unpack a full client
+
+Unpacking normally needs room for the archive and the whole game together. For a `.zip`, answer yes to **"Delete the archive while unpacking?"** in Setup: the archive is used up as the game comes out, so a few GB free are enough.
+
+- **Setup asks "Delete the archive once the game is unpacked?" instead:** that archive can't be freed on the way. It's a `.tar.zst`, it's on another drive than the folder, the drive isn't NTFS, the file is marked read-only, or it has a second name (a hard link). For a `.zip` on another drive, move it to the drive the game goes to.
+- **"Another program has the archive open":** it can't be deleted while something else reads it, such as a download that's still sharing it, a copy, or an archive window. Close that program, then pick the archive again.
+- **"Part of ... is used up already":** you gave the archive with a new folder, but its game is half unpacked in another one. Don't delete it. Pick "Carry on unpacking".
+- **"Unpacking stopped: ... files are out":** keep the folder and the archive. If the drive was full, free some space. Then set up again and pick "Carry on unpacking".
+- **"The archive isn't there any more", or "isn't the archive this folder was being unpacked from":** put the original archive back where it was. Without it, the rest of the game can't be unpacked: delete the folder and download the game again.
+- **The archive is damaged:** nothing was changed, because it's checked before anything is freed. Download it again.
+
 ## I have an hdiff package, not a .ziff
 
 Game updates are often shared as an **hdiff package** instead of a `.ziff` file. It's a `.zip` or `.tar.zst` file (the kind HPack makes) with a file named `hdifffiles.txt` inside. ZZZPSTools takes either kind, so nothing needs converting.
@@ -228,6 +240,40 @@ What the menu choices do:
 - **A crash or power cut during the swap,** or a swap that failed and couldn't be put back, leaves some game files new and some not. `.\ZZZPSTools run`, `rollback`, `clean` and `verify` refuse until it's finished. Run `.\ZZZPSTools update` with the same package files, in the same order, and it finishes the swap from where it stopped.
 - **If it says it can't be finished,** install the game into a new folder with `.\ZZZPSTools setup` (pick "A full-client archive"). If you'd rather reinstall over the same folder, or unpack the backup into it, delete `.zift-package-update` and the `.zift-work` folders in the game folder afterwards: until they're gone, the commands keep refusing.
 
+## I shut Windows down with the game still open
+
+The ZZZPSTools window saves your game and stops the servers before Windows goes on. If that takes more than a few seconds, Windows shows ZZZPSTools with "Saving the game and stopping the servers…": let it finish, because **Shut down anyway** loses what you did since the last save. If you start the servers in a terminal (`ZZZPSTools run`), press **q** there before you shut down: a terminal can't hold Windows up.
+
+## The combat logger needs Node.js
+
+```
+The combat logger needs Node.js to make its files, and it isn't on this PC. Setup can download it, or get it from https://nodejs.org (the LTS version). If you've just installed it, close ZZZPSTools and open it again first.
+```
+
+The combat logger uses Node.js to make its files. Do one of these:
+- run Setup again (in a terminal, `ZZZPSTools setup`) and answer **Yes** when it asks to download Node.js (about 40 MB, into the game's `Combat Logs` folder; nothing is installed on the rest of the PC);
+- or install the LTS version from https://nodejs.org, then close ZZZPSTools and open it again (in a terminal, open a new window).
+
+You can play meanwhile, and your battles are still filed. ZZZPSTools leaves their loose files in `data\logs` (`data\battlestats` for Kaysanrooms) so the logger can catch up later. A battle in a later session can write over a loose file with the same number, so don't leave it too long.
+
+## The ZZZPSTools folder keeps getting bigger
+
+That's the combat logger, which Kaysanrooms always has: each battle takes about 70 MB. Nearly all of it is the logger's raw `.tsv` files, which nothing in ZZZPSTools reads. The logger marks them as hidden, so File Explorer doesn't show them unless you turn on **View > Show > Hidden items**.
+
+The battles are in your ZZZPSTools folder, under `data\battlestats` for Kaysanrooms and `data\logs` for Battle-stats. You can delete whole session folders you don't need any more, or only the `.tsv` files. In PowerShell, in your ZZZPSTools folder, this shows how much the `.tsv` files take, and deletes nothing:
+
+```powershell
+"{0:N0} MB" -f ((Get-ChildItem .\data\logs, .\data\battlestats -Recurse -Force -Filter *.tsv -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1MB)
+```
+
+This deletes the ones older than 30 days:
+
+```powershell
+Get-ChildItem .\data\logs, .\data\battlestats -Recurse -Force -Filter *.tsv -ErrorAction SilentlyContinue | Where-Object LastWriteTime -lt (Get-Date).AddDays(-30) | Remove-Item -Force
+```
+
+Keep the `.pb`, `_loadout.json`, `combat-log.json` and `battle.txt` files of the battles you want to see: the Battles screen shows a battle from them.
+
 ## Live audio: the voices went silent after I switched the voice language
 
 - **Why:** switching the voice language in the game's settings while you're logged in makes the game download its own voices for that language (about 100 to 250 MB) over live audio's. The beta's own voices are mostly silent.
@@ -239,8 +285,24 @@ What the menu choices do:
 
 The newest characters of the beta's own version usually stay silent with live audio, because their lines aren't in the finished live game yet, or are kept differently there. A few others can be silent too. Nothing is wrong with your files; turn live audio off (**a** in the terminal, or on Play) if you'd rather hear the beta's own voices for them.
 
+## Kaysanrooms downloads its voices again
+
+- **After a client update:** start the game from ZZZPSTools (Play, or `.\ZZZPSTools run`). It puts the voices back after the game has cleared them, so only voices that really changed are downloaded. Started any other way, the game downloads most of them again: about 9 GB with one voice language.
+- **The very first download** can't be skipped, because there's nothing to put back yet. The live game's voices can cover part of it: see "Kaysanrooms" in the README.
+- **After switching servers:** the held voices come back by themselves when you return to Kaysanrooms, unless you deleted them in Settings.
+- **"Version correction" stays on for minutes:** the game is waiting for its own download server. It keeps trying by itself.
+
 ## A character is locked in my save
 
 A save from an older version doesn't have the characters that were added later, so they show as locked. ZZZPSTools offers to add them: after a new build becomes active, or after importing a save, it asks for each player whether to add the characters their save is missing. The save is backed up first, and only the new characters are added, at Mindscape 0, level 60, with their skills at the highest level and nothing equipped.
 
 In the window, a locked character on the Character screen has an **Unlock** button, which does the same for that one character.
+
+## Put on says it went into the save file
+
+Loadout's **Put on** normally gives a character their gear while you play. In two cases it writes the gear into the player's save file instead, and the Activity says which:
+
+- **"UID 666 isn't logged in, so it goes into the save file.":** nothing is wrong. The character has it on the next time that player logs in. To see it happen in the game, log in first, then press **Put on**.
+- **"This server version can't put gear on while you play, so it goes into the save file. That kicks you from the game.":** the installed server is older than this feature (for Battle-stats, from before 9 December 2026). Log in again to see the gear. After an update of the server, **Put on** works while you play.
+
+The save is backed up first, and the message names the copy, such as `backups\USD_666-2026-12-25_01-14-48.bin`. To go back to it, stop the servers and pick that file under **Import a save** on the Saves screen. Nothing is deleted from a save: whatever came off is still in the inventory.

@@ -65,6 +65,89 @@ pub const Battle = struct {
 pub const Reading = struct {
     /// From the installed server's source; null reads every report as unreadable.
     fields: ?battlereport.Fields,
+    /// The combat logs read before, for a reader that reads the same battles again and again.
+    kept: ?*KeptLogs = null,
+};
+
+/// What each combat log came to, kept while the program runs. A log is a few MB of JSON, which
+/// takes far longer to read than the rest of its battle, and the window reads every battle again
+/// every ten seconds while the servers run.
+pub const KeptLogs = struct {
+    gpa: std.mem.Allocator,
+    mutex: std.Io.Mutex = .init,
+    found: std.AutoHashMapUnmanaged(Key, Numbers) = .empty,
+
+    /// The most agents a kept battle has; one with more is read each time.
+    const most_agents = 8;
+
+    /// The log's file as it was, and the team its damage was shared out to (0: nobody).
+    const Key = struct { file: std.Io.File.INode, size: u64, modified: i96, agents: [most_agents]u32, bangboo: u32 };
+
+    /// What the log adds to its battle; `damage` is by agent.
+    const Numbers = struct {
+        log: Read,
+        clock_s: ?f64,
+        enemy_hp: ?u64,
+        total_damage: ?u64,
+        damage: [most_agents]?u64,
+        bangboo: ?u64,
+
+        fn of(battle: Battle, agents: []const Agent) Numbers {
+            var numbers: Numbers = .{
+                .log = battle.log,
+                .clock_s = battle.clock_s,
+                .enemy_hp = battle.enemy_hp,
+                .total_damage = battle.total_damage,
+                .damage = @splat(null),
+                .bangboo = if (battle.bangboo) |one| one.damage else null,
+            };
+            for (agents, numbers.damage[0..agents.len]) |agent, *damage| damage.* = agent.damage;
+            return numbers;
+        }
+
+        fn giveTo(numbers: Numbers, battle: *Battle, agents: []Agent) void {
+            battle.log = numbers.log;
+            battle.clock_s = numbers.clock_s;
+            battle.enemy_hp = numbers.enemy_hp;
+            battle.total_damage = numbers.total_damage;
+            for (agents, numbers.damage[0..agents.len]) |*agent, damage| agent.damage = damage;
+            if (battle.bangboo) |*one| one.damage = numbers.bangboo;
+        }
+    };
+
+    pub fn init(gpa: std.mem.Allocator) KeptLogs {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(self: *KeptLogs) void {
+        self.found.deinit(self.gpa);
+    }
+
+    /// The key of the log in `dir` for this team; null when it can't be looked at, or the team
+    /// doesn't fit.
+    fn keyOf(io: std.Io, dir: std.Io.Dir, agents: []const Agent, bangboo: ?Bangboo) error{Canceled}!?Key {
+        if (agents.len > most_agents) return null;
+        const stat = dir.statFile(io, log_name, .{}) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return null,
+        };
+        var key: Key = .{ .file = stat.inode, .size = stat.size, .modified = stat.mtime.nanoseconds, .agents = @splat(0), .bangboo = if (bangboo) |one| one.id else 0 };
+        for (agents, key.agents[0..agents.len]) |agent, *id| id.* = agent.id;
+        return key;
+    }
+
+    fn get(self: *KeptLogs, io: std.Io, key: Key) ?Numbers {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.found.get(key);
+    }
+
+    /// With no memory for it, the log is read again next time.
+    fn put(self: *KeptLogs, io: std.Io, key: Key, numbers: Numbers) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.found.put(self.gpa, key, numbers) catch {};
+    }
 };
 
 /// The most of each file read; a file over its cap is unreadable.
@@ -159,27 +242,7 @@ pub fn readFolder(arena: std.mem.Allocator, scratch: std.mem.Allocator, io: std.
         agent.gear = loadout.find(found, agent.id);
     };
 
-    if (files.log) {
-        const file = try readCapped(scratch, io, dir, log_name, log_cap);
-        defer file.free(scratch);
-        battle.log = .unreadable;
-        if (file.bytes) |bytes| {
-            // The log's working data (every attacker, their skills) lives in an arena of its own,
-            // freed here: only its numbers are kept in `battle`.
-            var log_arena: std.heap.ArenaAllocator = .init(scratch);
-            defer log_arena.deinit();
-            const working = log_arena.allocator();
-            if (combatlog.parse(working, bytes)) |log| {
-                battle.log = .read;
-                battle.clock_s = log.clock_s;
-                battle.enemy_hp = if (log.enemy_hp) |hp| combatlog.whole(hp) else null;
-                battle.total_damage = try addDamage(working, log, agents.items, &battle.bangboo);
-            } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Unreadable => {},
-            }
-        }
-    }
+    if (files.log) try readLog(scratch, io, dir, reading.kept, &battle, agents.items);
     battle.agents = try agents.toOwnedSlice(arena);
 
     if (files.start) {
@@ -188,6 +251,35 @@ pub fn readFolder(arena: std.mem.Allocator, scratch: std.mem.Allocator, io: std.
         if (file.bytes) |text| battle.awake_ms = combatlog.times(text).awake_ms;
     }
     return battle;
+}
+
+/// The combat log in `dir`: the battle clock, the enemy's HP, and the damage of `battle`'s Bangboo
+/// and of `agents`. From `kept` when the same file was read for the same team before.
+fn readLog(scratch: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, kept: ?*KeptLogs, battle: *Battle, agents: []Agent) !void {
+    // Looked at before it's read: one written to meanwhile is kept under its older look, which
+    // nobody asks for again.
+    const key = if (kept != null) try KeptLogs.keyOf(io, dir, agents, battle.bangboo) else null;
+    if (key) |k| if (kept.?.get(io, k)) |numbers| return numbers.giveTo(battle, agents);
+
+    const file = try readCapped(scratch, io, dir, log_name, log_cap);
+    defer file.free(scratch);
+    battle.log = .unreadable;
+    const bytes = file.bytes orelse return;
+    // The log's working data (every attacker, their skills) lives in an arena of its own, freed
+    // here: only its numbers are kept in `battle`.
+    var log_arena: std.heap.ArenaAllocator = .init(scratch);
+    defer log_arena.deinit();
+    const working = log_arena.allocator();
+    if (combatlog.parse(working, bytes)) |log| {
+        battle.log = .read;
+        battle.clock_s = log.clock_s;
+        battle.enemy_hp = if (log.enemy_hp) |hp| combatlog.whole(hp) else null;
+        battle.total_damage = try addDamage(working, log, agents, &battle.bangboo);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unreadable => {},
+    }
+    if (key) |k| kept.?.put(io, k, .of(battle.*, agents));
 }
 
 /// Every battle in `logs` (data\logs): each session folder's battle folders, sessions newest
@@ -829,6 +921,45 @@ test "a combat log's working data isn't kept with the results" {
     try std.testing.expectEqual(Read.missing, plain.log);
     // The combat log adds only numbers to a `Battle`, so its results take no more room.
     try std.testing.expectEqual(without.end_index, with.end_index);
+}
+
+test "a combat log read before isn't read again until it changes, or its team does" {
+    var s: Scratch = undefined;
+    try s.start();
+    defer s.deinit();
+    const io = std.testing.io;
+    var kept: KeptLogs = .init(std.testing.allocator);
+    defer kept.deinit();
+    var reading = sampleReading();
+    reading.kept = &kept;
+    const name = "B01 2887 PHX-VEL-REM";
+    try s.battle(name, .{ .report = try s.report(), .loadout = team_loadout, .log = team_log });
+    const first = (try s.read(name, reading)).?;
+    try std.testing.expectEqual(@as(?u64, 4800), first.total_damage);
+    try std.testing.expectEqual(@as(?u64, 300), first.bangboo.?.damage);
+
+    // The same file, as long and from the same time: it's not opened, so nobody sees it's spoilt.
+    var folder = try s.session.openDir(io, name, .{});
+    defer folder.close(io);
+    const spoilt = try s.arena.allocator().alloc(u8, team_log.len);
+    @memset(spoilt, 'x');
+    try writeAt(folder, "combat-log.json", spoilt, logger_time);
+    try std.testing.expectEqualDeep(first, (try s.read(name, reading)).?);
+    // Without the ones kept, it's read as it is.
+    try std.testing.expectEqual(Read.unreadable, (try s.read(name, sampleReading())).?.log);
+    // Another team (the loadout's, in its own order and without the Bangboo): its damage isn't kept.
+    try std.testing.expectEqual(Read.unreadable, (try s.read(name, .{ .fields = null, .kept = &kept })).?.log);
+
+    // From another time, it's read again: spoilt, then mended.
+    try writeAt(folder, "combat-log.json", spoilt, logger_time + 1);
+    for (0..2) |_| {
+        const b = (try s.read(name, reading)).?;
+        try std.testing.expectEqual(Read.unreadable, b.log);
+        try std.testing.expectEqual(@as(?u64, null), b.total_damage);
+        try std.testing.expectEqual(@as(?u64, null), b.agents[0].damage);
+    }
+    try writeAt(folder, "combat-log.json", team_log, logger_time + 2);
+    try std.testing.expectEqualDeep(first, (try s.read(name, reading)).?);
 }
 
 test "a battle.txt over its 4 KiB cap gives no start" {

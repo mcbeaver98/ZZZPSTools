@@ -75,7 +75,9 @@ pub const repair_hint = "If it can't be finished, install the game into a new fo
 /// Refuses, saying how to finish it, when an update of the game in `folder` was stopped
 /// part-way: some files are updated and some aren't, until the same `.ziff`, or the same
 /// package files, finish it. For packages it also says how to get out when it can't be finished.
+/// A folder that a full client was only partly unpacked into is refused too (`refuseHalfUnpacked`).
 pub fn refuseUnfinished(io: std.Io, events: Events, folder: []const u8) !void {
+    try refuseHalfUnpacked(io, events, folder);
     const kind = (try unfinishedKind(io, events, folder)) orelse return;
     switch (kind) {
         .ziff => {
@@ -88,6 +90,20 @@ pub fn refuseUnfinished(io: std.Io, events: Events, folder: []const u8) !void {
             events.say(.info, "{s}", .{repair_hint});
         },
     }
+    return error.Reported;
+}
+
+/// Refuses a folder that a full client is only partly unpacked into: it can look like a whole game.
+pub fn refuseHalfUnpacked(io: std.Io, events: Events, folder: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const left = zift.unpackStopped(arena.allocator(), io, folder) catch |err| {
+        if (err != error.InvalidUnpackRecord) return err;
+        words.report(events, err);
+        return error.Reported;
+    } orelse return;
+    events.say(.failure, "{s} holds only part of a game: unpacking stopped after {d} of {d} files.", .{ folder, left.done, left.files });
+    events.say(.info, "Run `ZZZPSTools setup` and pick \"Carry on unpacking\", or \"A full-client archive\" with the same archive and folder.", .{});
     return error.Reported;
 }
 

@@ -15,6 +15,7 @@ const layout_mod = @import("layout.zig");
 const liveaudio = @import("liveaudio.zig");
 const livecopy = @import("livecopy.zig");
 const livesetup = @import("livesetup.zig");
+const heldvoices = @import("heldvoices.zig");
 const livewatch = @import("livewatch.zig");
 const lock = @import("lock.zig");
 const logs_mod = @import("logs.zig");
@@ -125,7 +126,7 @@ pub fn run(given: Context) !void {
         .selection = active.selection,
     };
 
-    try servers.takeLock(sctx, root, .run);
+    try servers.takeLockFor(sctx, root, &current, .run);
     defer lock.release(ctx.allocator, io, root, ctx.program.pid);
     // Made below, by `prepareLive`; declared first because `shown`'s last send reads it.
     var live: Live = .{};
@@ -138,8 +139,16 @@ pub fn run(given: Context) !void {
         .game_version = try checkClient(ctx, installed, active.selection, current),
         .patch_dir = try ctx.layout.path(ctx.allocator, &.{ "builds", active.folder, "patch" }),
     };
+    const kept_before = state_mod.loggerHash(current) orelse "";
     const logger_kept = try checkPatch(ctx, root, &current, where);
+    // A logger added just now (`--logger`, or a yes to keeping it, also a newer one over the old)
+    // is offered Node.js, once. The same one put back from ZZZPSTools' copy isn't.
+    const added = logger_kept and !std.mem.eql(u8, kept_before, state_mod.loggerHash(current) orelse "");
+    const node_said = added and
+        !try loggersetup.offerNode(loggerContext(ctx), installed.folder, active.selection.source);
     shown.state.logger = logger_kept;
+    // By `status`'s look for now: the launch, which puts a kept Node.js back, has the last word.
+    shown.state.node_missing = logger_kept and (node_said or !try nodeThere(ctx, installed.folder));
     // Live audio left in the game goes back first: the beta's check mustn't meet the live
     // files (live-audio spec 3.3).
     try livesetup.settle(ctx.allocator, io, ctx.events, ctx.system, current);
@@ -165,7 +174,10 @@ pub fn run(given: Context) !void {
     const description = sourcetable.of(active.selection.source);
     const has_logger = logger_kept or description.logger == .bundled;
     // The bundled logger gates the filing, so Play says it is active too.
-    if (description.logger == .bundled and battle_logs) shown.state.logger = true;
+    if (description.logger == .bundled and battle_logs) {
+        shown.state.logger = true;
+        shown.state.node_missing = !try nodeThere(ctx, installed.folder);
+    }
     var keeper: logger_mod.Logger = .{ .io = io, .game_folder = installed.folder, .system = ctx.system, .events = ctx.events, .battle_name = ctx.battleName() };
     if (has_logger and battle_logs) ctx.gate = keeper.gate();
     if (battle_logs and !names.report().checked(active.selection.client_version)) {
@@ -228,7 +240,7 @@ pub fn run(given: Context) !void {
             .game_version = where.game_version,
             .answered = where.game_version,
             .refused = "",
-            .node_warned = false,
+            .node_warned = try loggersetup.nodeMissing(loggerContext(ctx), installed.folder, active.selection.source),
             .bundled = true,
         };
         tellBundled(ctx, installed.folder, battle_folder) catch |err| {
@@ -249,16 +261,30 @@ pub fn run(given: Context) !void {
             .game_version = where.game_version,
             .answered = current.logger_answered,
             .refused = current.logger_refused,
-            .node_warned = try loggersetup.beforeLaunch(loggerContext(ctx), current, where, battle_logs),
+            .node_warned = try loggersetup.beforeLaunch(loggerContext(ctx), current, where, node_said),
         };
     }
+    // Play's card mustn't call a logger active that can't make its files.
+    if (status_watch) |watch| {
+        shown.state.node_missing = watch.node_warned;
+        shown.send();
+    }
+    // On Kaysanrooms a client update makes the game clear its voices as it starts (held-voices spec).
+    const voices: ?liveaudio.Paths = if (livesetup.importsVoices(current)) try liveaudio.paths(ctx.allocator, installed.folder, installed.exe_name) else null;
+    const clears = if (voices) |p| try heldvoices.begin(ctx.allocator, io, ctx.events, p) else false;
     try launch.start(ctx.allocator, ctx.system, ctx.events, ctx.layout.root, installed, try sourcetable.launcherFor(ctx.allocator, active.selection.source, active.selection.client_version));
     played = true;
     live.since_unix = ctx.system.unixNow() - 5;
     if (status_watch) |*watch| watch.since_unix = live.since_unix;
     // Something failing after the swap: the live audio comes out if the game has closed.
     errdefer endLive(ctx, &live, installed, false, &shown) catch {};
-    const ended = try play(ctx, sctx, root, helper, installed, names, if (battle_logs) &battles else null, &live, if (status_watch) |*watch| watch else null, &shown);
+    var held: ?heldvoices.Watch = if (voices) |p| .init(io, p, clears, live.since_unix) else null;
+    defer stopHeld(ctx, &held);
+    // Live audio, which has the only other job, isn't used on this server.
+    if (held) |*watch| ctx.system.repeat(watch.job(), heldvoices.Watch.every_ms) catch |err|
+        ctx.events.note("The voices aren't watched this time ({s}).", .{@errorName(err)});
+    const ended = try play(ctx, sctx, root, helper, installed, names, if (battle_logs) &battles else null, &live, if (held) |*watch| watch else null, if (status_watch) |*watch| watch else null, &shown);
+    stopHeld(ctx, &held);
     // Stopping the servers kicks everyone: from here on only `endLive` touches the files.
     stopWatch(ctx, &live);
     switch (ended) {
@@ -575,8 +601,13 @@ fn checkPinnedClient(ctx: Context, installed: state_mod.Game, version: []const u
     return clientpin.refuse(ctx.events, selection.source, selection.client_version, installed.folder, selection.server.commit, pin_file, .{ .other_version = version });
 }
 
+/// Whether the logger in `game_folder` will have Node.js, as `status` looks. Changes nothing.
+fn nodeThere(ctx: Context, game_folder: []const u8) !bool {
+    return logger_mod.nodeThere(ctx.allocator, ctx.io, ctx.system, ctx.layout, game_folder);
+}
+
 fn loggerContext(ctx: Context) loggersetup.Context {
-    return .{ .allocator = ctx.allocator, .io = ctx.io, .layout = ctx.layout, .events = ctx.events, .system = ctx.system };
+    return .{ .allocator = ctx.allocator, .io = ctx.io, .layout = ctx.layout, .net = ctx.net, .events = ctx.events, .system = ctx.system };
 }
 
 /// Reinstalls the patch files if one is missing or isn't the installed version. A combat logger
@@ -845,7 +876,7 @@ fn liveStage(live: Live, phase: RunState.Phase, game_running: bool, putting_back
 /// While the game runs: keys in this window, and a look at the game and the servers
 /// every 2 seconds.
 /// `report` keeps `run`'s state for a front end that shows it.
-fn play(ctx: Context, sctx: servers.Context, root: std.Io.Dir, helper: u32, installed: state_mod.Game, names: names_mod.Names, battles: ?*Battles, live: *Live, status_watch: ?*loggersetup.StatusWatch, report: *Shown) !Ended {
+fn play(ctx: Context, sctx: servers.Context, root: std.Io.Dir, helper: u32, installed: state_mod.Game, names: names_mod.Names, battles: ?*Battles, live: *Live, held: ?*heldvoices.Watch, status_watch: ?*loggersetup.StatusWatch, report: *Shown) !Ended {
     showKeys(ctx, battles, live);
     ctx.events.say(.info, "The servers also stop by themselves when the game closes.", .{});
 
@@ -883,6 +914,7 @@ fn play(ctx: Context, sctx: servers.Context, root: std.Io.Dir, helper: u32, inst
             else => {},
         };
         hearWatch(ctx, live, report);
+        if (held) |voices| sayHeld(ctx, voices);
         if (ctx.events.kickAsked()) |text| try kick(ctx, sctx, root, text);
         const now = ctx.system.now();
         if (now < next_look) continue;
@@ -1084,6 +1116,25 @@ fn hearWatch(ctx: Context, live: *Live, report: *Shown) void {
     const watch = live.watch orelse return;
     sayNews(ctx, live, watch, true);
     report.send();
+}
+
+/// Says that the voices were put back, once, and notes what went wrong.
+fn sayHeld(ctx: Context, watch: *heldvoices.Watch) void {
+    if (watch.trouble()) |err| ctx.events.note("The voices couldn't all be held or put back ({s}).", .{@errorName(err)});
+    const done = watch.news() orelse return;
+    if (done.back == done.cleared) {
+        ctx.events.say(.info, heldvoices.words.put_back, .{done.cleared});
+    } else ctx.events.say(.info, heldvoices.words.put_back_some, .{ done.cleared, done.back });
+}
+
+/// Ends the voices' watch, if it's still on, and says what it did last.
+fn stopHeld(ctx: Context, held: *?heldvoices.Watch) void {
+    if (held.*) |*watch| {
+        ctx.system.stopRepeat();
+        sayHeld(ctx, watch);
+        watch.deinit();
+    } else return;
+    held.* = null;
 }
 
 /// Ends the watch, if there's one, and says what it did last, without what to do next: the
@@ -2130,6 +2181,76 @@ test "run is refused while another run is active, and servers left by a closed r
     try std.testing.expectEqual(@as(usize, 2), world.system.signals);
 }
 
+/// Changes state.zon as another ZZZPSTools would, once, the first time the server is asked something.
+const Meddler = struct {
+    world: *World,
+    change: *const fn (*state_mod.State) void,
+    done: bool = false,
+
+    fn hook(self: *Meddler) @FieldType(testing.FakeCtl, "on_command") {
+        return .{ .context = self, .call = call };
+    }
+
+    fn call(context: *anyopaque) anyerror!void {
+        const self: *Meddler = @ptrCast(@alignCast(context));
+        if (self.done) return;
+        self.done = true;
+        const io = std.testing.io;
+        var root = try self.world.tmp.dir.openDir(io, "ZZZPSTools", .{});
+        defer root.close(io);
+        var current = try state_mod.load(self.world.allocator, io, root);
+        self.change(&current);
+        try state_mod.save(io, root, current);
+    }
+};
+
+test "what another window saved while run waited for the lock is kept" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator, &.{1});
+    defer world.deinit();
+    // Servers an earlier run left: they're stopped first, which can take a while.
+    try world.tmp.dir.writeFile(io, .{ .sub_path = "ZZZPSTools/run.lock", .data = ".{ .command = .run, .pid = 900, .program = \"ZZZPSTools.exe\", .helper = 901 }" });
+    world.system.leftover_helper = 901;
+    var meddler: Meddler = .{ .world = world, .change = struct {
+        fn change(current: *state_mod.State) void {
+            current.answers.last_uid = 777;
+        }
+    }.change };
+    world.ctl.on_command = meddler.hook();
+    // Not the console choice saved before, so this run saves state.zon too.
+    var recorder: Recorder = .init(allocator, &.{ .{ .yes_no = true }, .{ .yes_no = false }, .{ .yes_no = false } });
+    try world.run(&recorder, .{});
+    try std.testing.expect(meddler.done);
+    const saved = try world.state();
+    try std.testing.expect(!saved.answers.show_console);
+    try std.testing.expectEqual(@as(?u32, 777), saved.answers.last_uid);
+}
+
+test "run is refused when another window changed the setup while it waited for the lock" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator, &.{1});
+    defer world.deinit();
+    try world.tmp.dir.writeFile(io, .{ .sub_path = "ZZZPSTools/run.lock", .data = ".{ .command = .run, .pid = 900, .program = \"ZZZPSTools.exe\", .helper = 901 }" });
+    world.system.leftover_helper = 901;
+    var meddler: Meddler = .{ .world = world, .change = struct {
+        fn change(current: *state_mod.State) void {
+            current.active.?.folder = "another-build";
+        }
+    }.change };
+    world.ctl.on_command = meddler.hook();
+    var recorder: Recorder = .init(allocator, &.{.{ .yes_no = true }});
+    try std.testing.expectError(error.Reported, world.run(&recorder, .{ .console = false, .logs = false }));
+    try std.testing.expect(recorder.saw("failure: What's installed was changed in another ZZZPSTools window while this one waited, so nothing was done. Try again."));
+    try std.testing.expect(!world.exists("ZZZPSTools/run.lock"));
+    try std.testing.expectEqualStrings("another-build", (try world.state()).active.?.folder);
+}
+
 test "a changed patch file is reinstalled before starting" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2562,6 +2683,352 @@ test "Node.js in the logger's own tools folder counts" {
     try world.run(&recorder, .{ .console = false, .logs = false });
     try std.testing.expect(!recorder.saw("needs Node.js"));
     try std.testing.expect(recorder.saw("info: The combat logger is on."));
+}
+
+const node_warning = "warning: The combat logger needs Node.js";
+
+/// Hides Node.js from `world`, and serves a pretend nodejs.org to download it from.
+fn withoutNode(world: *World) !void {
+    world.system.no_node = true;
+    world.net.record_urls = true;
+    try world.tmp.dir.createDirPath(std.testing.io, "scratch");
+    const scratch = try std.fs.path.join(world.allocator, &.{ std.fs.path.dirname(world.game).?, "scratch" });
+    try testing.addNode(world.allocator, std.testing.io, &world.net, scratch, &testing.node_files);
+}
+
+/// Puts a Node.js that was downloaded earlier in `world`'s toolchain folder.
+fn writeKeptNode(world: *World) !void {
+    const io = std.testing.io;
+    try world.tmp.dir.createDirPath(io, "ZZZPSTools/toolchain/node/v26.15.1");
+    try world.tmp.dir.writeFile(io, .{ .sub_path = "ZZZPSTools/toolchain/node/v26.15.1/node.exe", .data = "pretend node" });
+    try world.tmp.dir.writeFile(io, .{ .sub_path = "ZZZPSTools/toolchain/node/v26.15.1/LICENSE", .data = "pretend licence" });
+}
+
+/// Puts a file where the logger's own Node.js folder belongs, so none can be put in the game.
+fn blockNodeFolder(world: *World) !void {
+    try world.tmp.dir.createDirPath(std.testing.io, "game/Combat Logs/.tools");
+    try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "game/Combat Logs/.tools/node", .data = "in the way" });
+}
+
+fn askedNodeSite(world: *World) bool {
+    for (world.net.urls.items) |url| {
+        if (std.mem.startsWith(u8, url, "https://nodejs.org/")) return true;
+    }
+    return false;
+}
+
+/// A world with a logger that was kept, then turned off: only ZZZPSTools' copy has it.
+fn withLoggerOff(allocator: std.mem.Allocator) !*World {
+    const world = try World.init(allocator, &.{1});
+    errdefer world.deinit();
+    _ = try world.keepLogger("a");
+    var off: Recorder = .init(allocator, &.{});
+    try world.run(&off, .{ .console = false, .logs = false, .logger = false });
+    world.system = .{};
+    return world;
+}
+
+test "--logger offers Node.js, and starts with it in" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try withLoggerOff(allocator);
+    defer world.deinit();
+    try withoutNode(world);
+    var recorder: Recorder = .init(allocator, &.{.{ .yes_no = true }});
+    try world.run(&recorder, .{ .console = false, .logs = false, .logger = true });
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(recorder.asked("Download Node.js 26.15.1"));
+    try std.testing.expect(recorder.saw("info: Node.js 26.15.1 is in the game's Combat Logs folder now"));
+    try std.testing.expect(recorder.saw("info: The combat logger is on."));
+    try std.testing.expect(!recorder.saw(node_warning));
+    try std.testing.expect(world.exists("game/Combat Logs/.tools/node/node.exe"));
+    try std.testing.expect(world.system.launched_at != null);
+}
+
+test "--logger with Node.js there asks and requests nothing about it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try withLoggerOff(allocator);
+    defer world.deinit();
+    try withoutNode(world);
+    world.system.no_node = false;
+    var recorder: Recorder = .init(allocator, &.{});
+    try world.run(&recorder, .{ .console = false, .logs = false, .logger = true });
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(!recorder.asked("Node.js"));
+    try std.testing.expect(!recorder.saw("Node.js"));
+    try std.testing.expect(!askedNodeSite(world));
+    try std.testing.expect(recorder.saw("info: The combat logger is on."));
+}
+
+test "a No to Node.js at run warns once and still starts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try withLoggerOff(allocator);
+    defer world.deinit();
+    try withoutNode(world);
+    var recorder: Recorder = .init(allocator, &.{.{ .yes_no = false }});
+    try world.run(&recorder, .{ .console = false, .logs = false, .logger = true });
+    try std.testing.expect(recorder.finished());
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, recorder.log.written(), node_warning));
+    try std.testing.expect(!recorder.saw("The combat logger is on."));
+    try std.testing.expect(!world.exists("game/Combat Logs/.tools/node/node.exe"));
+    try std.testing.expect(world.system.launched_at != null);
+}
+
+test "a logger kept at run is offered Node.js" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.init(allocator, &.{1});
+    defer world.deinit();
+    _ = try world.dropLogger("a");
+    try withoutNode(world);
+    var recorder: Recorder = .init(allocator, &.{ .{ .yes_no = true }, .{ .yes_no = true } });
+    try world.run(&recorder, .{ .console = false, .logs = false });
+    try std.testing.expect(recorder.finished());
+    const questions = recorder.questions.written();
+    const keep = std.mem.indexOf(u8, questions, "Keep the combat logger?").?;
+    try std.testing.expect(keep < std.mem.indexOf(u8, questions, "Download Node.js").?);
+    try std.testing.expect(world.exists("game/Combat Logs/.tools/node/node.exe"));
+    try std.testing.expect(!recorder.saw(node_warning));
+}
+
+test "a newer logger kept over the old one is offered Node.js" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.init(allocator, &.{1});
+    defer world.deinit();
+    _ = try world.keepLogger("a");
+    const newer = try world.dropLogger("b");
+    try withoutNode(world);
+    var recorder: Recorder = .init(allocator, &.{ .{ .yes_no = true }, .{ .yes_no = true } });
+    try world.run(&recorder, .{ .console = false, .logs = false });
+    try std.testing.expect(recorder.asked("Keep the combat logger?"));
+    try std.testing.expectEqualStrings(newer, try world.recordedDll());
+    try std.testing.expect(recorder.asked("Download Node.js 26.15.1"));
+    try std.testing.expect(recorder.finished());
+    try std.testing.expect(world.exists("game/Combat Logs/.tools/node/node.exe"));
+    try std.testing.expect(!recorder.saw(node_warning));
+}
+
+test "the same logger put back from the copy is only warned about" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.init(allocator, &.{1});
+    defer world.deinit();
+    _ = try world.keepLogger("a");
+    try world.tmp.dir.deleteFile(std.testing.io, "game/thaumiel.dll");
+    try withoutNode(world);
+    var recorder: Recorder = .init(allocator, &.{.{ .yes_no = true }});
+    try world.run(&recorder, .{ .console = false, .logs = false });
+    try std.testing.expect(recorder.asked("Put the combat logger back? [yes]"));
+    try std.testing.expect((try world.state()).combat_logger);
+    try std.testing.expect(!recorder.asked("Node.js"));
+    try std.testing.expect(!askedNodeSite(world));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, recorder.log.written(), node_warning));
+}
+
+test "a logger that was already on is only warned about" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.init(allocator, &.{1});
+    defer world.deinit();
+    _ = try world.keepLogger("a");
+    try withoutNode(world);
+    var recorder: Recorder = .init(allocator, &.{});
+    try world.run(&recorder, .{ .console = false, .logs = false });
+    try std.testing.expect(!recorder.asked("Node.js"));
+    try std.testing.expect(!askedNodeSite(world));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, recorder.log.written(), node_warning));
+}
+
+test "a kept Node.js goes back in when Combat Logs was deleted" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+    const world = try World.init(allocator, &.{1});
+    defer world.deinit();
+    _ = try world.keepLogger("a");
+    try writeKeptNode(world);
+    try world.tmp.dir.deleteTree(io, "game/Combat Logs");
+    try withoutNode(world);
+    var recorder: Recorder = .init(allocator, &.{});
+    try world.run(&recorder, .{ .console = false, .logs = false });
+    try std.testing.expect(!recorder.asked("Node.js"));
+    try std.testing.expect(!askedNodeSite(world));
+    try std.testing.expect(!recorder.saw(node_warning));
+    try std.testing.expect(recorder.saw("info: The combat logger is on."));
+    try std.testing.expect(world.exists("game/Combat Logs/.tools/node/node.exe"));
+}
+
+test "Kaysanrooms without Node.js warns before the game starts, and only once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for ([_]sourcetable.Source{ .kaysanrooms, .kaysanrooms_no_voices }) |source| {
+        const world = try World.initKaysan(allocator, &.{1}, source);
+        defer world.deinit();
+        world.ctl.prepared = .{ .ok = true, .output = try world.prepared() };
+        world.system.no_node = true;
+        world.statusOnLaunch("Combat logger: ON\r\nSummaries: OFF - Node.js was not found.\r\n");
+        var recorder: Recorder = .init(allocator, &.{});
+        try world.run(&recorder, no_questions);
+        const said = recorder.log.written();
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, node_warning));
+        try std.testing.expect(std.mem.indexOf(u8, said, node_warning).? < std.mem.indexOf(u8, said, "Starting the game.").?);
+        try std.testing.expect(recorder.saw("stay loose in data\\battlestats"));
+        try std.testing.expect(!recorder.saw("The combat logger says it can't make its files."));
+        try std.testing.expect(!recorder.asked("Node.js"));
+    }
+}
+
+/// Whether the states reported while the game ran say Node.js is missing: all of them alike.
+fn nodeShownMissing(recorder: *Recorder) !bool {
+    var running: ?bool = null;
+    for (recorder.states.items) |reported| {
+        if (reported.phase != .running) continue;
+        if (running) |before| try std.testing.expectEqual(before, reported.node_missing);
+        running = reported.node_missing;
+    }
+    return running orelse error.NeverRan;
+}
+
+test "Play's state says when the logger can't make its files without Node.js" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for ([_]bool{ true, false }) |missing| {
+        const kaysan = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+        defer kaysan.deinit();
+        kaysan.ctl.prepared = .{ .ok = true, .output = try kaysan.prepared() };
+        kaysan.system.no_node = missing;
+        var bundled: Recorder = .init(allocator, &.{});
+        try kaysan.run(&bundled, no_questions);
+        try std.testing.expectEqual(missing, try nodeShownMissing(&bundled));
+
+        const world = try World.init(allocator, &.{1});
+        defer world.deinit();
+        _ = try world.keepLogger("a");
+        world.system.no_node = missing;
+        var kept: Recorder = .init(allocator, &.{});
+        try world.run(&kept, .{ .console = false, .logs = false });
+        try std.testing.expectEqual(missing, try nodeShownMissing(&kept));
+    }
+}
+
+/// Two worlds on a PC without Node.js on PATH: Kaysanrooms with its own logger, and Battle-stats
+/// with a kept one.
+fn loggerWorlds(allocator: std.mem.Allocator) ![2]*World {
+    const kaysan = try World.initKaysan(allocator, &.{1}, .kaysanrooms);
+    kaysan.ctl.prepared = .{ .ok = true, .output = try kaysan.prepared() };
+    const kept = try World.init(allocator, &.{1});
+    _ = try kept.keepLogger("a");
+    for ([_]*World{ kaysan, kept }) |world| world.system.no_node = true;
+    return .{ kaysan, kept };
+}
+
+/// Every state with a logger says whether Node.js is `missing`, from before the game starts.
+fn expectNodeShown(recorder: *Recorder, missing: bool) !void {
+    var starting = false;
+    for (recorder.states.items) |state| {
+        try std.testing.expectEqual(state.logger and missing, state.node_missing);
+        starting = starting or (state.logger and state.phase == .starting);
+    }
+    try std.testing.expect(starting);
+}
+
+test "Play's state never calls a logger active that lacks Node.js, from the first one on" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    // One kept in the toolchain folder goes back in before the launch, so it isn't missing.
+    for ([_]bool{ false, true }) |kept| {
+        for (try loggerWorlds(allocator)) |world| {
+            defer world.deinit();
+            if (kept) try writeKeptNode(world);
+            var recorder: Recorder = .init(allocator, &.{});
+            try world.run(&recorder, .{ .console = false, .logs = false });
+            try expectNodeShown(&recorder, !kept);
+        }
+    }
+}
+
+test "Node.js that couldn't be copied in after a Yes is missing in Play's state from the first one on" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.init(allocator, &.{1});
+    defer world.deinit();
+    _ = try world.dropLogger("a");
+    try withoutNode(world);
+    try blockNodeFolder(world);
+    var recorder: Recorder = .init(allocator, &.{ .{ .yes_no = true }, .{ .yes_no = true } });
+    try world.run(&recorder, .{ .console = false, .logs = false });
+    try std.testing.expect(recorder.saw("warning: Node.js couldn't be put in the game's Combat Logs folder."));
+    try expectNodeShown(&recorder, true);
+}
+
+test "a kept Node.js that can't go back in is on Play's card before the game starts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const Launch = struct {
+        recorder: *Recorder,
+        shown: ?RunState = null,
+
+        fn call(context: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.shown = self.recorder.lastState();
+        }
+    };
+    for (try loggerWorlds(allocator)) |world| {
+        defer world.deinit();
+        try writeKeptNode(world);
+        try blockNodeFolder(world);
+        var recorder: Recorder = .init(allocator, &.{});
+        var launch_: Launch = .{ .recorder = &recorder };
+        world.system.on_launch = .{ .context = &launch_, .call = Launch.call };
+        try world.run(&recorder, .{ .console = false, .logs = false });
+        try std.testing.expect(recorder.saw("warning: Node.js couldn't be put in the game's Combat Logs folder."));
+        try std.testing.expect(launch_.shown.?.logger and launch_.shown.?.node_missing);
+    }
+}
+
+test "without a logger, run says nothing about Node.js" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try World.init(allocator, &.{1});
+    defer world.deinit();
+    try withoutNode(world);
+    var recorder: Recorder = .init(allocator, &.{});
+    try world.run(&recorder, .{ .console = false, .logs = false });
+    try std.testing.expect(!recorder.asked("Node.js"));
+    try std.testing.expect(!recorder.saw("Node.js"));
+    try std.testing.expect(!askedNodeSite(world));
+    try std.testing.expect(!try nodeShownMissing(&recorder));
+}
+
+test "a Stop while run looks up Node.js starts no servers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const world = try withLoggerOff(allocator);
+    defer world.deinit();
+    world.system.no_node = true;
+    try world.net.failWith("https://nodejs.org/", .{ .err = error.Interrupted }, 1);
+    var recorder: Recorder = .init(allocator, &.{});
+    try std.testing.expectError(error.Interrupted, world.run(&recorder, .{ .console = false, .logs = false, .logger = true }));
+    try std.testing.expectEqual(@as(usize, 0), world.system.helper_argv.len);
+    try std.testing.expect(world.system.launched_at == null);
 }
 
 test "a logger that doesn't fit, tried anyway, says so instead of the on line" {
@@ -6817,5 +7284,297 @@ test "Kaysanrooms runs without live audio's swap" {
             try std.testing.expect(recorder.saw("  a  Turn live audio off or on (it's on now)."));
             try std.testing.expectEqualStrings("live sfx", at_close.seen.?);
         }
+    }
+}
+
+/// A Kaysanrooms player whose game clears its voices, and checks its files, at set times.
+const VoiceGame = struct {
+    world: *World,
+    a: std.mem.Allocator,
+    p: liveaudio.Paths,
+    /// The game's voices, and what's held.
+    voices: []const u8,
+    held: []const u8,
+    persistent: []const u8,
+    record: []const u8,
+    /// What the game deletes at its clean-up.
+    clears: []const []const u8 = &.{},
+    /// The voices there when the game was launched, and when it checked its files.
+    at_launch: []const u8 = "not looked",
+    at_check: []const u8 = "not looked",
+
+    const all = [_][]const u8{ "Full\\A.pck", "Full\\En\\X.pck", "Full\\Jp\\B.pck", "Min\\Minimum.pck" };
+
+    /// With A, B and Min in the game; the client's record fits.
+    fn init(allocator: std.mem.Allocator, source: catalog.Source) !*VoiceGame {
+        const world = try World.initKaysan(allocator, &.{1}, source);
+        world.ctl.prepared = .{ .ok = true, .output = try world.prepared() };
+        const p = try liveaudio.paths(allocator, world.game, "ZenlessZoneZeroBeta.exe");
+        const self = try allocator.create(VoiceGame);
+        self.* = .{
+            .world = world,
+            .a = allocator,
+            .p = p,
+            .voices = try std.fs.path.join(allocator, &.{ p.persistent, "Windows" }),
+            .held = try heldvoices.folder(allocator, p),
+            .persistent = try std.fs.path.join(allocator, &.{ p.data, "Persistent" }),
+            .record = "",
+        };
+        const streaming = try std.fs.path.join(allocator, &.{ p.data, "StreamingAssets" });
+        for ([_][]const u8{ "res_version", "silence_version", "data_version", "audio_version" }) |name| try writeIn(streaming, name, name);
+        self.record = heldvoices.clientRecord(allocator, std.testing.io, p).?;
+        try self.wrote(self.record, -1000);
+        for ([_][]const u8{ "Full\\A.pck", "Full\\Jp\\B.pck", "Min\\Minimum.pck" }) |rel| try writeIn(self.voices, rel, rel);
+        world.system.on_launch = .{ .context = self, .call = launched };
+        return self;
+    }
+
+    fn at(self: *VoiceGame, ms: i64, call: Player.Call) testing.FakeSystem.Moment {
+        return .{ .at = ms, .context = self, .call = call };
+    }
+
+    fn from(context: *anyopaque) *VoiceGame {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn there(self: *VoiceGame, folder: []const u8) ![]const u8 {
+        var found: std.ArrayList([]const u8) = .empty;
+        for (all) |rel| {
+            _ = std.Io.Dir.cwd().statFile(std.testing.io, try std.fs.path.join(self.a, &.{ folder, rel }), .{}) catch continue;
+            try found.append(self.a, std.fs.path.stem(rel));
+        }
+        return std.mem.join(self.a, " ", found.items);
+    }
+
+    fn remove(self: *VoiceGame, rels: []const []const u8) !void {
+        for (rels) |rel| try std.Io.Dir.cwd().deleteFile(std.testing.io, try std.fs.path.join(self.a, &.{ self.voices, rel }));
+    }
+
+    fn launched(context: *anyopaque) anyerror!void {
+        const self = from(context);
+        self.at_launch = try self.there(self.voices);
+    }
+
+    /// The game's clean-up after a client update, then its new record.
+    fn clear(context: *anyopaque) anyerror!void {
+        const self = from(context);
+        try self.remove(self.clears);
+        try self.wrote(self.record, 0);
+    }
+
+    /// The client's record, written `seconds` from now.
+    fn wrote(self: *VoiceGame, record: []const u8, seconds: i64) !void {
+        try writeIn(self.persistent, "base_version_hash", record);
+        try liveaudio.setModified(self.a, std.testing.io, self.persistent, "base_version_hash", self.world.system.system().unixNow() + seconds);
+    }
+
+    /// The game's file check: what's there by then is what it doesn't download.
+    fn check(context: *anyopaque) anyerror!void {
+        const self = from(context);
+        self.at_check = try self.there(self.voices);
+        for ([_][]const u8{ "KDelResource", "res_category_launcher" }) |name| {
+            try writeIn(self.persistent, name, "done");
+            try liveaudio.setModified(self.a, std.testing.io, self.persistent, name, self.world.system.system().unixNow());
+        }
+    }
+
+    /// The player takes a voice out in the game.
+    fn takeOut(context: *anyopaque) anyerror!void {
+        try from(context).remove(&.{"Full\\A.pck"});
+    }
+};
+
+fn heldLine(allocator: std.mem.Allocator, comptime line: []const u8, args: anytype) ![]const u8 {
+    return std.fmt.allocPrint(allocator, "info: " ++ line ++ "\n", args);
+}
+
+test "Play puts the voices back after a client update" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const game_ = try VoiceGame.init(a, .kaysanrooms);
+    defer game_.world.deinit();
+    try game_.wrote("1_2_3_4", -1000);
+    game_.clears = &.{ "Full\\A.pck", "Min\\Minimum.pck" };
+    game_.world.system.moments = &.{ game_.at(6_000, VoiceGame.clear), game_.at(26_000, VoiceGame.check) };
+    var recorder: Recorder = .init(a, &.{});
+    try game_.world.run(&recorder, no_questions);
+    try std.testing.expectEqualStrings("A B Minimum", game_.at_check);
+    try std.testing.expectEqual(@as(usize, 1), times(&recorder, try heldLine(a, heldvoices.words.put_back, .{2})));
+    try std.testing.expectEqualStrings("A B Minimum", try game_.there(game_.held));
+    try std.testing.expect(!heldvoices.waiting(a, std.testing.io, game_.p));
+    try std.testing.expect(game_.world.system.job == null);
+}
+
+test "an unchanged client is left alone, and a voice taken out in the game stays out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const game_ = try VoiceGame.init(a, .kaysanrooms);
+    defer game_.world.deinit();
+    // English was held last time, and taken out in the game after that session's check.
+    try writeIn(game_.voices, "Full\\En\\X.pck", "x");
+    try heldvoices.hold(a, std.testing.io, game_.p);
+    try game_.remove(&.{"Full\\En\\X.pck"});
+    game_.world.system.moments = &.{ game_.at(8_000, VoiceGame.takeOut), game_.at(10_000, VoiceGame.check) };
+    var recorder: Recorder = .init(a, &.{});
+    try game_.world.run(&recorder, no_questions);
+    try std.testing.expectEqualStrings("A B Minimum", game_.at_launch);
+    try std.testing.expectEqualStrings("B Minimum", game_.at_check);
+    try std.testing.expectEqualStrings("B Minimum", try game_.there(game_.voices));
+    try std.testing.expectEqualStrings("B Minimum", try game_.there(game_.held));
+    try std.testing.expect(!recorder.saw("voice files"));
+}
+
+test "coming back from another server puts the voices in before the start" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const game_ = try VoiceGame.init(a, .kaysanrooms);
+    defer game_.world.deinit();
+    try heldvoices.hold(a, std.testing.io, game_.p);
+    // What leaving Kaysanrooms and a session on another server leave.
+    try heldvoices.wait(a, std.testing.io, game_.p);
+    try game_.remove(&.{ "Full\\A.pck", "Full\\Jp\\B.pck" });
+    game_.world.system.moments = &.{game_.at(10_000, VoiceGame.check)};
+    var recorder: Recorder = .init(a, &.{});
+    try game_.world.run(&recorder, no_questions);
+    try std.testing.expectEqualStrings("A B Minimum", game_.at_launch);
+    try std.testing.expect(recorder.saw(try heldLine(a, heldvoices.words.came_back, .{2})));
+    try std.testing.expect(!heldvoices.waiting(a, std.testing.io, game_.p));
+}
+
+test "a session that ends before the check changes nothing held" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const game_ = try VoiceGame.init(a, .kaysanrooms);
+    defer game_.world.deinit();
+    try heldvoices.hold(a, std.testing.io, game_.p);
+    try game_.wrote("1_2_3_4", -1000);
+    game_.clears = &.{"Full\\A.pck"};
+    game_.world.system.moments = &.{game_.at(6_000, VoiceGame.clear)};
+    game_.world.system.game_closes_after = 12_000;
+    var recorder: Recorder = .init(a, &.{});
+    try game_.world.run(&recorder, no_questions);
+    try std.testing.expectEqualStrings("A B Minimum", try game_.there(game_.held));
+    try std.testing.expectEqualStrings("A B Minimum", try game_.there(game_.voices));
+}
+
+test "the voices' watch ends with the session, however it ends" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Ends = enum { stopped, servers_ended, never_started };
+    for (std.enums.values(Ends)) |ends| {
+        const game_ = try VoiceGame.init(a, .kaysanrooms);
+        defer game_.world.deinit();
+        try game_.wrote("1_2_3_4", -1000);
+        var recorder: Recorder = .init(a, if (ends == .stopped) &.{.{ .yes_no = true }} else &.{});
+        switch (ends) {
+            .stopped => {
+                game_.world.system.keys = &.{.{ .at = 7_000, .key = 'q' }};
+                try game_.world.run(&recorder, no_questions);
+            },
+            .servers_ended => {
+                game_.world.system.helper_ends = .{ .after = 20_000, .code = 13 };
+                try std.testing.expectError(error.Reported, game_.world.run(&recorder, no_questions));
+            },
+            .never_started => {
+                game_.world.system.game_starts_after = null;
+                try std.testing.expectError(error.Reported, game_.world.run(&recorder, no_questions));
+            },
+        }
+        try std.testing.expect(game_.world.system.launched_at != null);
+        try std.testing.expect(game_.world.system.job == null);
+        try std.testing.expectEqualStrings("A B Minimum", try game_.there(game_.held));
+    }
+}
+
+test "the other servers hold nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const game_ = try VoiceGame.init(a, .kaysanrooms_no_voices);
+    defer game_.world.deinit();
+    try game_.wrote("1_2_3_4", -1000);
+    game_.world.system.moments = &.{game_.at(10_000, VoiceGame.check)};
+    var recorder: Recorder = .init(a, &.{});
+    try game_.world.run(&recorder, no_questions);
+    try std.testing.expectEqualStrings("", try game_.there(game_.held));
+    try std.testing.expect(!recorder.saw("voice files"));
+}
+
+test "voices that can't all go back are said" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const game_ = try VoiceGame.init(a, .kaysanrooms);
+    defer game_.world.deinit();
+    try game_.wrote("1_2_3_4", -1000);
+    // A folder where the copy of Minimum.pck is made.
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, try std.fs.path.join(a, &.{ game_.voices, "Min\\Minimum.pck.zzzps-part" }));
+    game_.clears = &.{ "Full\\A.pck", "Min\\Minimum.pck" };
+    game_.world.system.moments = &.{game_.at(6_000, VoiceGame.clear)};
+    var recorder: Recorder = .init(a, &.{});
+    try game_.world.run(&recorder, no_questions);
+    try std.testing.expect(recorder.saw(try heldLine(a, heldvoices.words.put_back_some, .{ 2, 1 })));
+    try std.testing.expectEqualStrings("A B", try game_.there(game_.voices));
+}
+
+test "a language taken out in the game doesn't come back with a client update" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const game_ = try VoiceGame.init(a, .kaysanrooms);
+    defer game_.world.deinit();
+    // English was held last session, and taken out in the game after that session's check.
+    try writeIn(game_.voices, "Full\\En\\X.pck", "x");
+    try heldvoices.hold(a, std.testing.io, game_.p);
+    try game_.remove(&.{"Full\\En\\X.pck"});
+    try game_.wrote("1_2_3_4", -1000);
+    game_.clears = &.{"Full\\A.pck"};
+    game_.world.system.moments = &.{ game_.at(6_000, VoiceGame.clear), game_.at(26_000, VoiceGame.check) };
+    var recorder: Recorder = .init(a, &.{});
+    try game_.world.run(&recorder, no_questions);
+    try std.testing.expectEqualStrings("A B Minimum", game_.at_check);
+    try std.testing.expect(recorder.saw(try heldLine(a, heldvoices.words.put_back, .{1})));
+}
+
+test "voices the game cleared while ZZZPSTools was gone go back at the next start" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const game_ = try VoiceGame.init(a, .kaysanrooms);
+    defer game_.world.deinit();
+    // The start after an update: ZZZPSTools was closed right after it launched the game.
+    try game_.wrote("1_2_3_4", -1000);
+    var cut_short: Recorder = .init(a, &.{});
+    try std.testing.expect(try heldvoices.begin(a, std.testing.io, cut_short.events(), game_.p));
+    try game_.remove(&.{ "Full\\A.pck", "Full\\Jp\\B.pck" });
+    try game_.wrote(game_.record, -500);
+    game_.world.system.moments = &.{game_.at(10_000, VoiceGame.check)};
+    var recorder: Recorder = .init(a, &.{});
+    try game_.world.run(&recorder, no_questions);
+    try std.testing.expectEqualStrings("A B Minimum", game_.at_launch);
+}
+
+test "voices the game's check refuses are let go before the download needs their space" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ true, false }) |updated| {
+        const game_ = try VoiceGame.init(a, .kaysanrooms);
+        defer game_.world.deinit();
+        if (updated) try game_.wrote("1_2_3_4", -1000);
+        game_.clears = &.{ "Full\\A.pck", "Full\\Jp\\B.pck" };
+        // Its check finds A changed on the server, deletes it and starts to download; it isn't done
+        // when the game closes.
+        const refuses = game_.at(20_000, VoiceGame.takeOut);
+        game_.world.system.moments = if (updated) &.{ game_.at(6_000, VoiceGame.clear), refuses } else &.{refuses};
+        game_.world.system.game_closes_after = 30_000;
+        var recorder: Recorder = .init(a, &.{});
+        try game_.world.run(&recorder, no_questions);
+        try std.testing.expectEqualStrings("B Minimum", try game_.there(game_.held));
     }
 }

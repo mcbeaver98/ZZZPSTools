@@ -112,7 +112,7 @@ pub fn mainStats(discs: []const Disc) [3]?u32 {
 
 pub const Rolls = struct { key: u32, rolls: u32 };
 
-/// Substat rolls summed by stat, most first. Ties follow `order` (the Discset screen's); a key not
+/// Substat rolls summed by stat, most first. Ties follow `order` (the Loadout screen's); a key not
 /// in it comes after those with the same count, lowest key first. A stat with no rolls is left out.
 pub fn rolls(allocator: std.mem.Allocator, discs: []const Disc, order: []const u32) ![]Rolls {
     var out: std.ArrayList(Rolls) = .empty;
@@ -258,7 +258,7 @@ test "main stats are slots 4, 5 and 6" {
     try std.testing.expectEqualSlices(?u32, &.{ 11102, null, null }, &mainStats(find(l, 1561).?.discs));
 }
 
-test "substats are summed as rolls, most first, ties in the Discset order" {
+test "substats are summed as rolls, most first, ties in the Loadout order" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

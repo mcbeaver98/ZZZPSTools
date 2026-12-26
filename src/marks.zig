@@ -134,6 +134,25 @@ pub fn hiddenTitle(title: []const u8) bool {
     return title.len == 0 or std.mem.eql(u8, title, "TBD") or std.mem.endsWith(u8, title, "_Title");
 }
 
+/// A buff text that isn't one yet: the game's own key for it ("69015407_Description"), or "TBD".
+pub fn hiddenText(text: []const Span) bool {
+    if (text.len != 1) return false;
+    const only = std.mem.trim(u8, text[0].text, " \r\n");
+    if (std.mem.eql(u8, only, "TBD")) return true;
+    const id = std.mem.cutSuffix(u8, only, "_Description") orelse return false;
+    for (id) |c| if (!std.ascii.isDigit(c)) return false;
+    return id.len != 0;
+}
+
+test "a buff text that's only the game's key for it" {
+    for ([_][]const u8{ "69015407_Description", "TBD", " 9_Description\n" }) |text| try std.testing.expect(hiddenText(&.{.{ .text = text }}));
+    for ([_][]const u8{ "", "_Description", "x9_Description", "Read 69015407_Description.", "Description", "TBD later", "· Fire DMG +15%" }) |text| {
+        try std.testing.expect(!hiddenText(&.{.{ .text = text }}));
+    }
+    try std.testing.expect(!hiddenText(&.{}));
+    try std.testing.expect(!hiddenText(&.{ .{ .text = "9_Description" }, .{ .text = " and more" } }));
+}
+
 fn expectSpans(want: []const Span, got: []const Span) !void {
     try std.testing.expectEqual(want.len, got.len);
     for (want, got) |w, g| {

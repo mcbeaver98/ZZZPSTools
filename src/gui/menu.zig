@@ -28,7 +28,7 @@ pub const screens = [_]Screen{
     .{ .id = "character", .label = "Character", .group = .change, .needs = .servers, .script = "screens/character.js" },
     .{ .id = "wengine", .label = "W-Engine", .group = .change, .needs = .servers, .script = "screens/wengine.js" },
     .{ .id = "drivedisc", .label = "Drive disc", .group = .change, .needs = .servers, .script = "screens/drivedisc.js" },
-    .{ .id = "discset", .label = "Discset", .group = .change, .needs = .servers, .script = "screens/discset.js" },
+    .{ .id = "loadout", .label = "Loadout", .group = .change, .needs = .servers, .script = "screens/loadout.js" },
     .{ .id = "rotations", .label = "Shiyu Defense / Deadly Assault", .group = .change, .needs = .servers, .script = "screens/rotations.js" },
     .{ .id = "update", .label = "Update", .group = .manage, .script = "screens/update.js" },
     .{ .id = "setup", .label = "Setup", .group = .manage, .script = "screens/setup.js" },
@@ -192,7 +192,7 @@ test "the menu keeps the spec's order and groups" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const list = try entries(arena.allocator(), .{ .set_up = true });
-    const order = [_][]const u8{ "play", "battles", "character", "wengine", "drivedisc", "discset", "rotations", "update", "setup", "saves", "settings" };
+    const order = [_][]const u8{ "play", "battles", "character", "wengine", "drivedisc", "loadout", "rotations", "update", "setup", "saves", "settings" };
     try std.testing.expectEqual(order.len, list.len);
     for (order, list) |id, entry| try std.testing.expectEqualStrings(id, entry.id);
     try std.testing.expectEqual(Group.top, list[0].group);
@@ -206,7 +206,7 @@ test "the menu keeps the spec's order and groups" {
     try std.testing.expectEqualStrings("screens/character.js", list[2].script.?);
     try std.testing.expectEqualStrings("screens/wengine.js", list[3].script.?);
     try std.testing.expectEqualStrings("screens/drivedisc.js", list[4].script.?);
-    try std.testing.expectEqualStrings("screens/discset.js", list[5].script.?);
+    try std.testing.expectEqualStrings("screens/loadout.js", list[5].script.?);
     try std.testing.expectEqualStrings("screens/rotations.js", list[6].script.?);
 }
 
@@ -292,7 +292,7 @@ test "the facts event is the JSON the page draws" {
         "{\"id\":\"character\",\"label\":\"Character\",\"group\":\"change\",\"script\":\"screens/character.js\",\"off\":false,\"hint\":null,\"dot\":false}," ++
         "{\"id\":\"wengine\",\"label\":\"W-Engine\",\"group\":\"change\",\"script\":\"screens/wengine.js\",\"off\":false,\"hint\":null,\"dot\":false}," ++
         "{\"id\":\"drivedisc\",\"label\":\"Drive disc\",\"group\":\"change\",\"script\":\"screens/drivedisc.js\",\"off\":false,\"hint\":null,\"dot\":false}," ++
-        "{\"id\":\"discset\",\"label\":\"Discset\",\"group\":\"change\",\"script\":\"screens/discset.js\",\"off\":false,\"hint\":null,\"dot\":false}," ++
+        "{\"id\":\"loadout\",\"label\":\"Loadout\",\"group\":\"change\",\"script\":\"screens/loadout.js\",\"off\":false,\"hint\":null,\"dot\":false}," ++
         "{\"id\":\"rotations\",\"label\":\"Shiyu Defense / Deadly Assault\",\"group\":\"change\",\"script\":\"screens/rotations.js\",\"off\":false,\"hint\":null,\"dot\":false}," ++
         "{\"id\":\"update\",\"label\":\"Update\",\"group\":\"manage\",\"script\":\"screens/update.js\",\"off\":false,\"hint\":null,\"dot\":false}," ++
         "{\"id\":\"setup\",\"label\":\"Setup\",\"group\":\"manage\",\"script\":\"screens/setup.js\",\"off\":false,\"hint\":null,\"dot\":false}," ++

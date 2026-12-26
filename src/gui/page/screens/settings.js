@@ -78,9 +78,19 @@
     return parts.section("Combat logger", parts.row(loggerWords[l.state] || String(l.state), note, buttons));
   }
 
+  // Kaysanrooms' voices that only the held copies have now, on any server.
+  function heldVoices() {
+    if (!facts.held) return "";
+    const busy = facts.busy || null;
+    return parts.row("Held voices", facts.held + " of Kaysanrooms' voices, kept in the game folder so the game doesn't download them again.",
+      parts.button("Delete", "settings.task", { off: !!busy, title: busy, arg: "voices.delete" }));
+  }
+
   function liveAudio() {
     const live = facts.live_audio;
-    if (!live) return "";
+    const held = heldVoices();
+    const heldAlone = held ? parts.section("Voices", held) : "";
+    if (!live) return heldAlone;
     const busy = facts.busy || null;
     // The reason it's on comes first: it's the one the player can fix from here.
     const why = live.on ? "Turn live audio off to delete it." : busy;
@@ -91,10 +101,10 @@
       const put = parts.button("Put in the live game's voices", "settings.task", { off: !!busy, title: busy, arg: "voices.import" });
       const voices = parts.row("The live game's voices", live.note, put);
       const copy = live.copy ? parts.row("The live audio copy", "A " + live.copy + " copy in the game folder.", del) : "";
-      return parts.section("Voices", voices + copy);
+      return parts.section("Voices", voices + copy + held);
     }
     const note = "A " + live.copy + " copy in the game folder." + (live.on ? " Turn live audio off on Play to delete it." : "");
-    return parts.section("Live audio", parts.row("The live game's audio", note, del));
+    return parts.section("Live audio", parts.row("The live game's audio", note, del)) + heldAlone;
   }
 
   function about() {
@@ -106,6 +116,7 @@
       "Kodie and Chewwy: live audio follows the method of their LiveAudio script.",
       "kowa: the Battles screen.",
       "zzz.nanoka.cc and zzz.gachabase.net: names, rotations and pictures.",
+      "endgame.moe: the newest rotations' buff texts.",
     ];
     const notice = "ZZZPSTools is not affiliated with or endorsed by HoYoverse. Zenless Zone Zero and its characters, names and artwork are trademarks and copyright of COGNOSPHERE PTE. LTD.";
     // A newer ZZZPSTools, when a check has heard of one, with Update ZZZPSTools, or its download

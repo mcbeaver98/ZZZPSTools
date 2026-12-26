@@ -30,6 +30,18 @@ ZZZPSTools and the programs it builds aren't signed, so Windows asks before it r
 
 **Smart App Control** (Windows Security > App & browser control) has to be off or in evaluation. When it's on, it blocks the programs ZZZPSTools builds on your PC: the build itself (Windows says "Part of this app has been blocked"), then the server and the patch. So Setup, Update and Play stop and say so. It can switch itself from evaluation to on later. Whether to turn it off is up to you: it guards against untrusted apps, and on older versions of Windows 11 it can't be turned back on without reinstalling Windows.
 
+## Unpacking a full client
+
+When you don't have the game yet, `setup` can unpack a full client for you: pick "A full-client archive (.zip or .tar.zst) to unpack", then give the archive and an empty folder. It then asks whether to delete the archive. No keeps it.
+
+- **A `.zip` on the same drive as the folder, on NTFS (the usual kind):** "Delete the archive while unpacking?" With yes, the whole archive is checked first: for damage, and that it holds the client your version needs. Then its space is freed bit by bit as the game comes out, so you need only a few GB free instead of room for the game a second time. `setup` says how much. Once it has started, the archive is only good for carrying on: no other program can open it any more.
+- **A `.tar.zst`, or an archive on another drive:** "Delete the archive once the game is unpacked?" It needs room for the whole game next to the archive.
+- **An archive another program has open** isn't deleted: close that program and pick the archive again if you want it gone.
+
+The archive is deleted for good, not moved to the Recycle Bin.
+
+**If it's stopped part-way** (Ctrl+C, a full drive, a power cut) while the archive is being used up, keep both the folder and the archive. Run `setup` again and pick "Carry on unpacking". Until it's finished, every command refuses the folder, because it holds only part of a game. The file `.zift-unpacking` in it says how far it got.
+
 ## Commands
 
 In PowerShell, type them as `.\ZZZPSTools <command>` in the ZZZPSTools folder.
@@ -47,21 +59,24 @@ In PowerShell, type them as `.\ZZZPSTools <command>` in the ZZZPSTools folder.
 
   Pressing Enter takes "Stay on this commit" for a commit picked on purpose. Otherwise it takes the newest game version when there is one, else the newest server and patch, else it keeps the build.
 
-  `ZZZPSTools update --commit <id> [<file>...]` installs that commit of the installed server's branch without showing the list. The id is 7 to 40 characters (0-9 and a-f). A commit made for a newer game version than yours needs the update file to it: give it after the id, or you're asked for it. `ZZZPSTools update <file>...` uses those files instead of asking "Install which?" (the menu before the update still appears). Packages that don't change the game's version (a voice package, say) are applied to the installed version without building anything. Your saves are backed up first (the last 10 backups are kept), and nothing changes until the new version has built. If a `.ziff` update is stopped part-way (Ctrl+C, a crash), or a crash cuts an hdiff package's swap short, run the same command again with the same file or files to finish it; until then the game can't be started. A package update stopped before its swap changes nothing, and Ctrl+C during the swap lets it finish (see "If it's stopped part-way" below).
-- `ZZZPSTools rollback`: switch back to the build before the last update; run it again to switch forward. Not possible once an update file (a `.ziff` or hdiff packages) has updated the game, because that can't be undone. Going back to a commit that isn't the newest of its branch counts as picking it on purpose: `update` then offers to stay on it (see "Older commits" below).
-- `ZZZPSTools import-save <file>`: use a save file (`USD_<number>.bin`) as a player's save. That player must have logged in once and closed the game first. The save it replaces goes to `backups\`. If the save is missing characters this build has, it asks whether to add them; the save is backed up first.
+  `ZZZPSTools update --commit <id> [<file>...]` installs that commit of the installed server's branch without showing the list. The id is 7 to 40 characters (0-9 and a-f). A commit made for a newer game version than yours needs the update file to it: give it after the id, or you're asked for it. `ZZZPSTools update <file>...` uses those files instead of asking "Install which?" (the menu before the update still appears). Packages that don't change the game's version (a voice package, say) are applied to the installed version without building anything. Your saves are backed up first (10 backups are kept: past that, copies of the same save go first, then the oldest; saves that haven't changed since the newest one aren't copied again), and nothing changes until the new version has built. If a `.ziff` update is stopped part-way (Ctrl+C, a crash), or a crash cuts an hdiff package's swap short, run the same command again with the same file or files to finish it; until then the game can't be started. A package update stopped before its swap changes nothing, and Ctrl+C during the swap lets it finish (see "If it's stopped part-way" below).
+- `ZZZPSTools rollback`: switch back to the build before the last update; run it again to switch forward. Your saves are backed up first, as `update` does. Not possible once an update file (a `.ziff` or hdiff packages) has updated the game, because that can't be undone. Going back to a commit that isn't the newest of its branch counts as picking it on purpose: `update` then offers to stay on it (see "Older commits" below).
+- `ZZZPSTools import-save <file>`: use a save file (`USD_<number>.bin`) as a player's save. That player must have logged in once and closed the game first. The save it replaces goes to `backups\`. A file that can't be read as a save is asked about before anything changes. If the save is missing characters this build has, it asks whether to add them; the save is backed up first.
 - `ZZZPSTools logs`: show the newest battle's folder, selected in its session folder (Battle-stats and Kaysanrooms; see "Battle logs" below). `ZZZPSTools logs --site` also opens ZZZ Combat Analytics.
 - `ZZZPSTools clean`: remove files in the game's StreamingAssets folder that the game's own file list (`pkg_version`) doesn't name, such as leftovers from older versions. It shows them and asks first.
 - `ZZZPSTools verify`: check that every game file is there and undamaged. It reads the whole game, so it takes a while, and changes nothing.
 - `ZZZPSTools status`: show what's installed, available updates, the game and its players. A commit picked on purpose is marked "picked on purpose" with the newest commit named, and in place of the lines about available updates it says `ZZZPSTools update` offers the newest when you want it.
 - `ZZZPSTools live-audio [on|off]`: play the beta with the live game's voices and sounds, or stop (see "Live audio" below). With nothing after it, it says whether live audio is on and asks.
+- `ZZZPSTools voices [yes|delete]`: on Kaysanrooms, put the live game's voices into the beta before you log in; `yes` doesn't ask. `delete`, on any server, deletes the voices kept for Kaysanrooms (see "Kaysanrooms" below).
 - `ZZZPSTools update-tool`: update ZZZPSTools itself to the newest release (see "Updating ZZZPSTools itself" above). The new version is used from the next command. `status` names it when a newer release is out.
 
-`update`, `rollback`, `import-save`, `clean`, `verify`, `live-audio` and `update-tool` refuse while the servers are running (stop them with **q** first), and only one of them runs at a time.
+`update`, `rollback`, `import-save`, `clean`, `verify`, `live-audio`, `voices` and `update-tool` refuse while the servers are running (stop them with **q** first), and only one of them runs at a time.
 
 ### The window
 
 Double-clicking `ZZZPSTools.exe` opens the ZZZPSTools window. `ZZZPSTools gui` opens it from a terminal. Every command above still works in a terminal.
+
+**Loadout** (under Change, once the servers run) gears up a character in one place. Pick one, and what they have on is loaded. Change their W-Engine, the two disc sets, the main stats and the rolls, and it shows the stats the game will show. **Put on** then gives them all of it while you play. When the player isn't logged in, or the installed server is too old for that, it goes into their save file instead, which is backed up first. Rolls keep to the TC standard (28 added rolls, at most 14 on one substat); untick **TC standard** to go past it.
 
 ### Updating the game
 
@@ -185,9 +200,10 @@ Picking the commit that's installed now installs nothing: "That's the commit ins
   - At the end, `run` says how many battle logs the session made and where.
   - Nothing is overwritten, and a log leaves `data\logs` only after a byte-identical copy is in its folder. If a battle can't be filed, ZZZPSTools says so, leaves its files where they are and tries again at the next `run`. `run` doesn't start the servers while a battle log has no copy and can't be filed, because the new session would overwrite it.
   - The first `run` of this version also puts the battle logs of the older, date-named session folders into battle folders, keeping those folders' names. The older names are in UTC, so they don't line up with the new ones.
-  - The score comes from a field of the game's report that was checked on CNBetaWin3.3.4, CNBetaWin3.4.1 and CNBetaWin3.4.2. On another game version, `run` says so once when it starts. If a battle folder's score doesn't match the game's results screen, report it.
+  - The score comes from a field of the game's report that was checked on CNBetaWin3.3.4, CNBetaWin3.4.1 to 3.4.3 and CNBetaWin3.5.3. On another game version, `run` says so once when it starts. If a battle folder's score doesn't match the game's results screen, report it.
   - `ZZZPSTools logs` and **l** show the newest battle's folder, selected in its session folder.
 - **Stopping safely:** use **q**, or close the game. Closing the server console stops the servers without saving first.
+- **Shutting Windows down, or signing out,** with the servers still running: the ZZZPSTools window saves and stops them first, which can hold Windows up for a few seconds. A terminal can't do that, so press **q** there first.
 - **Starting the game** needs one "Yes" in a Windows permission prompt, because the patch's launcher (`remielle.exe`, or `kaysan.exe` on Kaysanrooms) needs administrator rights.
 - **Questions:** `run` asks whether to show the server console and whether to save server logs, and remembers the answers. `--console` / `--no-console` and `--logs` / `--no-logs` answer them in advance.
 
@@ -234,6 +250,18 @@ Kaysanrooms is a third server, from Kayson (gitlab.com/na-group9403544/kaysanroo
 - **Kaysanrooms** is the branch `kaysanroomswithparse`. It imports the live game's voice files before your first login, so live audio is hidden there. Do that through Setup, Settings > Voices, or `ZZZPSTools voices [yes]`.
 - **Kaysanrooms (no voices)** is the branch `main`. It has no voice downloads and different game fixes, and it keeps live audio.
 
+Putting the live game's voices in, on Kaysanrooms:
+- **Which files:** those the beta lacks. They come from live audio's copy when it has them (as links, which take no extra space), else from the live game, copied. No file of the beta's is replaced.
+- **The live game must be the version Kaysanrooms takes its voices from.** ZZZPSTools checks that first: from an older or newer live game nothing is copied, and it says which it is.
+- **Finding the live game:** the usual folders are looked in. If it isn't found, `ZZZPSTools voices` and the button in Settings ask for its folder.
+- **`rollback`** to a Kaysanrooms build offers the voices again when live audio on the other server has taken them out.
+
+Keeping the voices through a client update, on Kaysanrooms:
+- **Why:** when the client changes (3.5.2 to 3.5.3, say), the game clears most of its voices as it starts and downloads them again, though they're the same: 8.6 of 10.2 GB with one language.
+- **What ZZZPSTools does:** Play and `run` keep a second name (a hard link) of each voice file in `held-voices` in the game folder. When the game has cleared its voices, they're put back before it checks its files, and it says "The game cleared 87 voice files after its update. ZZZPSTools put them back, so they aren't downloaded again." A voice that really changed is still downloaded, and one you took out in the game stays out. This covers every voice language you have, with or without the live game, and only when the game is started from ZZZPSTools.
+- **Space:** none extra while you're on Kaysanrooms. On another server the game deletes its Kaysanrooms voices, and the held ones then take their full 10 to 25 GB, and go back in when you return. A file that the other server also has, such as its own voice pack, is still downloaded again. Settings shows their size with a **Delete** button; `ZZZPSTools voices delete` does the same.
+- **The game's drive must be NTFS.** On one that can't hold hard links nothing is held, and the game downloads its voices as it would without ZZZPSTools.
+
 Both need:
 - **Python 3**, which runs its file server. Get it from <https://www.python.org/downloads/> and tick "Add python.exe to PATH" in its installer. The Microsoft Store's `python` shortcut doesn't count. Without it, Setup says "Kaysanrooms needs Python 3, and it isn't installed on this PC (the Microsoft Store's python shortcut doesn't count), so nothing was changed." and `run` says the same with "to run" and "so nothing was started".
 - **Port 18080** to be free, for that file server. When it isn't, `run` names the program holding it and says "Close that program, then run `ZZZPSTools run` again. If it's remielle-dpsv.exe, remielle-sdksv.exe, remielle-gamesv.exe or python.exe, servers started some other way are still running."
@@ -243,7 +271,7 @@ Both need:
 Also:
 - Battles are filed from `data\battlestats` into `data\battlestats\<session>\B..` folders. The server's own raw captures in `data\logs\battlestats` are left alone. The Battles screen lists the selected server's battles.
 - Rotations show in the game straight away, without logging in again.
-- Its combat logger is part of its patch (a prebuilt one, in `kaysan_ui_<digits>.dll`), so Setup asks nothing about it. See "Combat logger" below.
+- Its combat logger is part of its patch: a prebuilt one, in `zzzanalpromax.dll` from CNBetaWin3.5.3 (up to 3.5.2, in `kaysan_ui_<digits>.dll`). There is no logger to choose; Setup only asks to download Node.js for it when that's missing. See "Combat logger" below.
 - ZZZPSTools keeps a local copy of the Kaysanrooms repo in `mirrors\kaysanrooms\`, because gitlab.com allows only 60 web requests an hour.
 
 ## Combat logger
@@ -253,9 +281,17 @@ A combat logger is a custom `thaumiel.dll` that records every hit of a battle in
 - `ZZZPSTools run --logger` and `--no-logger` turn it on or off;
 - everything it makes is copied into each battle's folder (see "Battle logs" above).
 
+**Each battle with a logger takes about 70 MB.** Nearly all of that is the logger's raw captures: `.tsv` files, which it marks as hidden. Neither ZZZPSTools nor ZZZ Combat Analytics reads those, so to free space you can delete the ones in old battle folders (`data\logs`, or `data\battlestats` on Kaysanrooms); FAQ.md has a command that does it. Keep the `.pb`, `_loadout.json`, `combat-log.json` and `battle.txt` files: the Battles screen shows a battle from them.
+
 **Kaysanrooms** has a prebuilt logger as part of its patch, so there is nothing to set up: Settings and `status` show it as "part of Kaysanrooms", and ZZZPSTools copies its report into each battle folder, as it does for a kept logger. It also needs Node.js to make its files.
 
-A logger needs Node.js on the PC to make its files, and one made for another game version switches itself off. With the upstream Remielle server it's never used: the normal `thaumiel.dll` goes back in, and ZZZPSTools keeps its copy of the logger.
+A logger needs Node.js to make its files. When Node.js isn't on the PC, ZZZPSTools offers to download it (about 40 MB from nodejs.org, checked against nodejs.org's own checksum) into `Combat Logs\.tools\node\` in the game folder. Nothing is installed on the rest of the PC, and there's no administrator prompt. On disk, Node.js takes about 100 MB in the game folder and another 100 MB in `toolchain/node/` in the ZZZPSTools folder, so another game folder needs no second download.
+- It asks during `setup` (also when you keep the logger you have), when `run --logger` turns the logger on, when you answer Yes to keeping a logger that `run` asks about, and on **Turn it on** and **Use a newer file…** in Settings.
+- On Kaysanrooms, `setup` asks too.
+- If you say No, the logger stays in but can't make its files, and the battles' loose files stay in `data\logs` (`data\battlestats` on Kaysanrooms) until it can. `setup` asks again next time.
+- When Node.js is missing, `run` says so before the game starts, and Play shows it on its card.
+
+A logger made for another game version switches itself off. With the upstream Remielle server it's never used: the normal `thaumiel.dll` goes back in, and ZZZPSTools keeps its copy of the logger.
 
 ## Where it keeps things
 
@@ -263,19 +299,19 @@ Everything stays in the folder holding `ZZZPSTools.exe`:
 - `state.zon`;
 - `settings.zon`, the window's own settings (theme, and whether to show new updates);
 - `webview/`, the window's own browser data;
-- `toolchain/` (Zig);
+- `toolchain/` (Zig, and Node.js in `toolchain/node/` once ZZZPSTools has downloaded it for the combat logger);
 - `sources/` and `builds/`;
 - `data/` (the servers' saves, and Battle-stats' battle logs in `data/logs`: a folder per session, with a folder per battle in it, such as `data/logs/2026-10-22_14-45-10/B01 53028 PHX-VEL-REM/`; see "Battle logs" above; Kaysanrooms' battles go in `data\battlestats\<session>\B..` folders the same way);
 - `server-logs/` (only when server logs are on);
-- `backups/`: saves backed up by `setup` and `update` (`Persistent-<date>` folders) and by `import-save` and the character unlock (`USD_<uid>-<date>.bin` files; a second backup in the same second gets `-2`). To restore one, stop the servers, then copy a folder's contents back into `data\Persistent`, or use `ZZZPSTools import-save` with a file;
+- `backups/`: saves backed up by `setup`, `update` and `rollback` (`Persistent-<date>` folders) and by `import-save`, the character unlock and Loadout's **Put on** (`USD_<uid>-<date>.bin` files; a second backup in the same second gets `-2`). To restore one, stop the servers, then copy a folder's contents back into `data\Persistent`, or use `ZZZPSTools import-save` with a file. To keep a `Persistent-<date>` folder for good, rename it: a renamed one is never tidied away;
 - `names.json`, the last downloaded list of names (once one has been downloaded);
-- `gameinfo.json` and `images/`, the window's names, rotations and pictures from zzz.nanoka.cc and zzz.gachabase.net. They're downloaded again when missing, so both are safe to delete;
+- `gameinfo.json` and `images/`, the window's names, rotations and pictures from zzz.nanoka.cc and zzz.gachabase.net, and the newest rotations' buff texts from endgame.moe. They're downloaded again when missing, so both are safe to delete;
 - `commits.zon`, what ZZZPSTools has read about server and patch commits (their game versions and the like), so the next commit list loads quickly. It is only a cache: if it is missing or damaged it is read again, and it is safe to delete;
 - `ZZZPSTools.log`, with the one before it as `ZZZPSTools.log.old`: what the last commands showed and found out. When a command fails, its last line points to this file; send it when asking for help. It contains folder paths, which include your Windows user name;
 - `mirrors/`: ZZZPSTools' local copy of the Kaysanrooms repo (`mirrors\kaysanrooms\`), so gitlab.com's limit of 60 web requests an hour doesn't get in the way. It is downloaded again when missing, so it is safe to delete;
 - `run.lock`, while `run`, `setup`, `update`, `rollback`, `import-save`, `clean`, `verify` or `live-audio` is active. The window's Settings buttons take it too while they work.
 
-The game stays where you put it. Besides its own files, `setup` and `update` put `remielle.exe` and `thaumiel.dll` there (Battle-stats), or `kaysan.exe`, `kaysan_base_<digits>.dll` and `kaysan_ui_<digits>.dll` (Kaysanrooms). With live audio on, the game folder also holds `live-audio` (the copy of the live audio, and second names for the beta's own audio files), and while you play the beta's audio files are swapped for the live ones; they're put back when the game closes. Updating with hdiff packages can also leave `<package name>_backup.tar.zst` (if you ticked Back up). While a package update runs, the game folder holds a file named `.zift-package-update`; it's removed when the update ends, and stays only after a crash during the swap or a swap that couldn't be put back (see "If it's stopped part-way" above). Zift's work folders (`.zift-work`, `.zift-work-<number>`) in the game folder are temporary, though `.zift-work` also remembers which files an update left as they were.
+The game stays where you put it. Besides its own files, `setup` and `update` put `remielle.exe` and `thaumiel.dll` there (Battle-stats), or `kaysan.exe`, `kaysan_ui_<digits>.dll` and either `kaysan_base_<digits>.dll` (up to CNBetaWin3.5.2) or `zzzanalpromax.dll` (from 3.5.3) (Kaysanrooms). Node.js for the combat logger, if ZZZPSTools downloaded it, is in `Combat Logs\.tools\node\` there. With live audio on, the game folder also holds `live-audio` (the copy of the live audio, and second names for the beta's own audio files), and while you play the beta's audio files are swapped for the live ones; they're put back when the game closes. Updating with hdiff packages can also leave `<package name>_backup.tar.zst` (if you ticked Back up). While a package update runs, the game folder holds a file named `.zift-package-update`; it's removed when the update ends, and stays only after a crash during the swap or a swap that couldn't be put back (see "If it's stopped part-way" above). Zift's work folders (`.zift-work`, `.zift-work-<number>`) in the game folder are temporary, though `.zift-work` also remembers which files an update left as they were.
 
 Keep that folder somewhere short that you own, such as `C:\ZZZPSTools`. It can't be inside Program Files, and its path can be at most 120 characters.
 
@@ -295,8 +331,9 @@ ZZZPSTools brings together other people's work. Thanks to:
 - **Kayson:** Kaysanrooms, the Remielle-based server and patch for the newest CN Beta clients, with its prebuilt combat logger (gitlab.com/na-group9403544/kaysanrooms);
 - **DynamiByte:** Zift, which updates the game;
 - **Kodie and Chewwy:** live audio follows the method of their LiveAudio script;
+- **HatchZip** (github.com/xevrion/hatchzip): the idea of freeing an archive's space while it's unpacked;
 - **kowa:** the window's Battles screen;
-- **zzz.nanoka.cc and zzz.gachabase.net:** the window's names, rotations and pictures. The window downloads them for you and keeps them next to `ZZZPSTools.exe` (see "Where it keeps things"), never in this repository.
+- **zzz.nanoka.cc, zzz.gachabase.net and endgame.moe:** the window's names, rotations and pictures, and the newest rotations' buff texts. The window downloads them for you and keeps them next to `ZZZPSTools.exe` (see "Where it keeps things"), never in this repository.
 
 ZZZPSTools is not affiliated with or endorsed by HoYoverse. Zenless Zone Zero and its characters, names and artwork are trademarks and copyright of COGNOSPHERE PTE. LTD.
 

@@ -45,6 +45,8 @@ const by_id_note = "For one that isn't listed. The server says if it won't take 
 
 const server_names_note = "No details for this one yet, so these names come from the server.";
 const no_details_note = "No details for this one yet.";
+const absent_text = "Not in this game version";
+const absent_note = "The server doesn't have this rotation, so you can look at it but not use it.";
 const use_note_later = "This is for everyone on the server. It isn't in the game until you log out and in again, and Kick does the logging out. The server keeps it when it stops cleanly: with Stop servers, or when you close the game or this window. It's lost if the servers crash.";
 const use_note_live = "This is for everyone on the server. It shows in the game straight away. The server keeps it when it stops cleanly: with Stop servers, or when you close the game or this window. It's lost if the servers crash.";
 
@@ -167,6 +169,8 @@ const RowOut = struct {
     status: ?StatusOut,
     dates: ?[]const u8,
     in_use: ?[]const u8,
+    /// Said where `in_use` would be, for a rotation the build lacks.
+    absent: ?[]const u8,
     bosses: []const Boss,
     hard: ?Hard,
     note: ?[]const u8,
@@ -314,18 +318,24 @@ fn rowOut(facts: Facts, row: rotations.Row) !?RowOut {
         .status = if (status) |s| .{ .kind = s, .text = statusText(s) } else null,
         .dates = if (row.rotation) |rotation| try datesText(a, rotation) else null,
         .in_use = try inUse(facts, row),
+        .absent = if (row.in_build) null else absent_text,
         .bosses = if (details) |d| try leadBosses(words, d, layersFor(row, d)) else try serverBosses(words, server_names),
         .hard = if (details) |d| try hardBoss(words, d, layersFor(row, d)) else null,
         .note = if (details != null) null else if (server_names.len != 0) server_names_note else no_details_note,
-        .open = if (is_open) .{ .uses = try usesOf(facts, row), .note = useNote(facts.source), .parts = parts } else null,
+        .open = if (is_open) .{ .uses = try usesOf(facts, row), .note = if (row.in_build) useNote(facts.source) else absent_note, .parts = parts } else null,
     };
 }
 
-/// nanoka's details for the row; null until they're fetched, or when they hold nothing.
+/// nanoka's details for the row, with endgame.moe's buff texts over its own while the rotation is in testing;
+/// null until they're fetched, or when they hold nothing.
 fn detailsOf(a: std.mem.Allocator, info: gameinfo.Info, row: rotations.Row) !?gameinfo.Details {
-    if (row.rotation == null) return null;
-    const details = info.details.map.get(try std.fmt.allocPrint(a, "{d}", .{row.id})) orelse return null;
-    return if (details.modes.len == 0 and details.floor == null) null else details;
+    const rotation = row.rotation orelse return null;
+    const key = try std.fmt.allocPrint(a, "{d}", .{row.id});
+    const details = info.details.map.get(key) orelse return null;
+    if (details.modes.len == 0 and details.floor == null) return null;
+    if (!rotation.testing()) return details;
+    const texts = info.texts.rotations.map.get(key) orelse return details;
+    return try gameinfo.withTexts(a, details, texts.buffs);
 }
 
 fn modeOf(details: gameinfo.Details, hard: bool) ?gameinfo.Mode {
@@ -769,7 +779,7 @@ test "the list: newest first, with status, dates and in use" {
         try testing.expectEqual(expected.len, rowsOf(tab).len);
         try testing.expect(get(tab, "empty") == .null);
         for (expected, rowsOf(tab)) |want, row| {
-            try expectKeys(&.{ "id", "name", "latest", "status", "dates", "in_use", "bosses", "hard", "note", "open" }, row);
+            try expectKeys(&.{ "id", "name", "latest", "status", "dates", "in_use", "absent", "bosses", "hard", "note", "open" }, row);
             try testing.expectEqual(want.id, get(row, "id").integer);
             try testing.expectEqualStrings(want.name, get(row, "name").string);
             try testing.expect(!get(row, "latest").bool);
@@ -780,6 +790,7 @@ test "the list: newest first, with status, dates and in use" {
             } else try testing.expect(status == .null);
             try expectText(want.dates, get(row, "dates"));
             try expectText(want.in_use, get(row, "in_use"));
+            try testing.expect(get(row, "absent") == .null);
             try testing.expectEqualStrings(want.bosses, try bossNames(a, row));
             const hard = get(row, "hard");
             try expectText(want.hard, if (hard == .null) .null else get(get(hard, "pic"), "name"));
@@ -1043,6 +1054,106 @@ test "an open row: the entries, already here and the warning" {
     try testing.expectEqual(@as(usize, 1), get(shiyu, "uses").array.items.len);
     try testing.expectEqual(@as(usize, 3), get(get(shiyu, "uses").array.items[0], "entries").array.items.len);
     try testing.expectEqualStrings("Floor 5", get(get(shiyu, "parts").array.items[0], "title").string);
+}
+
+/// `info` as the world's game info.
+fn keepInfo(a: std.mem.Allocator, world: *World, info: gameinfo.Info) !void {
+    var root = try world.tmp.dir.openDir(testing.io, "ZZZPSTools", .{});
+    defer root.close(testing.io);
+    try gameinfo.save(a, testing.io, root, info);
+}
+
+/// 98003 is nanoka's, live now, and in no table.
+fn withAbsent(a: std.mem.Allocator, world: *World) !void {
+    var info = try testInfo(a);
+    try info.rotations.map.put(a, "98003", .{ .kind = .shiyu, .name = "Node", .begin = "2026-12-02 04:00:00", .end = "2026-12-16 03:59:59", .live = true });
+    try info.details.map.put(a, "98003", try nanoka.readDetails(a, .shiyu, 98003, @import("../testing.zig").nanoka.details_98002, .{}));
+    try keepInfo(a, world, info);
+}
+
+test "a rotation the build lacks is listed and marked, with nothing to use" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const world = try withRotations(a);
+    defer world.deinit();
+    try withAbsent(a, world);
+    // A left-over ID for it is still left over.
+    try saved(a, world, &.{.{ 1, 98003 }});
+
+    const got = try viewOf(world, "{\"tab\":\"shiyu\",\"open\":[98003,98002]}");
+    try testing.expectEqualStrings("98003 98002 98001 96001 ", try rowIds(a, got));
+    const row = try rowOf(got, 98003);
+    try expectText("Not in this game version", get(row, "absent"));
+    try testing.expect(get(row, "in_use") == .null);
+    try testing.expectEqualStrings("Active (live)", get(get(row, "status"), "text").string);
+    try testing.expectEqualStrings("Test Mote, Test Wisp", try bossNames(a, row));
+    const open = get(row, "open");
+    try testing.expectEqual(@as(usize, 0), get(open, "uses").array.items.len);
+    try testing.expectEqualStrings("The server doesn't have this rotation, so you can look at it but not use it.", get(open, "note").string);
+    try testing.expectEqual(@as(usize, 1), get(open, "parts").array.items.len);
+    const theirs = try rowOf(got, 98002);
+    try testing.expect(get(theirs, "absent") == .null);
+    try testing.expectEqual(@as(usize, 1), get(get(theirs, "open"), "uses").array.items.len);
+
+    // Found like the rest.
+    try testing.expectEqualStrings("98003 98002 ", try rowIds(a, try viewOf(world, "{\"tab\":\"shiyu\",\"q\":\"mite\"}")));
+    try testing.expectEqualStrings("98003 98002 ", try rowIds(a, try viewOf(world, "{\"tab\":\"shiyu\",\"status\":\"active\"}")));
+    // The other tab has none of it.
+    try testing.expectEqualStrings("99060 990551 990541 99001 97001 ", try rowIds(a, try viewOf(world, "{}")));
+}
+
+test "a rotation the build lacks can't be sent from its row" {
+    var b: actions.Bench = undefined;
+    try startBench(&b);
+    defer b.deinit();
+    try withAbsent(b.arena.allocator(), b.world);
+    try useRow(&b, "hadal_zone_scheduled_1", 98003);
+    try testing.expectEqualStrings(failed_changed, try b.changed());
+    try testing.expectEqualStrings("", try b.commands());
+}
+
+/// The words of the buffs to pick in the first part of an open row, joined by "|".
+fn pickTexts(a: std.mem.Allocator, got: std.json.Value, id: i64) ![]const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const block = get(get(get(try rowOf(got, id), "open"), "parts").array.items[0], "blocks").array.items[0];
+    for (get(block, "buffs").array.items) |buff| {
+        const title = get(buff, "title");
+        const text = get(buff, "text").array.items;
+        try out.append(a, try std.mem.concat(a, u8, &.{ if (title == .null) "" else title.string, ":", if (text.len == 0) "" else get(text[0], "text").string }));
+    }
+    return std.mem.join(a, "|", out.items);
+}
+
+test "a buff's text is endgame.moe's while its rotation is in testing, and never a code" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const world = try withRotations(a);
+    defer world.deinit();
+    var info = try testInfo(a);
+    const picks = [_]gameinfo.Buff{
+        .{ .id = 11, .title = "Old Name", .text = &.{.{ .text = "Old text." }} },
+        .{ .id = 12, .text = &.{.{ .text = "12_Description" }} },
+        .{ .id = 13, .title = "Named", .text = &.{.{ .text = "13_Description" }} },
+        // Blank everywhere, so it's left out.
+        .{ .id = 14 },
+        // Kept before buffs had their IDs.
+        .{ .text = &.{.{ .text = "15_Description" }} },
+    };
+    const mode = [_]gameinfo.Mode{.{ .id = 1, .hard = false, .stages = &.{.{ .boss = .{ .name = "Test Golem" } }}, .picks = &picks }};
+    const texts: gameinfo.RotationTexts = .{ .version = "9.9.9+7", .buffs = &.{ .{ .id = 11, .title = "New Name", .text = &.{.{ .text = "New text." }} }, .{ .id = 12, .text = &.{.{ .text = "Its text." }} } } };
+    // 990551's dates are a test's, 990541's the game's own.
+    for ([_][]const u8{ "990551", "990541" }) |id| {
+        try info.details.map.put(a, id, .{ .format = gameinfo.details_format, .modes = &mode });
+        try info.texts.rotations.map.put(a, id, texts);
+    }
+    try keepInfo(a, world, info);
+
+    const got = try viewOf(world, "{\"open\":[990551,990541]}");
+    const none = "There's no English text for this buff yet.";
+    try testing.expectEqualStrings("New Name:New text.|:Its text.|Named:" ++ none ++ "|:" ++ none, try pickTexts(a, got, 990551));
+    try testing.expectEqualStrings("Old Name:Old text.|:" ++ none ++ "|Named:" ++ none ++ "|:" ++ none, try pickTexts(a, got, 990541));
 }
 
 test "the server's names are only for the mode they came from" {

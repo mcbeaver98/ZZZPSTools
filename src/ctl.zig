@@ -38,6 +38,14 @@ pub const Outcome = union(enum) {
 /// Runs `zig build ctl -- <args>`. The first run builds rmctl, which takes a few seconds;
 /// after that a command takes a fraction of a second.
 pub fn run(ctx: Context, args: []const []const u8) !Outcome {
+    return (try runSaying(ctx, args)).outcome;
+}
+
+/// An outcome, and what the command printed when it went through, without color codes.
+pub const Said = struct { outcome: Outcome, text: []const u8 = "" };
+
+/// `run`, for a command whose answer says more than that it went through.
+pub fn runSaying(ctx: Context, args: []const []const u8) !Said {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(ctx.allocator, &.{
         try ctx.layout.zigExe(ctx.allocator, ctx.selection.server.zig),
@@ -49,8 +57,9 @@ pub fn run(ctx: Context, args: []const []const u8) !Outcome {
     });
     try argv.appendSlice(ctx.allocator, args);
     const ran = try ctx.runner.runFn(ctx.runner.context, ctx.allocator, ctx.io, argv.items, try ctx.layout.serverCode(ctx.allocator, ctx.io, ctx.selection));
-    if (ran.ok) return .ok;
-    return classify(ctx.allocator, ran.output);
+    if (!ran.ok) return .{ .outcome = try classify(ctx.allocator, ran.output) };
+    var plain: serve.Plain = .{};
+    return .{ .outcome = .ok, .text = plain.strip(ran.output, try ctx.allocator.alloc(u8, ran.output.len)) };
 }
 
 /// What went wrong, from what `zig build ctl` printed.
@@ -151,6 +160,12 @@ pub fn discId(set: u32, slot: u32) u32 {
     return set * 100 + 40 + slot;
 }
 
+/// `loadout apply <uid> <file>`: puts on what the file at `path` holds (`puton.file`). The command runs in
+/// the server's folder, so the path is a whole one.
+pub fn applyLoadout(allocator: std.mem.Allocator, uid: u32, path: []const u8) ![]const []const u8 {
+    return std.mem.concat(allocator, []const u8, &.{ try command(allocator, &.{ "loadout", "apply" }, &.{uid}), &.{path} });
+}
+
 /// `mod-hadal-entrance <entrance> <zone>`, with rmctl's name for the entrance.
 pub fn hadalEntrance(allocator: std.mem.Allocator, entrance: []const u8, zone: u32) ![]const []const u8 {
     return command(allocator, &.{ "mod-hadal-entrance", entrance }, &.{zone});
@@ -218,6 +233,30 @@ test "the server's answers become plain outcomes" {
     try std.testing.expect(recorder.saw("warning: UID 667 isn't logged in, so nothing was changed. Log in to the game first."));
     explain(recorder.events(), .rejected, 667);
     try std.testing.expect(recorder.saw("warning: The server rejected this value, so nothing was changed."));
+}
+
+test "a command's answer, without colours" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var fake: testing.FakeCtl = .{ .allocator = allocator, .printed = "\x1b[32mApplied\x1b[0m for player 666\n" };
+    const ctx: Context = .{ .allocator = allocator, .io = std.testing.io, .layout = .{ .root = "C:\\ZZZPSTools" }, .runner = fake.runner(), .selection = @import("state.zig").sample_entry };
+    const apply = try applyLoadout(allocator, 666, "C:\\ZZZPSTools\\loadout-put.json");
+    const said = try runSaying(ctx, apply);
+    try std.testing.expectEqual(Outcome.ok, said.outcome);
+    try std.testing.expectEqualStrings("Applied for player 666\n", said.text);
+    // The path is one argument, spaces and all.
+    try std.testing.expectEqualStrings("C:\\ZZZPSTools\\loadout-put.json", fake.last_argv[fake.last_argv.len - 1]);
+    try std.testing.expectEqualStrings("loadout apply 666 C:\\ZZZPSTools\\loadout-put.json", fake.commands.items[0]);
+    try std.testing.expectEqual(Outcome.ok, try run(ctx, apply));
+
+    // A server without the command, and one that answers it with a refusal.
+    fake.refusal = "\x1b[31merror\x1b[0m: invalid action provided: 'loadout'\n";
+    const older = try runSaying(ctx, apply);
+    try std.testing.expectEqual(Outcome.unsupported, older.outcome);
+    try std.testing.expectEqualStrings("", older.text);
+    fake.refusal = "\x1b[31merror\x1b[0m: error: no_entry (0)\n";
+    try std.testing.expectEqual(Outcome.not_logged_in, (try runSaying(ctx, apply)).outcome);
 }
 
 test "every action's arguments are built as rmctl expects them" {
