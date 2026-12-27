@@ -6,7 +6,6 @@ const protobuf = @import("protobuf.zig");
 const savefile = @import("savefile.zig");
 const unlock = @import("unlock.zig");
 const builder = @import("builder.zig");
-const System = @import("system.zig").System;
 
 /// Whether the save has the character's Potential on: both flags, whatever its level.
 pub fn isOn(who: savefile.Character) bool {
@@ -60,47 +59,48 @@ pub fn switchedOn(allocator: std.mem.Allocator, bytes: []const u8, id: u32, awak
 }
 
 /// Called after ctl set character `id`'s Potential to `level` (1 to `rows`, its row ID `awake_id`):
-/// nothing when level is 0 or the save already has it on; else it says so, kicks the player
-/// (`unlock.kickAndWait`), backs the save up and switches it on in the server's newest save, with
-/// no question. Every refusal is said, returns error.Reported and leaves the save as it was; the
+/// nothing when level is 0 or the save already has it on; else it says so, kicks the player, backs
+/// the save up and switches it on in the server's newest save until it stays on
+/// (`unlock.AfterKick`), with no question. Every refusal is said and returns error.Reported; the
 /// level from ctl stays. Character data this build doesn't know (`unknown_character_field`) is no
 /// refusal, unlike the unlock's: unknown fields are copied untouched, and refusing would stop
 /// Potential working on every new build until ZZZPSTools is updated.
-pub fn turnOn(ctx: unlock.Context, runner: builder.Runner, system: System, uid: u32, id: u32, name: []const u8, awake_id: u32, level: u32, rows: u32) !void {
+pub fn turnOn(ctx: unlock.Context, runner: builder.Runner, uid: u32, id: u32, name: []const u8, awake_id: u32, level: u32, rows: u32) !void {
     if (level == 0) return;
     const events = ctx.events;
-    const first = try savedWith(ctx, uid, id, name);
+    const first = try holding(ctx, try unlock.readSave(ctx, uid), uid, id, name);
     if (!needsFix(first.save, id)) return;
     events.say(.info, "Turning on {s}'s Potential in the save. That kicks you from the game.", .{name});
-    _ = unlock.kickAndWait(ctx, runner, system, uid) catch |err| switch (err) {
+    var saves: unlock.AfterKick = .{ .ctx = ctx, .runner = runner, .uid = uid };
+    switchOn(&saves, id, name, awake_id, rows -| level) catch |err| switch (err) {
         error.NeverSettled => {
             events.say(.warning, "UID {d}'s save is still being written, so Potential wasn't switched on in it. Try again in a moment.", .{uid});
             return error.Reported;
         },
         else => return err,
     };
-
-    // The kick made the server save, so the edit goes on what's on disk now.
-    const found = try savedWith(ctx, uid, id, name);
-    const bytes = try switchedOn(ctx.allocator, found.bytes, id, awake_id, rows -| level);
-    const check = try savefile.parse(ctx.allocator, bytes);
-    if (check.characters.len != found.save.characters.len) return error.Malformed;
-    const now = check.character(id) orelse return error.Malformed;
-    if (!isOn(now) or now.awake_id != awake_id) return error.Malformed;
-
-    var data = try std.Io.Dir.cwd().openDir(ctx.io, try ctx.layout.path(ctx.allocator, &.{"data"}), .{});
-    defer data.close(ctx.io);
-    _ = unlock.replaceSave(ctx, data, uid, bytes) catch |err| switch (err) {
-        error.ReadBack => return error.Reported,
-        else => return err,
-    };
     events.say(.success, "{s}'s Potential is on. Log in again.", .{name});
 }
 
-/// The player's save, holding character `id`; anything else is said and is error.Reported.
-fn savedWith(ctx: unlock.Context, uid: u32, id: u32, name: []const u8) !struct { bytes: []const u8, save: savefile.Save } {
+/// `switchedOn` on the player's save after a kick, until it stays on.
+fn switchOn(saves: *unlock.AfterKick, id: u32, name: []const u8, awake_id: u32, left: u32) !void {
+    const allocator = saves.ctx.allocator;
+    while (true) {
+        const found = try holding(saves.ctx, try saves.next(), saves.uid, id, name);
+        if (!needsFix(found.save, id)) return;
+        const bytes = try switchedOn(allocator, found.bytes, id, awake_id, left);
+        const check = try savefile.parse(allocator, bytes);
+        if (check.characters.len != found.save.characters.len) return error.Malformed;
+        const now = check.character(id) orelse return error.Malformed;
+        if (!isOn(now) or now.awake_id != awake_id) return error.Malformed;
+        try saves.write(bytes);
+    }
+}
+
+/// The save `on_disk`, which must hold character `id`; anything else is said and is error.Reported.
+fn holding(ctx: unlock.Context, on_disk: unlock.Read, uid: u32, id: u32, name: []const u8) !unlock.Found {
     const events = ctx.events;
-    const found = switch (try unlock.readSave(ctx, uid)) {
+    const found = switch (on_disk) {
         .no_save => {
             events.say(.failure, "UID {d} has no save yet, so Potential can't be switched on in it. Kick to save, then set it again.", .{uid});
             return error.Reported;
@@ -116,7 +116,7 @@ fn savedWith(ctx: unlock.Context, uid: u32, id: u32, name: []const u8) !struct {
         events.say(.failure, "{s} isn't in UID {d}'s save, so Potential can't be switched on in it.", .{ name, uid });
         return error.Reported;
     }
-    return .{ .bytes = found.bytes, .save = found.save };
+    return found;
 }
 
 const testing = @import("testing.zig");
@@ -257,22 +257,18 @@ test "turnOn kicks, backs up and switches Potential on, with no question" {
     var recorder: Recorder = .init(a, &.{});
     const ctx = try unlock.context(world, &recorder);
     var ctl_fake: testing.FakeCtl = .{ .allocator = a };
-    var sleeper: unlock.Sleeper = .{ .world = world, .first = saved };
-    var system: testing.FakeSystem = .{ .on_sleep = sleeper.hook() };
-    try turnOn(ctx, ctl_fake.runner(), system.system(), 666, 1331, "Vivian", 133101, 1, 4);
+    var server: unlock.GameServer = .{ .world = world, .ctl = &ctl_fake, .playing = saved };
+    ctl_fake.on_command = server.hook();
+    try turnOn(ctx, ctl_fake.runner(), 666, 1331, "Vivian", 133101, 1, 4);
+    try server.leave();
     try std.testing.expectEqualSlices(u8, try switchedOn(a, saved, 1331, 133101, 3), try unlock.saveOf(world, 666));
-    try std.testing.expectEqual(@as(usize, 1), ctl_fake.commands.items.len);
     try std.testing.expectEqualStrings("kick-player 666", ctl_fake.commands.items[0]);
+    try std.testing.expectEqualStrings("kick-player 1", ctl_fake.commands.items[1]);
     try std.testing.expect(recorder.saw("info: Turning on Vivian's Potential in the save. That kicks you from the game."));
     try std.testing.expect(recorder.saw("success: Vivian's Potential is on. Log in again."));
     try std.testing.expectEqual(@as(usize, 0), recorder.questions.written().len);
     // One backup, of the server's newest save.
-    var backups = try world.tmp.dir.openDir(std.testing.io, "ZZZPSTools/backups", .{ .iterate = true });
-    defer backups.close(std.testing.io);
-    var files = backups.iterate();
-    var count: usize = 0;
-    while (try files.next(std.testing.io)) |_| count += 1;
-    try std.testing.expectEqual(@as(usize, 1), count);
+    try std.testing.expectEqual(@as(usize, 1), try unlock.backupsOf(world));
     try std.testing.expectEqualSlices(u8, saved, try unlock.read(world, "ZZZPSTools/backups/USD_666-2026-09-28_19-15-17.bin"));
 }
 
@@ -288,11 +284,9 @@ test "turnOn leaves a fine character, level 0 and an offline player's save as th
         var recorder: Recorder = .init(a, &.{});
         const ctx = try unlock.context(world, &recorder);
         var ctl_fake: testing.FakeCtl = .{ .allocator = a };
-        var system: testing.FakeSystem = .{};
-        try turnOn(ctx, ctl_fake.runner(), system.system(), 666, 1331, "Vivian", 133102, 2, 4);
-        try turnOn(ctx, ctl_fake.runner(), system.system(), 667, 1331, "Vivian", 0, 0, 4);
+        try turnOn(ctx, ctl_fake.runner(), 666, 1331, "Vivian", 133102, 2, 4);
+        try turnOn(ctx, ctl_fake.runner(), 667, 1331, "Vivian", 0, 0, 4);
         try std.testing.expectEqual(@as(usize, 0), ctl_fake.commands.items.len);
-        try std.testing.expectEqual(@as(i64, 0), system.clock);
         try std.testing.expectEqual(@as(usize, 0), recorder.log.written().len);
         try std.testing.expectEqualSlices(u8, fine, try unlock.saveOf(world, 666));
         try std.testing.expectEqualSlices(u8, old, try unlock.saveOf(world, 667));
@@ -305,8 +299,7 @@ test "turnOn leaves a fine character, level 0 and an offline player's save as th
         var recorder: Recorder = .init(a, &.{});
         const ctx = try unlock.context(world, &recorder);
         var ctl_fake: testing.FakeCtl = .{ .allocator = a };
-        var system: testing.FakeSystem = .{};
-        try turnOn(ctx, ctl_fake.runner(), system.system(), 666, 1331, "Vivian", 133104, 4, 4);
+        try turnOn(ctx, ctl_fake.runner(), 666, 1331, "Vivian", 133104, 4, 4);
         try std.testing.expectEqualStrings("kick-player 666", ctl_fake.commands.items[0]);
         try std.testing.expectEqualSlices(u8, try switchedOn(a, old, 1331, 133104, 0), try unlock.saveOf(world, 666));
         try std.testing.expect(!recorder.saw("warning"));
@@ -326,8 +319,7 @@ test "turnOn's refusals leave the save" {
         var recorder: Recorder = .init(a, &.{});
         const ctx = try unlock.context(world, &recorder);
         var ctl_fake: testing.FakeCtl = .{ .allocator = a };
-        var system: testing.FakeSystem = .{};
-        for ([_]u32{ 666, 667, 668 }) |uid| try std.testing.expectError(error.Reported, turnOn(ctx, ctl_fake.runner(), system.system(), uid, 1331, "Vivian", 133101, 1, 4));
+        for ([_]u32{ 666, 667, 668 }) |uid| try std.testing.expectError(error.Reported, turnOn(ctx, ctl_fake.runner(), uid, 1331, "Vivian", 133101, 1, 4));
         try std.testing.expect(recorder.saw("failure: UID 666 has no save yet, so Potential can't be switched on in it. Kick to save, then set it again."));
         try std.testing.expect(recorder.saw("failure: Vivian isn't in UID 667's save, so Potential can't be switched on in it."));
         try std.testing.expect(recorder.saw("failure: Can't read UID 668's save, so Potential can't be switched on in it."));
@@ -338,19 +330,18 @@ test "turnOn's refusals leave the save" {
         try std.testing.expect(!world.exists("ZZZPSTools/backups"));
     }
     {
-        // The server keeps writing: nothing is switched on, and the server's file is left alone.
+        // The kick leaves a save that's cut off: nothing is switched on, and the file is left alone.
         const world = try unlock.withSaves(a, &.{old});
         defer world.deinit();
         var recorder: Recorder = .init(a, &.{});
         const ctx = try unlock.context(world, &recorder);
         var ctl_fake: testing.FakeCtl = .{ .allocator = a };
-        var sleeper: unlock.Sleeper = .{ .world = world, .keeps_changing = true };
-        var system: testing.FakeSystem = .{ .on_sleep = sleeper.hook() };
-        try std.testing.expectError(error.Reported, turnOn(ctx, ctl_fake.runner(), system.system(), 666, 1331, "Vivian", 133101, 1, 4));
+        const cut = old[0 .. old.len / 2];
+        var server: unlock.GameServer = .{ .world = world, .ctl = &ctl_fake, .playing = cut };
+        ctl_fake.on_command = server.hook();
+        try std.testing.expectError(error.Reported, turnOn(ctx, ctl_fake.runner(), 666, 1331, "Vivian", 133101, 1, 4));
         try std.testing.expect(recorder.saw("warning: UID 666's save is still being written, so Potential wasn't switched on in it. Try again in a moment."));
-        const last = try a.alloc(u8, sleeper.count);
-        @memset(last, 'x');
-        try std.testing.expectEqualSlices(u8, last, try unlock.saveOf(world, 666));
+        try std.testing.expectEqualSlices(u8, cut, try unlock.saveOf(world, 666));
         try std.testing.expect(!world.exists("ZZZPSTools/backups"));
     }
     {
@@ -359,11 +350,59 @@ test "turnOn's refusals leave the save" {
         defer world.deinit();
         var recorder: Recorder = .init(a, &.{});
         const ctx = try unlock.context(world, &recorder);
-        var ctl_fake: testing.FakeCtl = .{ .allocator = a, .refusal = "PortUnreachable" };
-        var system: testing.FakeSystem = .{};
-        try std.testing.expectError(error.Reported, turnOn(ctx, ctl_fake.runner(), system.system(), 666, 1331, "Vivian", 133101, 1, 4));
+        var ctl_fake: testing.FakeCtl = .{ .allocator = a, .refusal = unlock.GameServer.gone };
+        try std.testing.expectError(error.Reported, turnOn(ctx, ctl_fake.runner(), 666, 1331, "Vivian", 133101, 1, 4));
         try std.testing.expect(recorder.saw("The game server isn't answering, so nothing was changed."));
         try std.testing.expectEqualSlices(u8, old, try unlock.saveOf(world, 666));
         try std.testing.expect(!world.exists("ZZZPSTools/backups"));
     }
+}
+
+test "Potential stays on for someone who logs in before their save is changed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The level is in already, as ctl set it; only the switch is missing.
+    const older = try savefile.sample(a, .{ .characters = &.{ 1011, 1331 }, .extra_in_character = &.{ 0x60, 0, 0x68, 0, 0x70, 0xED, 0x8F, 0x08 } });
+    const cases = [_]struct { logins: []const usize, stays: bool }{
+        .{ .logins = &.{2}, .stays = true },
+        .{ .logins = &.{ 2, 4 }, .stays = true },
+        .{ .logins = &.{3}, .stays = true },
+        .{ .logins = &.{ 2, 4, 6 }, .stays = false },
+    };
+    for (cases) |case| {
+        const world = try unlock.withSaves(a, &.{older});
+        defer world.deinit();
+        var recorder: Recorder = .init(a, &.{});
+        const ctx = try unlock.context(world, &recorder);
+        var ctl_fake: testing.FakeCtl = .{ .allocator = a };
+        var server: unlock.GameServer = .{ .world = world, .ctl = &ctl_fake, .playing = older, .logins = case.logins };
+        ctl_fake.on_command = server.hook();
+        const done = turnOn(ctx, ctl_fake.runner(), 666, 1331, "Vivian", 133101, 1, 4);
+        try server.leave();
+        if (case.stays) try done else try std.testing.expectError(error.Reported, done);
+        try std.testing.expectEqualSlices(u8, if (case.stays) try switchedOn(a, older, 1331, 133101, 3) else older, try unlock.saveOf(world, 666));
+        try std.testing.expectEqual(case.stays, recorder.saw("success: Vivian's Potential is on. Log in again."));
+        try std.testing.expectEqual(!case.stays, recorder.saw("warning: UID 666's save is still being written, so Potential wasn't switched on in it. Try again in a moment."));
+    }
+}
+
+test "Potential the game already has on is left as it is" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const older = try savefile.sample(a, .{ .characters = &.{ 1011, 1331 }, .extra_in_character = off });
+    // Battle-stats writes the save only when they leave, so the file is behind the game: it's on there.
+    const newer = try switchedOn(a, older, 1331, 133101, 3);
+    const world = try unlock.withSaves(a, &.{older});
+    defer world.deinit();
+    var recorder: Recorder = .init(a, &.{});
+    const ctx = try unlock.context(world, &recorder);
+    var ctl_fake: testing.FakeCtl = .{ .allocator = a };
+    var server: unlock.GameServer = .{ .world = world, .ctl = &ctl_fake, .playing = newer };
+    ctl_fake.on_command = server.hook();
+    try turnOn(ctx, ctl_fake.runner(), 666, 1331, "Vivian", 133101, 1, 4);
+    try std.testing.expectEqualSlices(u8, newer, try unlock.saveOf(world, 666));
+    try std.testing.expect(!world.exists("ZZZPSTools/backups"));
+    try std.testing.expect(recorder.saw("success: Vivian's Potential is on. Log in again."));
 }

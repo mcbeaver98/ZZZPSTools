@@ -319,9 +319,11 @@ Keep that folder somewhere short that you own, such as `C:\ZZZPSTools`. It can't
 
 Check [FAQ.md](FAQ.md) first. If it doesn't help, open an issue at <https://github.com/mcbeaver98/ZZZPSTools/issues> with:
 - what you did and what ZZZPSTools said, with the code if it showed one ("report it with this code: ...");
-- `ZZZPSTools.log` from the ZZZPSTools folder, and `ZZZPSTools.log.old` if the problem was the command before.
+- `ZZZPSTools.log` from the ZZZPSTools folder, and `ZZZPSTools.log.old` if the problem was the command before. Copy both somewhere else before you try again: `setup`, `update`, `run` and similar commands each start a new log, in the window too, and only one older log is kept;
+- if it said the server or the patch didn't build: `build.log`, at the path it showed after "Full build log:". `ZZZPSTools.log` only has the end of it;
+- if a server stopped or misbehaved while you played: the `.log` files in `server-logs\`. They're only there when server logs are on, so if there aren't any, tick **Save server logs** on Play (or use `run --logs`) and make the problem happen again.
 
-The log contains folder paths, which include your Windows user name and your own folder names. Look it over, and replace anything you don't want public before you attach it.
+The logs can contain folder paths, which include your Windows user name and your own folder names. Look them over, and replace anything you don't want public before you attach them.
 
 ## Credits and notice
 

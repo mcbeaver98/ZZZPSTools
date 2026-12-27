@@ -1,7 +1,7 @@
 //! Loadout's changes (its design, 7), through the Change lane: Create makes one disc or all six, and **Put on**
-//! puts the W-Engine and the discs on a character. Put on asks the server first, which works while they play;
-//! for someone who isn't logged in, or a server without the command, it changes their save instead, after a
-//! kick and with a backup. No window code.
+//! puts the W-Engine and the discs on a character. Put on asks the server first, which works while they play.
+//! For someone who isn't logged in it changes their save instead, with a backup, and so it does on a server
+//! without the command, after a kick. No window code.
 
 const std = @import("std");
 const ctl = @import("../ctl.zig");
@@ -239,52 +239,27 @@ fn countsText(a: std.mem.Allocator, new: u32, spare: u32, unchanged: u32) ![]con
 /// The loadout file a server found nobody for, and what they have on once it's taken.
 const Asked = struct { text: []const u8, after: puton.Gear };
 
-/// The other way: says why it's this one, kicks the player, which has the server write their save, waits for it
-/// to settle, and changes that save (`puton.inSave`). It's written only once it reads back in memory as the same
-/// characters with `want` on, with a backup first. A kick is taken even for someone offline.
+/// The other way: says why it's this one, and changes their save.
 ///
-/// `asked` is null for a server without the command. Any other is asked again once the save is written: someone
-/// who logged in meanwhile got the save from before it, which the server would write back over this one, so they
-/// get it in the game.
+/// `asked` is null for a server without the command: they're kicked, and it goes in until it stays
+/// (`putAfterKick`). Any other server has just said that nobody by that UID is in the game, so there's nobody to
+/// kick, and it has written whatever it had of them before it answered. It's asked again once the save is changed:
+/// someone who logged in meanwhile got the save from before it, which the server would write back over this one, so
+/// they get it in the game.
 fn putInSave(ctx: changes.Context, uid: u32, id: u32, name: []const u8, want: puton.Gear, asked: ?Asked) !void {
-    const a = ctx.allocator;
     const events = ctx.events;
     if (asked != null) {
         events.say(.info, "UID {d} isn't logged in, so it goes into the save file.", .{uid});
     } else {
         events.say(.info, "This server version can't put gear on while you play, so it goes into the save file. That kicks you from the game.", .{});
     }
-    const edit = actions.unlockContext(ctx);
-    _ = unlock.kickAndWait(edit, ctx.runner, ctx.system, uid) catch |err| switch (err) {
-        error.NeverSettled => return sayStillWritten(events, uid),
+    const tried = if (asked != null) putOnce(ctx, uid, id, name, want) else putAfterKick(ctx, uid, id, name, want);
+    const put = (tried catch |err| switch (err) {
+        error.NeverSettled => return events.say(.warning, "UID {d}'s save is still being written, so nothing was put on. Try again in a moment.", .{uid}),
         else => return err,
-    };
-    const found = switch (try unlock.readSave(edit, uid)) {
-        .found => |found| found,
-        .no_save => return events.say(.warning, characterscreen.no_save_text, .{uid}),
-        .unreadable => |err| {
-            events.note("save not read: {s}", .{@errorName(err)});
-            return sayStillWritten(events, uid);
-        },
-    };
-    const edited = puton.inSave(a, found.bytes, id, want) catch |err| switch (err) {
-        error.NotInSave => return events.say(.warning, characterscreen.locked_text, .{ name, uid }),
-        error.InventoryFull => return ctl.explain(events, .full, uid),
-        error.Malformed => return sayStillWritten(events, uid),
-        error.OutOfMemory => return err,
-    };
-    const count = edited.needs.count();
-    if (count.new + count.spare == 0) return events.say(.success, "{s} has all of this on already.", .{name});
-    if (!try wears(a, found.save, edited.bytes, id, want)) return error.LoadoutNotRight;
-
-    var data = try std.Io.Dir.cwd().openDir(ctx.io, try ctx.layout.path(a, &.{"data"}), .{});
-    defer data.close(ctx.io);
-    const backup = unlock.replaceSave(edit, data, uid, edited.bytes) catch |err| switch (err) {
-        error.ReadBack => return error.Reported,
-        else => return err,
-    };
+    }) orelse return events.say(.success, "{s} has all of this on already.", .{name});
     changes.remember(ctx, uid);
-    const counts = try countsText(a, count.new, count.spare, count.on);
+    const counts = try countsText(ctx.allocator, put.count.new, put.count.spare, put.count.on);
     if (asked) |first| {
         // The save has it by now, so a command that can't be started changes nothing.
         const said: ctl.Said = sendFile(ctx, uid, first.text) catch |err| blk: {
@@ -302,11 +277,62 @@ fn putInSave(ctx: changes.Context, uid: u32, id: u32, name: []const u8, want: pu
             else => return ctl.explain(events, said.outcome, uid),
         }
     }
-    events.say(.success, "{s} has it on in UID {d}'s save: {s}. Log in to see it. The save before this is in backups\\{s}.", .{ name, uid, counts, backup });
+    events.say(.success, "{s} has it on in UID {d}'s save: {s}. Log in to see it. The save before this is in backups\\{s}.", .{ name, uid, counts, put.backup });
 }
 
-fn sayStillWritten(events: events_mod.Events, uid: u32) void {
-    events.say(.warning, "UID {d}'s save is still being written, so nothing was put on. Try again in a moment.", .{uid});
+/// What went into a save, and the backup of the save from right before that.
+const Put = struct { count: puton.Needs.Count, backup: []const u8 };
+
+/// Changes the save as it is. Null when they have all of it on already. Errors as `withOn`'s.
+fn putOnce(ctx: changes.Context, uid: u32, id: u32, name: []const u8, want: puton.Gear) !?Put {
+    const edit = actions.unlockContext(ctx);
+    const edited = (try withOn(ctx, uid, id, name, want, try unlock.readSave(edit, uid))) orelse return null;
+    return .{ .count = edited.needs.count(), .backup = try unlock.replaceSave(edit, uid, edited.bytes) };
+}
+
+/// `putOnce` after a kick, which has the server write their save, until it stays (`unlock.AfterKick`).
+fn putAfterKick(ctx: changes.Context, uid: u32, id: u32, name: []const u8, want: puton.Gear) !?Put {
+    var saves: unlock.AfterKick = .{ .ctx = actions.unlockContext(ctx), .runner = ctx.runner, .uid = uid };
+    var count: puton.Needs.Count = .{};
+    while (try withOn(ctx, uid, id, name, want, try saves.next())) |edited| {
+        try saves.write(edited.bytes);
+        count = edited.needs.count();
+    }
+    return .{ .count = count, .backup = saves.backup orelse return null };
+}
+
+/// The save `on_disk` with `want` on character `id`, which reads back in memory as the same characters with all of
+/// it on; null when they have it on already. One that can't take it is said, and is error.Reported. One that isn't
+/// whole is error.NeverSettled, unsaid.
+fn withOn(ctx: changes.Context, uid: u32, id: u32, name: []const u8, want: puton.Gear, on_disk: unlock.Read) !?puton.Edited {
+    const events = ctx.events;
+    const found = switch (on_disk) {
+        .found => |found| found,
+        .no_save => {
+            events.say(.warning, characterscreen.no_save_text, .{uid});
+            return error.Reported;
+        },
+        .unreadable => |err| {
+            events.note("save not read: {s}", .{@errorName(err)});
+            return error.NeverSettled;
+        },
+    };
+    const edited = puton.inSave(ctx.allocator, found.bytes, id, want) catch |err| switch (err) {
+        error.NotInSave => {
+            events.say(.warning, characterscreen.locked_text, .{ name, uid });
+            return error.Reported;
+        },
+        error.InventoryFull => {
+            ctl.explain(events, .full, uid);
+            return error.Reported;
+        },
+        error.Malformed => return error.NeverSettled,
+        error.OutOfMemory => return err,
+    };
+    const count = edited.needs.count();
+    if (count.new + count.spare == 0) return null;
+    if (!try wears(ctx.allocator, found.save, edited.bytes, id, want)) return error.LoadoutNotRight;
+    return edited;
 }
 
 /// Whether the changed save reads, holds the same characters as `before`, and has `want` on character `id`.
@@ -690,12 +716,14 @@ const Reader = struct {
     }
 };
 
-/// The server while nobody by that UID is in the game: a kick goes through, and `loadout apply` finds no one the
-/// first `away` times. After that it answers `then`, or puts it on.
+/// The server while nobody by that UID is in the game: `loadout apply` finds no one the first `away` times. After
+/// that it answers `then`, or puts it on.
 const Away = struct {
     b: *actions.Bench,
     away: usize,
     then: ?[]const u8 = null,
+    /// What the save holds once it has answered the first time.
+    leaves: ?[]const u8 = null,
     reader: Reader,
     /// Each file it was given.
     texts: [2][]const u8 = @splat(""),
@@ -712,16 +740,29 @@ const Away = struct {
     fn call(context: *anyopaque) anyerror!void {
         const self: *Away = @ptrCast(@alignCast(context));
         const argv = self.b.ctl.last_argv;
-        if (!std.mem.eql(u8, argv[argv.len - 4], "loadout")) {
-            self.b.ctl.refusal = null;
-            return;
-        }
+        // There's nobody to kick.
+        if (!std.mem.eql(u8, argv[argv.len - 4], "loadout")) return error.UnexpectedCommand;
         try Reader.call(&self.reader);
         self.texts[self.asked] = self.reader.text;
         self.asked += 1;
         self.b.ctl.refusal = if (self.asked <= self.away) actions.no_entry else self.then;
+        if (self.leaves) |bytes| if (self.asked == 1) try writeSave(self.b, bytes);
     }
 };
+
+fn writeSave(b: *actions.Bench, bytes: []const u8) !void {
+    try b.world.tmp.dir.writeFile(testing.io, .{ .sub_path = try characterscreen.savePathIn(b.world, 666), .data = bytes });
+}
+
+/// What `zig build ctl` prints on a server without `loadout`.
+const no_command = "\x1b[31merror\x1b[0m: invalid action provided; consider reading the source to find out what's accepted.\n";
+
+/// Soldier 11 with what `form_json` asks for, in `save`: as the save edit makes it.
+fn withForm(b: *actions.Bench, save: []const u8, form_json: []const u8) ![]const u8 {
+    const a = b.arena.allocator();
+    const want = (try loadoutform.wantedOf(a, try names_mod.parse(a, names_mod.built_in), try loadoutform.parse(a, try parsed(a, form_json)))).ready;
+    return (try puton.inSave(a, save, 1041, want)).bytes;
+}
 
 fn expectNoFile(b: *actions.Bench) !void {
     try testing.expectError(error.FileNotFound, b.world.tmp.dir.statFile(testing.io, "ZZZPSTools/loadout-put.json", .{}));
@@ -842,8 +883,7 @@ test "someone who logs in while it goes into the save" {
         b.ctl.on_command = away.hook();
         b.ctl.printed = case.printed;
         try putOn(&b, "666", form_json);
-        try testing.expectEqual(@as(usize, 3), commandList(&b).len);
-        try testing.expectEqualStrings("kick-player 666", commandList(&b)[1]);
+        try testing.expectEqual(@as(usize, 2), commandList(&b).len);
         // The same file again: the server has what the first one was made for.
         try testing.expect(away.texts[0].len > 0);
         try testing.expectEqualStrings(away.texts[0], away.texts[1]);
@@ -863,7 +903,7 @@ test "someone who logs in while it goes into the save" {
         const form_json = try movedForm(&b);
         var away: Away = .init(&b, 1);
         b.ctl.on_command = away.hook();
-        b.ctl.breaks_after = 2;
+        b.ctl.breaks_after = 1;
         try putOn(&b, "666", form_json);
         try actions.expectShown(try b.shown(), in_save);
         try testing.expectEqualStrings("{\"screen\":\"loadout\",\"ok\":true}", try b.changed());
@@ -880,14 +920,13 @@ test "Put on for someone who isn't logged in" {
     defer b.deinit();
     const a = b.arena.allocator();
     const form_json = try movedForm(&b);
-    // The server knows nobody by that UID; the kick goes through and the save doesn't move, as for anyone offline.
-    // Once the save is written it's asked again, and still knows nobody.
+    // The server knows nobody by that UID, so their save is whole and there's nobody to kick. Once the save is
+    // written it's asked again, and still knows nobody.
     var away: Away = .init(&b, 2);
     b.ctl.on_command = away.hook();
     try putOn(&b, "666", form_json);
-    try testing.expectEqual(@as(usize, 3), commandList(&b).len);
-    try testing.expectEqualStrings("kick-player 666", commandList(&b)[1]);
-    try testing.expect(std.mem.startsWith(u8, commandList(&b)[2], "loadout apply 666 "));
+    try testing.expectEqual(@as(usize, 2), commandList(&b).len);
+    for (commandList(&b)) |command| try testing.expect(std.mem.startsWith(u8, command, "loadout apply 666 "));
     try expectNoFile(&b);
     const shown = try b.shown();
     try actions.expectShown(shown, "UID 666 isn't logged in, so it goes into the save file.");
@@ -896,8 +935,7 @@ test "Put on for someone who isn't logged in" {
     try testing.expectEqual(@as(?u32, 666), (try b.world.state()).answers.last_uid);
 
     // Exactly what the save edit makes, and the old save whole in backups\.
-    const want = (try loadoutform.wantedOf(a, try names_mod.parse(a, names_mod.built_in), try loadoutform.parse(a, try parsed(a, form_json)))).ready;
-    try testing.expectEqualSlices(u8, (try puton.inSave(a, saved, 1041, want)).bytes, try unlock.saveOf(b.world, 666));
+    try testing.expectEqualSlices(u8, try withForm(&b, saved, form_json), try unlock.saveOf(b.world, 666));
     try testing.expectEqual(@as(usize, 1), try b.backups());
     try testing.expectEqualSlices(u8, saved, try b.world.tmp.dir.readFileAlloc(testing.io, "ZZZPSTools/backups/USD_666-2026-09-28_19-15-17.bin", a, .limited(1 << 20)));
     try testing.expectEqualStrings("Soldier 11 has all of this on already.", get(get(try formAfter(&b, form_json, "[]"), "put"), "why").string);
@@ -916,21 +954,14 @@ test "an older server kicks first" {
     vivian.discs[0] = .{ .id = 34341, .level = 15, .lines = &.{.{ .key = 11103, .base = 550 }} };
     const newer = (try puton.inSave(a, saved, 1331, vivian)).bytes;
     const form_json = try movedForm(&b);
-    var server: struct {
-        b: *actions.Bench,
-        newer: []const u8,
-
-        fn call(context: *anyopaque) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            const sent = self.b.ctl.commands.items;
-            if (!std.mem.eql(u8, sent[sent.len - 1], "kick-player 666")) return;
-            try self.b.world.tmp.dir.writeFile(testing.io, .{ .sub_path = try characterscreen.savePathIn(self.b.world, 666), .data = self.newer });
-        }
-    } = .{ .b = &b, .newer = newer };
-    b.ctl.on_command = .{ .context = &server, .call = &@TypeOf(server).call };
-    b.ctl.refusal = "\x1b[31merror\x1b[0m: invalid action provided; consider reading the source to find out what's accepted.\n";
+    var server: unlock.GameServer = .{ .world = b.world, .ctl = &b.ctl, .playing = newer };
+    b.ctl.on_command = server.hook();
+    b.ctl.refusal = no_command;
     b.ctl.refusals = 1;
     try putOn(&b, "666", form_json);
+    try server.leave();
+    // The kick and a second one for nobody, then both again to see that it stayed.
+    try testing.expectEqualStrings("kick-player 666 | kick-player 1 | kick-player 666 | kick-player 1", try std.mem.join(a, " | ", commandList(&b)[1..]));
     try actions.expectShown(try b.shown(), "This server version can't put gear on while you play, so it goes into the save file. That kicks you from the game.");
     try actions.expectShown(try b.shown(), "Soldier 11 has it on in UID 666's save: 2 new, 5 unchanged.");
     // The save the kick wrote is the one changed: disc 9 is still there, and the new ones come after it.
@@ -941,62 +972,104 @@ test "an older server kicks first" {
     try testing.expectEqualSlices(u8, newer, try b.world.tmp.dir.readFileAlloc(testing.io, "ZZZPSTools/backups/USD_666-2026-09-28_19-15-17.bin", a, .limited(1 << 20)));
 }
 
+test "someone who logs in while an older server's save is changed keeps what was put on" {
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const saved = try puton.gearedSave(scratch.allocator());
+    // The first command is the one it doesn't have. They're back in right after a kick for nobody: once, twice, once
+    // it's in the save, and every time.
+    const cases = [_]struct { logins: []const usize, stays: bool, backups: usize }{
+        .{ .logins = &.{3}, .stays = true, .backups = 2 },
+        .{ .logins = &.{ 3, 5 }, .stays = true, .backups = 3 },
+        .{ .logins = &.{4}, .stays = true, .backups = 1 },
+        .{ .logins = &.{ 3, 5, 7 }, .stays = false, .backups = 3 },
+    };
+    for (cases) |case| {
+        var b: actions.Bench = undefined;
+        try benchOn(&b, saved, .battlestats);
+        defer b.deinit();
+        const form_json = try movedForm(&b);
+        var server: unlock.GameServer = .{ .world = b.world, .ctl = &b.ctl, .playing = saved, .logins = case.logins };
+        b.ctl.on_command = server.hook();
+        b.ctl.refusal = no_command;
+        b.ctl.refusals = 1;
+        try putOn(&b, "666", form_json);
+        try server.leave();
+        try testing.expectEqualSlices(u8, if (case.stays) try withForm(&b, saved, form_json) else saved, try unlock.saveOf(b.world, 666));
+        try testing.expectEqual(case.backups, try b.backups());
+        const shown = try b.shown();
+        try testing.expectEqual(@as(usize, @intFromBool(case.stays)), std.mem.count(u8, shown, "Soldier 11 has it on in UID 666's save: 2 new, 5 unchanged."));
+        if (!case.stays) try testing.expectEqualStrings(still_written, try b.card());
+        try testing.expectEqualStrings(if (case.stays) "{\"screen\":\"loadout\",\"ok\":true}" else "{\"screen\":\"loadout\",\"ok\":false}", try b.changed());
+        try testing.expectEqual(if (case.stays) @as(?u32, 666) else null, (try b.world.state()).answers.last_uid);
+    }
+}
+
+const still_written = "UID 666's save is still being written, so nothing was put on. Try again in a moment.";
+
 test "a save that can't take it stays as it is" {
     var scratch = std.heap.ArenaAllocator.init(testing.allocator);
     defer scratch.deinit();
     const s = scratch.allocator();
     const saved = try puton.gearedSave(s);
-    {
-        // It never settles.
+    var full_bag = try puton.geared(s);
+    var many: std.ArrayList(savefile.DiscIn) = .empty;
+    try many.appendSlice(s, full_bag.discs);
+    while (many.items.len < puton.most_discs) try many.append(s, .{ .uid = @intCast(many.items.len + 1), .id = 31741, .lines = &.{.{ 11103, 550, 0 }} });
+    full_bag.discs = many.items;
+    // What's in it once the server has answered (nobody is in the game), or once the kick has it written (an older one).
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ saved[0 .. saved.len / 2], still_written },
+        .{ try savefile.made(s, full_bag), "UID 666 already has as many as the server allows, so nothing was added." },
+        .{ try savefile.sample(s, .{ .characters = &.{1011} }), "Soldier 11 isn't in UID 666's save yet, so the game shows them as locked." },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |older| {
         var b: actions.Bench = undefined;
         try benchOn(&b, saved, .battlestats);
         defer b.deinit();
         const form_json = try movedForm(&b);
-        b.ctl.refusal = actions.no_entry;
-        b.ctl.refusals = 1;
-        var sleeper: unlock.Sleeper = .{ .world = b.world, .keeps_changing = true };
-        b.system.on_sleep = sleeper.hook();
+        var away: Away = .init(&b, 1);
+        away.leaves = case[0];
+        var server: unlock.GameServer = .{ .world = b.world, .ctl = &b.ctl, .playing = case[0] };
+        if (older) {
+            b.ctl.on_command = server.hook();
+            b.ctl.refusal = no_command;
+            b.ctl.refusals = 1;
+        } else b.ctl.on_command = away.hook();
         try putOn(&b, "666", form_json);
-        try testing.expectEqualStrings("UID 666's save is still being written, so nothing was put on. Try again in a moment.", try b.card());
+        try testing.expectEqualStrings(case[1], try b.card());
         try testing.expectEqualStrings("{\"screen\":\"loadout\",\"ok\":false}", try b.changed());
+        try testing.expectEqual(@as(usize, if (older) 3 else 1), commandList(&b).len);
         try testing.expectEqual(@as(usize, 0), try b.backups());
+        try testing.expectEqualSlices(u8, case[0], try unlock.saveOf(b.world, 666));
         try testing.expectEqual(@as(?u32, null), (try b.world.state()).answers.last_uid);
-    }
+    };
     {
-        // The bag is full.
-        var what = try puton.geared(s);
-        var many: std.ArrayList(savefile.DiscIn) = .empty;
-        try many.appendSlice(s, what.discs);
-        while (many.items.len < puton.most_discs) try many.append(s, .{ .uid = @intCast(many.items.len + 1), .id = 31741, .lines = &.{.{ 11103, 550, 0 }} });
-        what.discs = many.items;
-        const full = try savefile.made(s, what);
-        var b: actions.Bench = undefined;
-        try benchOn(&b, full, .battlestats);
-        defer b.deinit();
-        const form_json = try movedForm(&b);
-        b.ctl.refusal = actions.no_entry;
-        b.ctl.refusals = 1;
-        try putOn(&b, "666", form_json);
-        try testing.expectEqualStrings("UID 666 already has as many as the server allows, so nothing was added.", try b.card());
-        try testing.expectEqual(@as(usize, 0), try b.backups());
-        try testing.expectEqualSlices(u8, full, try unlock.saveOf(b.world, 666));
-    }
-    {
-        // The server stops between the two commands.
+        // The save the kick wrote has all of it on already.
         var b: actions.Bench = undefined;
         try benchOn(&b, saved, .battlestats);
         defer b.deinit();
         const form_json = try movedForm(&b);
-        b.ctl.refusal = actions.no_entry;
-        var stops: struct {
-            b: *actions.Bench,
-
-            fn call(context: *anyopaque) anyerror!void {
-                const self: *@This() = @ptrCast(@alignCast(context));
-                if (self.b.ctl.commands.items.len == 2) self.b.ctl.refusal = "error: receive failed: PortUnreachable\n";
-            }
-        } = .{ .b = &b };
-        b.ctl.on_command = .{ .context = &stops, .call = &@TypeOf(stops).call };
+        const on = try withForm(&b, saved, form_json);
+        var server: unlock.GameServer = .{ .world = b.world, .ctl = &b.ctl, .playing = on };
+        b.ctl.on_command = server.hook();
+        b.ctl.refusal = no_command;
+        b.ctl.refusals = 1;
+        try putOn(&b, "666", form_json);
+        try actions.expectShown(try b.shown(), "Soldier 11 has all of this on already.");
+        try testing.expectEqualStrings("{\"screen\":\"loadout\",\"ok\":true}", try b.changed());
+        try testing.expectEqual(@as(usize, 0), try b.backups());
+        try testing.expectEqualSlices(u8, on, try unlock.saveOf(b.world, 666));
+    }
+    {
+        // An older server that stops before the kick.
+        var b: actions.Bench = undefined;
+        try benchOn(&b, saved, .battlestats);
+        defer b.deinit();
+        const form_json = try movedForm(&b);
+        var server: unlock.GameServer = .{ .world = b.world, .ctl = &b.ctl, .stops_after = 1 };
+        b.ctl.on_command = server.hook();
+        b.ctl.refusal = no_command;
         try putOn(&b, "666", form_json);
         try testing.expectEqualStrings("The game server isn't answering, so nothing was changed. Are the servers still running?", try b.card());
         try testing.expectEqualSlices(u8, saved, try unlock.saveOf(b.world, 666));

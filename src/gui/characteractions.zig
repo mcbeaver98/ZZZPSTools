@@ -179,7 +179,7 @@ fn applyRun(ctx: changes.Context, args: std.json.Value) anyerror!void {
         events.say(.info, stopped_text, .{ name, sent, plan.items.len, uid });
     }
     if (awakened) |on| {
-        try potential.turnOn(unlock_ctx, ctx.runner, ctx.system, uid, id, name, on.row, on.wanted.value, @intCast(levels.len));
+        try potential.turnOn(unlock_ctx, ctx.runner, uid, id, name, on.row, on.wanted.value, @intCast(levels.len));
         try ctx.sent.put(uid, id, on.wanted.row.key, on.wanted.value, on.at);
     }
 }
@@ -264,7 +264,7 @@ fn unlockRun(ctx: changes.Context, args: std.json.Value) anyerror!void {
         return;
     }
     try unlock.checkIds(unlock_ctx, known, uid, ready.save, ids);
-    try unlock.addAfterKick(unlock_ctx, known, ctx.runner, ctx.system, uid, ids);
+    try unlock.addAfterKick(unlock_ctx, known, ctx.runner, uid, ids);
     changes.remember(ctx, uid);
 }
 
@@ -543,6 +543,14 @@ test "Apply stops at the first refusal and says how many went through" {
     try testing.expectEqual(@as(?u32, 666), (try b.world.state()).answers.last_uid);
 }
 
+/// What a change to a player's save sends: the kick and a second one for nobody, then both again to see that
+/// it stayed (`unlock.AfterKick`).
+fn kicksOf(comptime uid: []const u8) []const u8 {
+    const both = "kick-player " ++ uid ++ " | kick-player 1";
+    return both ++ " | " ++ both;
+}
+const kicked = kicksOf("666");
+
 /// UID 666: Anby, and the newcomer (Testa) with Potential 2 in the save but switched off.
 fn potentialOff(a: std.mem.Allocator) ![]u8 {
     return characterscreen.saveBytes(a, &.{ .{ .id = 1011 }, .{ .id = 1991, .awake_id = 199101 } }, &.{});
@@ -563,7 +571,7 @@ test "Apply with Potential above 0 on an older save switches it on" {
 
     // Potential 1: the first row's ID, then the save is switched on.
     try b.apply("{\"uid\":\"666\",\"id\":1991,\"form\":{\"potential\":1}}");
-    try testing.expectEqualStrings("mod-avatar-meta awakening 666 1991 199100 | kick-player 666", try b.commands());
+    try testing.expectEqualStrings("mod-avatar-meta awakening 666 1991 199100 | " ++ kicked, try b.commands());
     const shown = try b.shown();
     try expectBefore(shown, "Testa: 1 change applied for UID 666.", "Turning on Testa's Potential in the save. That kicks you from the game.");
     try expectBefore(shown, "Turning on Testa's Potential in the save. That kicks you from the game.", "Testa's Potential is on. Log in again.");
@@ -584,7 +592,7 @@ test "the save's own Potential, switched off, is a change: Apply sends it and sw
 
     try b.expectPotential(0, true);
     try b.apply("{\"uid\":\"666\",\"id\":1991,\"form\":{\"potential\":2}}");
-    try testing.expectEqualStrings("mod-avatar-meta awakening 666 1991 199101 | kick-player 666", try b.commands());
+    try testing.expectEqualStrings("mod-avatar-meta awakening 666 1991 199101 | " ++ kicked, try b.commands());
     try testing.expectEqualStrings("{\"screen\":\"character\",\"ok\":true}", try b.changed());
     try testing.expectEqual(@as(usize, 1), try b.backups());
     const testa = (try b.save(666)).character(1991).?;
@@ -618,28 +626,30 @@ test "Potential that couldn't be switched on is offered again, and a second Appl
         try b.expectPotential(0, true);
 
         b.ctl.refusal = null;
+        b.ctl.commands.clearRetainingCapacity();
         try b.apply(form);
-        try testing.expectEqual(@as(usize, 4), b.ctl.commands.items.len);
+        try testing.expectEqualStrings("mod-avatar-meta awakening 666 1991 199101 | " ++ kicked, try b.commands());
         try testing.expectEqualStrings("{\"screen\":\"character\",\"ok\":true}", try b.changed());
         try testing.expect((try b.save(666)).character(1991).?.awake_enabled);
         try b.expectPotential(2, false);
     }
     {
-        // The save never stops changing.
+        // They're back in before the save is changed, every time: after the second, fourth and sixth kick.
         var b: Bench = undefined;
         try b.init(&.{older});
         defer b.deinit();
-        var sleeper: unlock.Sleeper = .{ .world = b.world, .keeps_changing = true };
-        b.system.on_sleep = sleeper.hook();
+        var server: unlock.GameServer = .{ .world = b.world, .ctl = &b.ctl, .logins = &.{ 3, 5, 7 } };
+        b.ctl.on_command = server.hook();
         try b.apply(form);
         try testing.expectEqualStrings("UID 666's save is still being written, so Potential wasn't switched on in it. Try again in a moment.", try b.card());
         try testing.expectEqualStrings("{\"screen\":\"character\",\"ok\":false}", try b.changed());
-        try testing.expectEqual(@as(usize, 0), try b.backups());
+        try testing.expect(std.mem.indexOf(u8, try b.shown(), "Potential is on") == null);
+        try testing.expectEqual(@as(usize, 3), try b.backups());
         try testing.expectEqual(@as(?u32, null), b.lane.sent.after(666, 1991, "potential", characterscreen.saved_at));
 
-        // The server has finished writing: the level is there, still switched off.
-        b.system.on_sleep = null;
-        try b.world.tmp.dir.writeFile(testing.io, .{ .sub_path = try characterscreen.savePathIn(b.world, 666), .data = older });
+        // They stay out: the level is there, still switched off.
+        try testing.expectEqualSlices(u8, older, try unlock.saveOf(b.world, 666));
+        b.ctl.on_command = null;
         try characterscreen.touch(b.world, 666, characterscreen.saved_at);
         try b.expectPotential(0, true);
         try b.apply(form);
@@ -660,7 +670,7 @@ test "Potential is switched on even when a later row is refused" {
     b.ctl.refusals = 1;
 
     try b.apply("{\"uid\":\"666\",\"id\":1991,\"form\":{\"potential\":1,\"favorite\":1}}");
-    try testing.expectEqualStrings("mod-avatar-meta awakening 666 1991 199100 | mod-avatar-meta favorite 666 1991 1 | kick-player 666", try b.commands());
+    try testing.expectEqualStrings("mod-avatar-meta awakening 666 1991 199100 | mod-avatar-meta favorite 666 1991 1 | " ++ kicked, try b.commands());
     try testing.expectEqualStrings("The server rejected this value, so nothing was changed.", try b.card());
     try testing.expectEqualStrings("{\"screen\":\"character\",\"ok\":false}", try b.changed());
     try expectBefore(try b.shown(), "Testa: 1 of 2 changes applied for UID 666. The rest weren't.", "Testa's Potential is on. Log in again.");
@@ -702,7 +712,8 @@ test "Unlock Seth kicks, backs up and adds them; Unlock all adds every locked on
     defer b.deinit();
 
     try b.unlockWith("{\"uid\":\"667\",\"ids\":[1271]}");
-    try testing.expectEqualStrings("kick-player 667", try b.commands());
+    const first = comptime kicksOf("667");
+    try testing.expectEqualStrings(first, try b.commands());
     try expectShown(try b.shown(), "Added Seth to UID 667's save. It'll show the next time UID 667 logs in. The save before this is in backups\\USD_667-");
     try testing.expectEqualStrings("{\"screen\":\"character\",\"ok\":true}", try b.changed());
     try testing.expect((try b.save(667)).character(1271) != null);
@@ -710,7 +721,7 @@ test "Unlock Seth kicks, backs up and adds them; Unlock all adds every locked on
 
     // Unlock all: everyone locked in UID 666's save, worked out here.
     try b.unlockWith("{\"uid\":\"666\",\"all\":true}");
-    try testing.expectEqualStrings("kick-player 667 | kick-player 666", try b.commands());
+    try testing.expectEqualStrings(first ++ " | " ++ kicked, try b.commands());
     try expectShown(try b.shown(), "Added Ben and Seth to UID 666's save. They'll show the next time UID 666 logs in.");
     try testing.expectEqualStrings("{\"screen\":\"character\",\"ok\":true}", try b.changed());
     const full = try b.save(666);
@@ -726,7 +737,7 @@ test "Unlock Seth kicks, backs up and adds them; Unlock all adds every locked on
     try testing.expectEqualStrings("Character 1999 isn't in this build's list of characters, so it can't be added to a save.", try b.card());
     try testing.expectEqualStrings("{\"screen\":\"character\",\"ok\":false}", try b.changed());
     // Neither kicked anyone, and the saves are as they were.
-    try testing.expectEqualStrings("kick-player 667 | kick-player 666", try b.commands());
+    try testing.expectEqualStrings(first ++ " | " ++ kicked, try b.commands());
     try testing.expectEqual(@as(usize, 2), try b.backups());
     try testing.expectEqualSlices(u8, before, try unlock.saveOf(b.world, 666));
 }
@@ -741,7 +752,7 @@ test "the window's unlock on Kaysanrooms kicks through server\\, then edits the 
         defer b.deinit();
         try testing.expect((try b.save(666)).character(1121) == null);
         try b.unlockWith("{\"uid\":\"666\",\"all\":true}");
-        try testing.expectEqualStrings("kick-player 666", try b.commands());
+        try testing.expectEqualStrings(kicked, try b.commands());
         try testing.expect(std.mem.endsWith(u8, b.ctl.last_cwd, "\\server"));
         try testing.expectEqualStrings("{\"screen\":\"character\",\"ok\":true}", try b.changed());
         const full = try b.save(666);
@@ -869,7 +880,7 @@ test "Unlock all says why a save can't take anyone, and writes nothing without a
 
     // An empty list is written only after the kick.
     try b.unlockWith("{\"uid\":\"669\",\"all\":true}");
-    try testing.expectEqualStrings("kick-player 669", try b.commands());
+    try testing.expectEqualStrings(comptime kicksOf("669"), try b.commands());
     try testing.expectEqual(@as(usize, 6), (try b.save(669)).characters.len);
     try testing.expectEqual(@as(usize, 1), try b.backups());
 }

@@ -1,5 +1,6 @@
 //! The character unlock's rules: who is locked, the bytes of a new character, and adding
-//! characters to a save. Only `look` and `add` touch files, and only `add` writes.
+//! characters to a save. Also changing a save while the servers run (`AfterKick`), which Potential
+//! and Loadout share.
 
 const std = @import("std");
 const protobuf = @import("protobuf.zig");
@@ -13,7 +14,6 @@ const servers = @import("servers.zig");
 const words = @import("words.zig");
 const ctl = @import("ctl.zig");
 const builder = @import("builder.zig");
-const System = @import("system.zig").System;
 const Events = @import("events.zig").Events;
 const swap = @import("swap.zig");
 const Names = names_mod.Names;
@@ -54,8 +54,10 @@ pub const Look = union(enum) {
 pub const Read = union(enum) {
     no_save,
     unreadable: anyerror,
-    found: struct { bytes: []const u8, save: savefile.Save },
+    found: Found,
 };
+
+pub const Found = struct { bytes: []const u8, save: savefile.Save };
 
 pub fn readSave(ctx: Context, uid: u32) !Read {
     const bytes = loadSave(ctx, uid) catch |err| switch (err) {
@@ -124,14 +126,22 @@ pub fn checkIds(ctx: Context, known: Facts, uid: u32, save: savefile.Save, ids: 
 }
 
 /// Appends a new entry for each of `wanted` to the player's save, after backing it up. A repeated
-/// ID counts once, and an empty list changes and says nothing. The caller
-/// holds `run.lock` with the servers stopped, or has just kicked the player. Every refusal is
-/// said, returns `error.Reported`, and leaves the save and `backups\` as they were.
+/// ID counts once, and an empty list changes and says nothing. The caller holds `run.lock` with
+/// the servers stopped; while they run it's `addAfterKick`. Every refusal is said, returns
+/// `error.Reported`, and leaves the save and `backups\` as they were.
 pub fn add(ctx: Context, known: Facts, uid: u32, wanted: []const u32) !void {
-    const events = ctx.events;
     const ids = try distinct(ctx.allocator, wanted);
     if (ids.len == 0) return;
-    const found = switch (try readSave(ctx, uid)) {
+    const list = try nameList(ctx.allocator, known.names, ids);
+    const bytes = try withAdded(ctx, known, uid, try readSave(ctx, uid), ids);
+    sayAdded(ctx.events, uid, ids.len, list, try replaceSave(ctx, uid, bytes));
+}
+
+/// The save `on_disk` with a new entry for each of `ids`, which has no repeats. A save that can't
+/// take them is said, and is error.Reported.
+fn withAdded(ctx: Context, known: Facts, uid: u32, on_disk: Read, ids: []const u32) ![]const u8 {
+    const events = ctx.events;
+    const found = switch (on_disk) {
         .no_save => {
             events.say(.failure, no_save_text, .{uid});
             return error.Reported;
@@ -156,28 +166,28 @@ pub fn add(ctx: Context, known: Facts, uid: u32, wanted: []const u32) !void {
     const start = known.names.newCharacter();
     const entries = try ctx.allocator.alloc([]const u8, ids.len);
     for (ids, entries) |id, *entry| entry.* = try newEntry(ctx.allocator, id, (try known.tables.potentialOf(ctx.allocator, id)).len, start);
-    const list = try nameList(ctx.allocator, known.names, ids);
     const bytes = try appended(ctx.allocator, found.bytes, entries);
     const check = try savefile.parse(ctx.allocator, bytes);
     if (check.characters.len != found.save.characters.len + ids.len) return error.Malformed;
     for (found.save.characters, check.characters[0..found.save.characters.len]) |old, now| if (old.id != now.id) return error.Malformed;
     for (ids, check.characters[found.save.characters.len..]) |id, now| if (id != now.id) return error.Malformed;
-
-    var data = try std.Io.Dir.cwd().openDir(ctx.io, try ctx.layout.path(ctx.allocator, &.{"data"}), .{});
-    defer data.close(ctx.io);
     if (!start.checked(ctx.selection.client_version)) events.note("new-character start values haven't been rechecked for {s}; going ahead", .{ctx.selection.client_version});
-    const backup = replaceSave(ctx, data, uid, bytes) catch |err| switch (err) {
-        error.ReadBack => return error.Reported,
-        else => return err,
-    };
-    events.say(.success, "Added {s} to UID {d}'s save. {s} show the next time UID {d} logs in. The save before this is in backups\\{s}.", .{ list, uid, if (ids.len == 1) "It'll" else "They'll", uid, backup });
+    return bytes;
 }
 
-/// Backs the save up (`players.backupSave`), writes `bytes` to a new file, swaps it in and reads
-/// it back. Returns the backup's name. error.ReadBack after the swap when it doesn't match: that
-/// failure is said here, since only this knows the backup's name, so callers add nothing to it.
-pub fn replaceSave(ctx: Context, data: std.Io.Dir, uid: u32, bytes: []const u8) ![]const u8 {
+/// `list` names the `count` that were added. It's made before the save is written, so nothing can
+/// fail after that.
+fn sayAdded(events: Events, uid: u32, count: usize, list: []const u8, backup: []const u8) void {
+    events.say(.success, "Added {s} to UID {d}'s save. {s} show the next time UID {d} logs in. The save before this is in backups\\{s}.", .{ list, uid, if (count == 1) "It'll" else "They'll", uid, backup });
+}
+
+/// Backs the player's save up (`players.backupSave`), writes `bytes` to a new file, swaps it in and
+/// reads it back. Returns the backup's name. A save that doesn't read back as written is said here,
+/// since only this knows the backup's name, and is error.Reported.
+pub fn replaceSave(ctx: Context, uid: u32, bytes: []const u8) ![]const u8 {
     const events = ctx.events;
+    var data = try std.Io.Dir.cwd().openDir(ctx.io, try ctx.layout.path(ctx.allocator, &.{"data"}), .{});
+    defer data.close(ctx.io);
     var root = try std.Io.Dir.cwd().openDir(ctx.io, ctx.layout.root, .{});
     defer root.close(ctx.io);
     var backups = try root.createDirPathOpen(ctx.io, "backups", .{});
@@ -198,100 +208,112 @@ pub fn replaceSave(ctx: Context, data: std.Io.Dir, uid: u32, bytes: []const u8) 
     };
     if (!std.mem.eql(u8, back, bytes)) {
         events.say(.failure, "UID {d}'s save didn't read back as written. The save before this is in backups\\{s}, and ZZZPSTools import-save puts it back.", .{ uid, backup });
-        return error.ReadBack;
+        return error.Reported;
     }
     return backup;
 }
 
-const poll_ms = 100;
-const wait_ms = 3000;
-
-/// What a look at a save found. A missing file is a look too.
-const Seen = struct {
-    exists: bool,
-    size: u64,
-    mtime_ns: i96,
-
-    fn same(self: Seen, other: Seen) bool {
-        return self.exists == other.exists and self.size == other.size and self.mtime_ns == other.mtime_ns;
-    }
-};
-
-fn seen(ctx: Context, data: std.Io.Dir, uid: u32) !Seen {
-    const stat = data.statFile(ctx.io, try players.savePath(ctx.allocator, uid), .{}) catch |err| switch (err) {
-        error.FileNotFound => return .{ .exists = false, .size = 0, .mtime_ns = 0 },
-        else => return err,
-    };
-    return .{ .exists = true, .size = stat.size, .mtime_ns = stat.mtime.toNanoseconds() };
-}
-
-/// `add` for a player on running servers: kicks them, which makes the server save them, waits
-/// until the save on disk has stopped changing, then adds. Nothing is written until the wait is
-/// over, and every refusal is said and returns `error.Reported`.
-pub fn addAfterKick(ctx: Context, known: Facts, runner: builder.Runner, system: System, uid: u32, ids: []const u32) !void {
-    _ = kickAndWait(ctx, runner, system, uid) catch |err| switch (err) {
+/// `add` for a player on running servers, until the save has them for good (`AfterKick`). Every
+/// refusal is said and returns `error.Reported`.
+pub fn addAfterKick(ctx: Context, known: Facts, runner: builder.Runner, uid: u32, wanted: []const u32) !void {
+    const ids = try distinct(ctx.allocator, wanted);
+    if (ids.len == 0) return;
+    const list = try nameList(ctx.allocator, known.names, ids);
+    var saves: AfterKick = .{ .ctx = ctx, .runner = runner, .uid = uid };
+    addEach(&saves, known, ids) catch |err| switch (err) {
         error.NeverSettled => {
             ctx.events.say(.warning, "UID {d}'s save is still being written, so nothing was added. Try again in a moment.", .{uid});
             return error.Reported;
         },
         else => return err,
     };
-    try add(ctx, known, uid, ids);
+    sayAdded(ctx.events, uid, ids.len, list, saves.backup.?);
 }
 
-pub const Settled = enum { moved, unmoved };
-
-/// Kicks `uid` and waits up to 3 s, looking every 100 ms, until the save has moved, two looks
-/// agree, it parses, has a character list and holds every section it had before the kick.
-/// Unmoved means the player was offline. A refused kick is explained (`ctl.explain`) and returns
-/// error.Reported. A save that moved but never settled returns error.NeverSettled, unsaid: each
-/// caller says what it didn't do.
-pub fn kickAndWait(ctx: Context, runner: builder.Runner, system: System, uid: u32) !Settled {
-    var data = try std.Io.Dir.cwd().openDir(ctx.io, try ctx.layout.path(ctx.allocator, &.{"data"}), .{});
-    defer data.close(ctx.io);
-    const before = try seen(ctx, data, uid);
-    const had = sectionsIn(ctx, data, uid) orelse 0;
-
-    const outcome = try ctl.kick(kickContext(ctx, runner), uid);
-    if (outcome != .ok) {
-        ctl.explain(ctx.events, outcome, uid);
-        return error.Reported;
+/// One that's in the save before anything was written is refused, as `add` does; after that, being
+/// in it is what's asked for.
+fn addEach(saves: *AfterKick, known: Facts, ids: []const u32) !void {
+    while (true) {
+        const on_disk = try saves.next();
+        const missing = if (saves.backup == null) ids else try notIn(saves.ctx.allocator, on_disk, ids);
+        if (missing.len == 0) return;
+        try saves.write(try withAdded(saves.ctx, known, saves.uid, on_disk, missing));
     }
-
-    // Unmoved by the limit means the player wasn't online: the file is already current. The server
-    // rewrites in place, so a look can catch half a file, and a cut at a field boundary can parse
-    // by chance: it takes two equal looks that also parse, hold a character list and every
-    // section the save had before.
-    var last = before;
-    var moved = false;
-    for (0..wait_ms / poll_ms) |_| {
-        system.sleep(poll_ms);
-        const now = try seen(ctx, data, uid);
-        if (!now.same(before)) moved = true;
-        if (moved and now.same(last) and settledWith(ctx, data, uid, had)) return .moved;
-        last = now;
-    }
-    if (moved) return error.NeverSettled;
-    return .unmoved;
 }
+
+/// Those of `ids` the save `on_disk` doesn't have.
+fn notIn(allocator: std.mem.Allocator, on_disk: Read, ids: []const u32) ![]const u32 {
+    if (on_disk != .found) return ids;
+    var out: std.ArrayList(u32) = .empty;
+    for (ids) |id| if (on_disk.found.save.character(id) == null) try out.append(allocator, id);
+    return out.items;
+}
+
+/// A UID no player has: the servers number them from 666 (`base_player_uid`).
+const nobody: u32 = 1;
+
+/// How often a change is made before it's given up. Each time, a login got in before it.
+const most_writes = 3;
+
+/// Changing a player's save while the servers run. They keep it in memory while the player is in the
+/// game and write it over the file when they leave, so a change goes in after a kick. Someone who is
+/// back in before it's written has the save from before it, and the server writes that back later: the
+/// change is only in for good once a save that `next` gives has it. So a caller asks `next`, stops
+/// when its change is there, or else writes it with `write` and asks `next` again.
+pub const AfterKick = struct {
+    ctx: Context,
+    runner: builder.Runner,
+    uid: u32,
+    /// The last `write`'s backup: the save from right before it.
+    backup: ?[]const u8 = null,
+    writes: usize = 0,
+    /// The server has taken a command, so it was there.
+    answered: bool = false,
+
+    /// Kicks the player and gives the save the server then wrote. It answers a kick before it writes,
+    /// but does one thing at a time, so its answer to a second one, for nobody, means the save is
+    /// whole. That there's nobody to kick is an answer too, though today's servers take any UID. A
+    /// refused kick is explained (`ctl.explain`) and is error.Reported. A save that can't be
+    /// read by then, or lacks the character list every online player's has, is error.NeverSettled,
+    /// unsaid: each caller says what it didn't do.
+    pub fn next(self: *AfterKick) !Read {
+        const ctx = self.ctx;
+        for ([_]u32{ self.uid, nobody }) |who| switch (try ctl.kick(kickContext(ctx, self.runner), who)) {
+            .ok, .not_logged_in => self.answered = true,
+            else => |outcome| {
+                // It was there a moment ago, so it has stopped, and it writes every save before it does.
+                if (outcome == .no_server and self.answered) break;
+                ctl.explain(ctx.events, outcome, self.uid);
+                return error.Reported;
+            },
+        };
+        const on_disk = try readSave(ctx, self.uid);
+        switch (on_disk) {
+            .no_save => {},
+            .unreadable => |err| {
+                ctx.events.note("save read after the kick: {s}", .{@errorName(err)});
+                return error.NeverSettled;
+            },
+            .found => |found| if (!found.save.has_characters) {
+                ctx.events.note("save read after the kick: no character list", .{});
+                return error.NeverSettled;
+            },
+        }
+        return on_disk;
+    }
+
+    /// `replaceSave` on the save `next` gave, keeping the backup's name. error.NeverSettled, with
+    /// nothing written, once it has done that `most_writes` times.
+    pub fn write(self: *AfterKick, bytes: []const u8) !void {
+        if (self.writes == most_writes) return error.NeverSettled;
+        if (self.writes > 0) self.ctx.events.note("UID {d} was back in the game before the change was written, so it's made again", .{self.uid});
+        self.backup = try replaceSave(self.ctx, self.uid, bytes);
+        self.writes += 1;
+    }
+};
 
 fn kickContext(ctx: Context, runner: builder.Runner) ctl.Context {
     return .{ .allocator = ctx.allocator, .io = ctx.io, .layout = ctx.layout, .runner = runner, .selection = ctx.selection };
-}
-
-/// The save's top-level sections (`savefile.topFields`); null when it can't be read or parsed.
-fn sectionsIn(ctx: Context, data: std.Io.Dir, uid: u32) ?u64 {
-    const bytes = savefile.load(ctx.allocator, ctx.io, data, uid) catch return null;
-    return savefile.topFields(bytes) catch null;
-}
-
-/// Whether the save parses, holds a character list, as an online player's always does, and
-/// every section in `had`.
-fn settledWith(ctx: Context, data: std.Io.Dir, uid: u32, had: u64) bool {
-    const bytes = savefile.load(ctx.allocator, ctx.io, data, uid) catch return false;
-    const save = savefile.parse(ctx.allocator, bytes) catch return false;
-    const now = savefile.topFields(bytes) catch return false;
-    return save.has_characters and now & had == had;
 }
 
 /// Asks each player with a save and someone locked. A problem here is said and the next player
@@ -987,25 +1009,60 @@ test "offering to one player leaves the others alone" {
     try std.testing.expect((try savefile.parse(a, try saveOf(world, 667))).character(1991) != null);
 }
 
-/// A runner in place of `zig build ctl` that records each command, and writes `on_kick` over
-/// player 666's save when `kick-player` arrives, as the server does.
-const Kicks = struct {
+/// The game server behind a `FakeCtl`, as far as one player's save goes. It answers a kick before it
+/// has written their save: half of it is in the file by then, and the rest before the next command is
+/// taken. Someone who logs in gets the save as it is at that moment, and what they have in the game
+/// is written over it when they leave. Shared with potential.zig's and the window's tests.
+pub const GameServer = struct {
     world: *World,
-    commands: std.ArrayList([]const u8) = .empty,
-    on_kick: ?[]const u8 = null,
+    ctl: *testing.FakeCtl,
+    uid: u32 = 666,
+    /// The save of the player in the game; null while they aren't.
+    playing: ?[]const u8 = null,
+    /// After which commands they log in, counted from 1.
+    logins: []const usize = &.{},
+    /// How many commands it takes before the servers stop, with everyone's save written.
+    stops_after: usize = std.math.maxInt(usize),
+    /// A kicked player's save, only half in the file yet.
+    writing: ?[]const u8 = null,
 
-    fn runner(self: *Kicks) builder.Runner {
-        return .{ .context = self, .runFn = run };
+    /// What rmctl prints when no server is there.
+    pub const gone = "error: receive failed: PortUnreachable\n";
+
+    /// For `FakeCtl.on_command`.
+    pub fn hook(self: *GameServer) @TypeOf(@as(testing.FakeCtl, .{ .allocator = undefined }).on_command) {
+        return .{ .context = self, .call = call };
     }
 
-    fn run(owner: ?*anyopaque, _: std.mem.Allocator, _: std.Io, argv: []const []const u8, _: []const u8) anyerror!builder.Ran {
-        const self: *Kicks = @ptrCast(@alignCast(owner.?));
-        const dashes = for (argv, 0..) |arg, index| {
-            if (std.mem.eql(u8, arg, "--")) break index;
-        } else return error.UnexpectedCommand;
-        try self.commands.append(self.world.allocator, try std.mem.join(self.world.allocator, " ", argv[dashes + 1 ..]));
-        if (self.on_kick) |bytes| try writeSave(self.world, 666, bytes);
-        return .{ .ok = true, .output = "" };
+    /// The player closes the game, if they're in it. What a test looks at after this is what stays.
+    pub fn leave(self: *GameServer) !void {
+        try self.finish();
+        if (self.playing) |bytes| try writeSave(self.world, self.uid, bytes);
+        self.playing = null;
+    }
+
+    fn finish(self: *GameServer) !void {
+        if (self.writing) |bytes| try writeSave(self.world, self.uid, bytes);
+        self.writing = null;
+    }
+
+    fn call(owner: *anyopaque) anyerror!void {
+        const self: *GameServer = @ptrCast(@alignCast(owner));
+        const sent = self.ctl.commands.items;
+        if (sent.len > self.stops_after) {
+            self.ctl.refusal = gone;
+            return self.leave();
+        }
+        try self.finish();
+        if (self.playing) |bytes| if (std.mem.eql(u8, sent[sent.len - 1], try std.fmt.allocPrint(self.ctl.allocator, "kick-player {d}", .{self.uid}))) {
+            try writeSave(self.world, self.uid, bytes[0 .. bytes.len / 2]);
+            self.writing = bytes;
+            self.playing = null;
+        };
+        if (std.mem.indexOfScalar(usize, self.logins, sent.len) != null) {
+            try self.finish();
+            self.playing = try saveOf(self.world, self.uid);
+        }
     }
 };
 
@@ -1014,201 +1071,99 @@ fn writeSave(world: *World, uid: u32, bytes: []const u8) !void {
     try world.tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = bytes });
 }
 
-/// What the server does to player 666's save while the wait looks: `first` is written at the
-/// first sleep, and with `keeps_changing` every sleep writes a file one byte longer.
-pub const Sleeper = struct {
-    world: *World,
-    count: usize = 0,
-    first: ?[]const u8 = null,
-    /// Written at the `later_at`th sleep.
-    later: ?[]const u8 = null,
-    later_at: usize = 0,
-    keeps_changing: bool = false,
+/// UID 666's save with 1991 added, as `add` makes it.
+fn with1991(a: std.mem.Allocator, known: Facts, save: []const u8) ![]const u8 {
+    return appended(a, save, &.{try newEntry(a, 1991, 2, known.names.newCharacter())});
+}
 
-    pub fn hook(self: *Sleeper) @TypeOf(@as(testing.FakeSystem, .{}).on_sleep) {
-        return .{ .context = self, .call = call };
-    }
+const still_written = "warning: UID 666's save is still being written, so nothing was added. Try again in a moment.";
 
-    fn call(owner: *anyopaque) void {
-        const self: *Sleeper = @ptrCast(@alignCast(owner));
-        self.count += 1;
-        if (self.count == 1) if (self.first) |bytes| writeSave(self.world, 666, bytes) catch @panic("test write failed");
-        if (self.count == self.later_at) if (self.later) |bytes| writeSave(self.world, 666, bytes) catch @panic("test write failed");
-        if (self.keeps_changing) {
-            const bytes = self.world.allocator.alloc(u8, self.count) catch @panic("out of memory");
-            @memset(bytes, 'x');
-            writeSave(self.world, 666, bytes) catch @panic("test write failed");
-        }
-    }
-};
-
-test "after a kick, the edit waits for the server's save" {
+test "after a kick, the save the server wrote is the one added to" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const older = try savefile.sample(a, .{ .characters = &.{1011} });
-    // A newer save: one more character, as if the player had been playing.
-    const saved = try savefile.sample(a, .{ .characters = &.{ 1011, 1121 } });
-    const world = try withSaves(a, &.{older});
+    // A newer save than the file: one more character, as if the player had been playing.
+    const newer = try savefile.sample(a, .{ .characters = &.{ 1011, 1121 } });
+    const world = try withSaves(a, &.{try savefile.sample(a, .{ .characters = &.{1011} })});
     defer world.deinit();
     var recorder: Recorder = .init(a, &.{});
     const ctx = try context(world, &recorder);
     const known = try facts(ctx);
-    // The kick writes half of it; the first sleep writes all of it.
-    var kicks: Kicks = .{ .world = world, .on_kick = saved[0 .. saved.len / 2] };
-    var sleeper: Sleeper = .{ .world = world, .first = saved };
-    var system: testing.FakeSystem = .{ .on_sleep = sleeper.hook() };
-    try addAfterKick(ctx, known, kicks.runner(), system.system(), 666, &.{1991});
-    // The result is `saved` with 1991 appended, not the older file with it appended.
-    const entry = try newEntry(a, 1991, 2, known.names.newCharacter());
-    try std.testing.expectEqualSlices(u8, try appended(a, saved, &.{entry}), try saveOf(world, 666));
-    try std.testing.expectEqualStrings("kick-player 666", kicks.commands.items[0]);
-    // The backup holds `saved`, the server's newest.
-    try std.testing.expectEqualSlices(u8, saved, try read(world, "ZZZPSTools/backups/USD_666-2026-09-28_19-15-17.bin"));
+    var fake: testing.FakeCtl = .{ .allocator = a };
+    var server: GameServer = .{ .world = world, .ctl = &fake, .playing = newer };
+    fake.on_command = server.hook();
+    try addAfterKick(ctx, known, fake.runner(), 666, &.{1991});
+    try server.leave();
+    try std.testing.expectEqualSlices(u8, try with1991(a, known, newer), try saveOf(world, 666));
+    // The second command is for nobody: its answer means the save is whole.
+    try std.testing.expectEqualStrings("kick-player 666", fake.commands.items[0]);
+    try std.testing.expectEqualStrings("kick-player 1", fake.commands.items[1]);
+    try std.testing.expectEqualSlices(u8, newer, try read(world, "ZZZPSTools/backups/USD_666-2026-09-28_19-15-17.bin"));
+    try std.testing.expect(recorder.saw("success: Added Character 1991 to UID 666's save. It'll show the next time UID 666 logs in. The save before this is in backups\\USD_666-2026-09-28_19-15-17.bin."));
 }
 
-test "someone who wasn't online waits the limit, then the file is used as it is" {
+test "someone who isn't in the game is added to as well" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const world = try withSaves(a, &.{try savefile.sample(a, .{ .characters = &.{1011} })});
+    const before = try savefile.sample(a, .{ .characters = &.{1011} });
+    const world = try withSaves(a, &.{before});
     defer world.deinit();
     var recorder: Recorder = .init(a, &.{});
     const ctx = try context(world, &recorder);
     const known = try facts(ctx);
     // The kick changes nothing.
-    var kicks: Kicks = .{ .world = world };
-    var system: testing.FakeSystem = .{};
-    try addAfterKick(ctx, known, kicks.runner(), system.system(), 666, &.{1991});
-    try std.testing.expect(system.clock >= 3000);
-    try std.testing.expect((try savefile.parse(a, try saveOf(world, 666))).character(1991) != null);
+    var fake: testing.FakeCtl = .{ .allocator = a };
+    try addAfterKick(ctx, known, fake.runner(), 666, &.{1991});
+    try std.testing.expectEqualSlices(u8, try with1991(a, known, before), try saveOf(world, 666));
+    try std.testing.expect(!recorder.saw("warning"));
 }
 
-test "a save that never settles is refused, and nothing is added" {
+test "the first change after a move from Kaysanrooms works" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const world = try withSaves(a, &.{try savefile.sample(a, .{ .characters = &.{1011} })});
+    // Kaysanrooms keeps the key bindings in the save (field 12), and Battle-stats leaves them out of
+    // what it writes.
+    const world = try withSaves(a, &.{try savefile.sample(a, .{ .characters = &.{1011}, .extra_top = &.{ 0x62, 0x04, 0x08, 0x01, 0x12, 0x00 } })});
     defer world.deinit();
+    const written = try savefile.sample(a, .{ .characters = &.{1011} });
     var recorder: Recorder = .init(a, &.{});
     const ctx = try context(world, &recorder);
     const known = try facts(ctx);
-    var kicks: Kicks = .{ .world = world };
-    // Every sleep rewrites the file with a different length.
-    var sleeper: Sleeper = .{ .world = world, .keeps_changing = true };
-    var system: testing.FakeSystem = .{ .on_sleep = sleeper.hook() };
-    try std.testing.expectError(error.Reported, addAfterKick(ctx, known, kicks.runner(), system.system(), 666, &.{1991}));
-    try std.testing.expect(recorder.saw("warning: UID 666's save is still being written, so nothing was added. Try again in a moment."));
-    try std.testing.expect(!world.exists("ZZZPSTools/backups"));
+    var fake: testing.FakeCtl = .{ .allocator = a };
+    var server: GameServer = .{ .world = world, .ctl = &fake, .playing = written };
+    fake.on_command = server.hook();
+    try addAfterKick(ctx, known, fake.runner(), 666, &.{1991});
+    try server.leave();
+    try std.testing.expectEqualSlices(u8, try with1991(a, known, written), try saveOf(world, 666));
 }
 
-test "a save cut off mid-write is waited out, not used" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const saved = try savefile.sample(a, .{ .characters = &.{ 1011, 1121 } });
-    const cut = saved[0 .. saved.len / 2];
-    try std.testing.expectError(error.Malformed, savefile.parse(a, cut));
-    const world = try withSaves(a, &.{try savefile.sample(a, .{ .characters = &.{1011} })});
-    defer world.deinit();
-    var recorder: Recorder = .init(a, &.{});
-    const ctx = try context(world, &recorder);
-    const known = try facts(ctx);
-    // The kick leaves half a file, which stays so for several looks before the rest lands.
-    var kicks: Kicks = .{ .world = world, .on_kick = cut };
-    var sleeper: Sleeper = .{ .world = world, .later = saved, .later_at = 6 };
-    var system: testing.FakeSystem = .{ .on_sleep = sleeper.hook() };
-    try addAfterKick(ctx, known, kicks.runner(), system.system(), 666, &.{1991});
-    const entry = try newEntry(a, 1991, 2, known.names.newCharacter());
-    try std.testing.expectEqualSlices(u8, try appended(a, saved, &.{entry}), try saveOf(world, 666));
-}
-
-test "a save that stays cut off is refused, and nothing is added" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const saved = try savefile.sample(a, .{ .characters = &.{ 1011, 1121 } });
-    const cut = saved[0 .. saved.len / 2];
-    const world = try withSaves(a, &.{try savefile.sample(a, .{ .characters = &.{1011} })});
-    defer world.deinit();
-    var recorder: Recorder = .init(a, &.{});
-    const ctx = try context(world, &recorder);
-    const known = try facts(ctx);
-    var kicks: Kicks = .{ .world = world, .on_kick = cut };
-    var system: testing.FakeSystem = .{};
-    try std.testing.expectError(error.Reported, addAfterKick(ctx, known, kicks.runner(), system.system(), 666, &.{1991}));
-    try std.testing.expect(recorder.saw("warning: UID 666's save is still being written, so nothing was added. Try again in a moment."));
-    try std.testing.expect(!world.exists("ZZZPSTools/backups"));
-}
-
-test "a save the kick empties and leaves empty is refused, and nothing is added" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const world = try withSaves(a, &.{try savefile.sample(a, .{ .characters = &.{1011} })});
-    defer world.deinit();
-    var recorder: Recorder = .init(a, &.{});
-    const ctx = try context(world, &recorder);
-    const known = try facts(ctx);
-    var kicks: Kicks = .{ .world = world, .on_kick = "" };
-    var system: testing.FakeSystem = .{};
-    try std.testing.expectError(error.Reported, addAfterKick(ctx, known, kicks.runner(), system.system(), 666, &.{1991}));
-    try std.testing.expect(recorder.saw("warning: UID 666's save is still being written, so nothing was added. Try again in a moment."));
-    try std.testing.expect(!world.exists("ZZZPSTools/backups"));
-}
-
-test "the wait settles only on a save with every section it had before" {
+test "a save the kick leaves cut off, empty or without characters is refused, and nothing is added" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const whole = try savefile.sample(a, .{ .characters = &.{ 1011, 1121 } });
-    // It parses and has a character list, but the W-Engines aren't written yet.
-    const part = try savefile.sample(a, .{ .characters = &.{ 1011, 1121 }, .w_engines = false });
-    {
-        const world = try withSaves(a, &.{try savefile.sample(a, .{ .characters = &.{1011} })});
-        defer world.deinit();
-        var recorder: Recorder = .init(a, &.{});
-        const ctx = try context(world, &recorder);
-        var kicks: Kicks = .{ .world = world };
-        // Three looks at the part, then the whole save lands.
-        var sleeper: Sleeper = .{ .world = world, .first = part, .later = whole, .later_at = 4 };
-        var system: testing.FakeSystem = .{ .on_sleep = sleeper.hook() };
-        try std.testing.expectEqual(Settled.moved, try kickAndWait(ctx, kicks.runner(), system.system(), 666));
-        try std.testing.expectEqual(@as(usize, 5), sleeper.count);
-    }
-    {
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ whole[0 .. whole.len / 2], "save read after the kick: Malformed" },
+        .{ "", "save read after the kick: no character list" },
+        .{ try savefile.sample(a, .{ .characters = null }), "save read after the kick: no character list" },
+    };
+    for (cases) |case| {
         const world = try withSaves(a, &.{try savefile.sample(a, .{ .characters = &.{1011} })});
         defer world.deinit();
         var recorder: Recorder = .init(a, &.{});
         const ctx = try context(world, &recorder);
         const known = try facts(ctx);
-        var kicks: Kicks = .{ .world = world };
-        var sleeper: Sleeper = .{ .world = world, .first = part };
-        var system: testing.FakeSystem = .{ .on_sleep = sleeper.hook() };
-        try std.testing.expectError(error.Reported, addAfterKick(ctx, known, kicks.runner(), system.system(), 666, &.{1991}));
-        try std.testing.expect(recorder.saw("warning: UID 666's save is still being written, so nothing was added. Try again in a moment."));
-        try std.testing.expectEqualSlices(u8, part, try saveOf(world, 666));
+        var fake: testing.FakeCtl = .{ .allocator = a };
+        var server: GameServer = .{ .world = world, .ctl = &fake, .playing = case[0] };
+        fake.on_command = server.hook();
+        try std.testing.expectError(error.Reported, addAfterKick(ctx, known, fake.runner(), 666, &.{1991}));
+        try std.testing.expect(recorder.saw(still_written));
+        try std.testing.expect(recorder.noted(case[1]));
+        try std.testing.expectEqualSlices(u8, case[0], try saveOf(world, 666));
         try std.testing.expect(!world.exists("ZZZPSTools/backups"));
     }
-}
-
-test "the wait says nothing itself for a save that never settles" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const world = try withSaves(a, &.{try savefile.sample(a, .{ .characters = &.{1011} })});
-    defer world.deinit();
-    var recorder: Recorder = .init(a, &.{});
-    const ctx = try context(world, &recorder);
-    var kicks: Kicks = .{ .world = world };
-    var sleeper: Sleeper = .{ .world = world, .keeps_changing = true };
-    var system: testing.FakeSystem = .{ .on_sleep = sleeper.hook() };
-    try std.testing.expectError(error.NeverSettled, kickAndWait(ctx, kicks.runner(), system.system(), 666));
-    try std.testing.expectEqual(@as(usize, 0), recorder.log.written().len);
-    // Nobody online: unmoved, after the limit.
-    var still: testing.FakeSystem = .{};
-    try std.testing.expectEqual(Settled.unmoved, try kickAndWait(ctx, kicks.runner(), still.system(), 667));
-    try std.testing.expect(still.clock >= 3000);
 }
 
 test "a kick the server won't take changes nothing" {
@@ -1221,9 +1176,197 @@ test "a kick the server won't take changes nothing" {
     var recorder: Recorder = .init(a, &.{});
     const ctx = try context(world, &recorder);
     const known = try facts(ctx);
-    var ctl_fake: testing.FakeCtl = .{ .allocator = a, .refusal = "PortUnreachable" };
-    var system: testing.FakeSystem = .{};
-    try std.testing.expectError(error.Reported, addAfterKick(ctx, known, ctl_fake.runner(), system.system(), 666, &.{1991}));
+    var fake: testing.FakeCtl = .{ .allocator = a, .refusal = GameServer.gone };
+    try std.testing.expectError(error.Reported, addAfterKick(ctx, known, fake.runner(), 666, &.{1991}));
     try std.testing.expect(recorder.saw("The game server isn't answering, so nothing was changed."));
+    try std.testing.expectEqual(@as(usize, 1), fake.commands.items.len);
     try std.testing.expectEqualSlices(u8, before, try saveOf(world, 666));
+    try std.testing.expect(!world.exists("ZZZPSTools/backups"));
+}
+
+test "a server that says there's nobody to kick has answered" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const newer = try savefile.sample(a, .{ .characters = &.{ 1011, 1121 } });
+    // Today's servers take a kick for anyone. One that refuses it for someone who isn't in the game has still done
+    // what came before: for the second command only, and for both.
+    for ([_]usize{ 1, 0 }) |taken| {
+        const world = try withSaves(a, &.{newer});
+        defer world.deinit();
+        var recorder: Recorder = .init(a, &.{});
+        const ctx = try context(world, &recorder);
+        const known = try facts(ctx);
+        var fake: testing.FakeCtl = .{ .allocator = a, .refusal = "\x1b[31merror\x1b[0m: error: no_entry (0)\n", .ok_first = taken };
+        var server: GameServer = .{ .world = world, .ctl = &fake, .playing = if (taken == 1) newer else null };
+        fake.on_command = server.hook();
+        try addAfterKick(ctx, known, fake.runner(), 666, &.{1991});
+        try server.leave();
+        try std.testing.expectEqualSlices(u8, try with1991(a, known, newer), try saveOf(world, 666));
+        try std.testing.expect(!recorder.saw("warning"));
+    }
+}
+
+test "servers that stop after the kick have written the save" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const newer = try savefile.sample(a, .{ .characters = &.{ 1011, 1121 } });
+    const world = try withSaves(a, &.{try savefile.sample(a, .{ .characters = &.{1011} })});
+    defer world.deinit();
+    var recorder: Recorder = .init(a, &.{});
+    const ctx = try context(world, &recorder);
+    const known = try facts(ctx);
+    var fake: testing.FakeCtl = .{ .allocator = a };
+    var server: GameServer = .{ .world = world, .ctl = &fake, .playing = newer, .stops_after = 1 };
+    fake.on_command = server.hook();
+    try addAfterKick(ctx, known, fake.runner(), 666, &.{1991});
+    try std.testing.expectEqualSlices(u8, try with1991(a, known, newer), try saveOf(world, 666));
+    try std.testing.expect(recorder.saw("success: Added Character 1991 to UID 666's save."));
+    try std.testing.expect(!recorder.saw("warning"));
+}
+
+test "a second command that fails some other way is said, and nothing is added" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const newer = try savefile.sample(a, .{ .characters = &.{ 1011, 1121 } });
+    const world = try withSaves(a, &.{try savefile.sample(a, .{ .characters = &.{1011} })});
+    defer world.deinit();
+    var recorder: Recorder = .init(a, &.{});
+    const ctx = try context(world, &recorder);
+    const known = try facts(ctx);
+    var fake: testing.FakeCtl = .{ .allocator = a, .refusal = "something odd happened\n", .ok_first = 1 };
+    var server: GameServer = .{ .world = world, .ctl = &fake, .playing = newer };
+    fake.on_command = server.hook();
+    try std.testing.expectError(error.Reported, addAfterKick(ctx, known, fake.runner(), 666, &.{1991}));
+    try std.testing.expect(recorder.saw("warning: The command failed:\nsomething odd happened"));
+    try std.testing.expectEqualSlices(u8, newer, try saveOf(world, 666));
+    try std.testing.expect(!world.exists("ZZZPSTools/backups"));
+}
+
+/// Adds 1991 to UID 666's save while the player logs in after each of `logins`' commands, then has
+/// them leave: what's in the save by then is what stays.
+const Gap = struct {
+    world: *World,
+    recorder: Recorder,
+    commands: usize,
+    backups: usize,
+    said: anyerror!void,
+    known: Facts,
+
+    fn run(self: *Gap, a: std.mem.Allocator, before: []const u8, logins: []const usize, stops_after: usize) !void {
+        self.world = try withSaves(a, &.{before});
+        errdefer self.world.deinit();
+        self.recorder = .init(a, &.{});
+        const ctx = try context(self.world, &self.recorder);
+        self.known = try facts(ctx);
+        var fake: testing.FakeCtl = .{ .allocator = a };
+        var server: GameServer = .{ .world = self.world, .ctl = &fake, .logins = logins, .stops_after = stops_after };
+        fake.on_command = server.hook();
+        self.said = addAfterKick(ctx, self.known, fake.runner(), 666, &.{1991});
+        try server.leave();
+        self.commands = fake.commands.items.len;
+        self.backups = try backupsOf(self.world);
+    }
+
+    fn deinit(self: *Gap) void {
+        self.world.deinit();
+    }
+};
+
+/// How many files are in `backups\`. Shared with potential.zig's tests.
+pub fn backupsOf(world: *World) !usize {
+    var dir = world.tmp.dir.openDir(std.testing.io, "ZZZPSTools/backups", .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return 0,
+        else => return err,
+    };
+    defer dir.close(std.testing.io);
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |_| count += 1;
+    return count;
+}
+
+test "someone who logs in before their save is changed keeps the new character" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before = try savefile.sample(a, .{ .characters = &.{1011} });
+    // In right after the second command: the server has the save from before the change, and writes it
+    // back when they're kicked again.
+    var once: Gap = undefined;
+    try once.run(a, before, &.{2}, std.math.maxInt(usize));
+    defer once.deinit();
+    try once.said;
+    try std.testing.expectEqualSlices(u8, try with1991(a, once.known, before), try saveOf(once.world, 666));
+    try std.testing.expectEqual(@as(usize, 6), once.commands);
+    // Each save it was made on is in backups\, and it's said once, with the last of them.
+    try std.testing.expectEqual(@as(usize, 2), once.backups);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, once.recorder.log.written(), "Added Character 1991"));
+    try std.testing.expect(once.recorder.saw("The save before this is in backups\\USD_666-2026-09-28_19-15-17-2.bin."));
+
+    // Twice in a row.
+    var twice: Gap = undefined;
+    try twice.run(a, before, &.{ 2, 4 }, std.math.maxInt(usize));
+    defer twice.deinit();
+    try twice.said;
+    try std.testing.expectEqualSlices(u8, try with1991(a, twice.known, before), try saveOf(twice.world, 666));
+    try std.testing.expectEqual(@as(usize, 3), twice.backups);
+}
+
+test "someone who logs in once their save is changed has the new character" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before = try savefile.sample(a, .{ .characters = &.{1011} });
+    // Before the second look's kick is over, and after it.
+    for ([_]usize{ 3, 4 }) |login| {
+        var gap: Gap = undefined;
+        try gap.run(a, before, &.{login}, std.math.maxInt(usize));
+        defer gap.deinit();
+        try gap.said;
+        try std.testing.expectEqualSlices(u8, try with1991(a, gap.known, before), try saveOf(gap.world, 666));
+        try std.testing.expectEqual(@as(usize, 4), gap.commands);
+        try std.testing.expectEqual(@as(usize, 1), gap.backups);
+    }
+}
+
+test "someone who logs in every time is told nothing was added" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before = try savefile.sample(a, .{ .characters = &.{1011} });
+    var gap: Gap = undefined;
+    try gap.run(a, before, &.{ 2, 4, 6 }, std.math.maxInt(usize));
+    defer gap.deinit();
+    try std.testing.expectError(error.Reported, gap.said);
+    try std.testing.expect(gap.recorder.saw(still_written));
+    try std.testing.expect(!gap.recorder.saw("success"));
+    try std.testing.expectEqualSlices(u8, before, try saveOf(gap.world, 666));
+    // Three tries, each with a last look.
+    try std.testing.expectEqual(@as(usize, 8), gap.commands);
+    try std.testing.expectEqual(@as(usize, 3), gap.backups);
+}
+
+test "servers that stop once the save is changed leave it changed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before = try savefile.sample(a, .{ .characters = &.{1011} });
+    var gap: Gap = undefined;
+    try gap.run(a, before, &.{}, 2);
+    defer gap.deinit();
+    try gap.said;
+    try std.testing.expectEqualSlices(u8, try with1991(a, gap.known, before), try saveOf(gap.world, 666));
+    try std.testing.expectEqual(@as(usize, 1), gap.backups);
+    try std.testing.expect(!gap.recorder.saw("warning"));
+
+    // Someone was in with the save from before it, and stopping wrote that back.
+    var lost: Gap = undefined;
+    try lost.run(a, before, &.{2}, 2);
+    defer lost.deinit();
+    try lost.said;
+    try std.testing.expectEqualSlices(u8, try with1991(a, lost.known, before), try saveOf(lost.world, 666));
+    try std.testing.expect(!lost.recorder.saw("warning"));
 }

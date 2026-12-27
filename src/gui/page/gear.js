@@ -60,7 +60,8 @@
 // An answer is only taken for the form it was asked with: one for an older form is let go, so it never
 // undoes an edit. An answer to clicks is always taken, since only the engine knows what they did. After a
 // refusal the form stays as the player has it (clicks still waiting are let go), and the next edit or the
-// screen's next read asks again.
+// screen's next read asks again. When that's refused too, the form goes back to the last one the engine took,
+// so one it never takes can't keep the player from changing anything else.
 (function () {
   "use strict";
 
@@ -116,6 +117,8 @@
     let queue = [];
     // Clicks are on their way.
     let acting = false;
+    // The newest answer was a refusal.
+    let refused = false;
     // What o.args() was for the reply, as JSON.
     let repliedTo = "";
 
@@ -145,6 +148,7 @@
         acting = false;
         // Typed in since: the pause asks for the form as it is by then.
         if (!acts && JSON.stringify(now) !== sent) return undefined;
+        refused = false;
         reply = r;
         repliedTo = JSON.stringify(args);
         now = copy(r.form);
@@ -157,6 +161,11 @@
           waiting = false;
           acting = false;
           queue = [];
+          if (refused && reply) {
+            now = copy(reply.form);
+            redraw();
+          }
+          refused = true;
         }
         throw err;
       });

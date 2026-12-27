@@ -127,7 +127,7 @@ fn potential(session: *Session, uid: u32, id: u32, name: []const u8) !void {
     // is already said, and the menu goes on.
     const plain = name[0 .. std.mem.lastIndexOf(u8, name, " (") orelse name.len];
     const unlock_ctx: unlock_mod.Context = .{ .allocator = ctx.allocator, .io = ctx.io, .layout = ctx.layout, .events = ctx.events, .now = ctx.system.unixNow(), .selection = ctx.selection };
-    potential_mod.turnOn(unlock_ctx, ctx.runner, ctx.system, uid, id, plain, row, level, count) catch |err| switch (err) {
+    potential_mod.turnOn(unlock_ctx, ctx.runner, uid, id, plain, row, level, count) catch |err| switch (err) {
         error.Reported => {},
         else => return err,
     };
@@ -489,7 +489,8 @@ test "setting Potential above 0 switches it on in an older save" {
     });
     try run(try bench.context(&recorder));
     try std.testing.expect(recorder.finished());
-    try std.testing.expectEqualStrings("mod-avatar-meta awakening 666 1991 199100\nkick-player 666", try bench.commands());
+    const kicks = "\nkick-player 666\nkick-player 1";
+    try std.testing.expectEqualStrings("mod-avatar-meta awakening 666 1991 199100" ++ kicks ++ kicks, try bench.commands());
     try std.testing.expect(recorder.saw("info: Turning on newcomer's Potential in the save. That kicks you from the game."));
     try std.testing.expect(recorder.saw("success: newcomer's Potential is on. Log in again."));
     const written = try bench.tmp.dir.readFileAlloc(std.testing.io, "data/Persistent/LocalStorage/USD_666.bin", allocator, .limited(1 << 20));

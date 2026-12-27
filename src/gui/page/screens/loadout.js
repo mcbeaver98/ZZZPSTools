@@ -213,8 +213,12 @@
       // A tile in it. A character comes with what they have on.
       "loadout.pick": function (id) {
         const what = choosing;
+        // A second click on it: the first one picked.
+        if (!what) return undefined;
         choosing = null;
         every = false;
+        // The box goes at once, not when the engine has answered, which takes a while on a slow PC.
+        window.app.redraw();
         if (what === "who" || what === "engine") return thenRead(form.act({ do: what, id: id }));
         return form.edit(function (f) {
           f[what] = id;
